@@ -1,0 +1,60 @@
+[package]
+name = "airo"
+version = "0.1.0"
+edition = "2021"
+description = "Per-app internet priority for Windows: boost, limit, block or kill any app's traffic."
+license = "MIT"
+authors = ["iK4w4"]
+repository = "https://github.com/iK4w4/Airo"
+readme = "README.md"
+keywords = ["windows", "network", "bandwidth", "priority", "qos"]
+categories = ["network-programming", "gui"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Time",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_System_Com",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Dwm",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[bin]]
+name = "Airo"
+path = "src/main.rs"

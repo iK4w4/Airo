@@ -1,0 +1,429 @@
+//! Window chrome and shared controls: the header (wordmark,
+//! tabs, live totals), the toolbar (search, Focus, limit), the
+//! status bar, banners, buttons, switches and the scrollbar.
+
+use windows_sys::Win32::Foundation::COLORREF;
+
+use crate::core::fmt;
+use crate::core::layout::Rect;
+use crate::model::{EngineState, Snapshot};
+
+use super::paint::{Paint, GITHUB_PATH, TELEGRAM_PATH};
+use super::state::{Act, Tab, UiState, TABS};
+use super::theme;
+
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+fn sc(ui: &UiState, v: i32) -> i32 {
+    (v as f32 * ui.scale).round() as i32
+}
+
+pub fn engine_ok(snap: &Snapshot) -> bool {
+    !matches!(snap.engine, EngineState::Unavailable(_))
+}
+
+/// Header: wordmark, the view tabs, and live totals at right.
+pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
+    p.fill(r, theme::BG);
+    let pad = sc(ui, 20);
+    // Wordmark.
+    let word_w = p.text_width("Airo", p.fonts.word);
+    p.text(Rect::new(r.x + pad, r.y, word_w + sc(ui, 4), r.h), "Airo", p.fonts.word, theme::TEXT);
+    p.dot(r.x + pad + word_w + sc(ui, 4), r.y + r.h / 2 + sc(ui, 5), sc(ui, 3), theme::ACCENT);
+
+    // Menu button, far right.
+    let mb = sc(ui, 32);
+    let mr = Rect::new(r.right() - pad - mb, r.y + (r.h - mb) / 2, mb, mb);
+    let midx = ui.next();
+    if ui.hovered(midx) {
+        p.round(mr, sc(ui, 7), theme::SURFACE_HI, None);
+    }
+    p.text_center(mr, "\u{22ef}", p.fonts.title, if ui.hovered(midx) { theme::TEXT } else { theme::MUTED });
+    ui.push(mr, Act::AppMenuMain);
+    ui.tip("Settings, remove all rules, quit");
+
+    // Live totals: fixed slots so digits never shift.
+    let slot = sc(ui, 52);
+    let unit_w = sc(ui, 38);
+    let arrow_w = sc(ui, 14);
+    let group = arrow_w + slot + sc(ui, 4) + unit_w;
+    let up_x = mr.x - sc(ui, 16) - group;
+    let down_x = up_x - sc(ui, 14) - group;
+    let mid = r.y + r.h / 2;
+    let lh = sc(ui, 24);
+    for (x, bps, arrow, color) in [
+        (down_x, snap.total_down, "\u{2193}", theme::DOWN_C),
+        (up_x, snap.total_up, "\u{2191}", theme::UP_C),
+    ] {
+        let (v, u) = fmt::rate(bps);
+        p.text_center(Rect::new(x, mid - lh / 2, arrow_w, lh), arrow, p.fonts.strong, color);
+        p.text_right(Rect::new(x + arrow_w, mid - lh / 2, slot, lh), &v, p.fonts.num_big, theme::TEXT);
+        p.text(Rect::new(x + arrow_w + slot + sc(ui, 4), mid - lh / 2 + sc(ui, 2), unit_w, lh), u, p.fonts.small, theme::MUTED);
+    }
+
+    // Tabs: text with an accent underline on the active one.
+    let mut x = r.x + pad + word_w + sc(ui, 36);
+    let limit = down_x - sc(ui, 16);
+    for (tab, label) in TABS.iter() {
+        let tw = p.text_width(label, p.fonts.strong) + sc(ui, 24);
+        if x + tw > limit {
+            break;
+        }
+        let tr = Rect::new(x, r.y, tw, r.h);
+        let active = ui.tab == *tab;
+        let idx = ui.next();
+        let hov = ui.hovered(idx);
+        let color = if active { theme::TEXT } else if hov { theme::ACCENT_SOFT } else { theme::MUTED };
+        p.text_center(tr, label, if active { p.fonts.strong } else { p.fonts.text }, color);
+        if active {
+            let lw = tw - sc(ui, 24);
+            p.round(Rect::new(tr.x + sc(ui, 12), r.bottom() - sc(ui, 3), lw, sc(ui, 3)), sc(ui, 1), theme::ACCENT, None);
+        }
+        ui.push(tr, Act::Tab(*tab));
+        ui.tip(match tab {
+            Tab::Apps => "Apps using the network (Ctrl+1)",
+            Tab::Conns => "Who each app is talking to (Ctrl+2)",
+            Tab::Latency => "Ping, jitter and loss right now (Ctrl+3)",
+            Tab::Boost => "Reversible Windows tweaks for games (Ctrl+4)",
+        });
+        x += tw;
+    }
+    p.line(r.x, r.bottom() - 1, r.right(), r.bottom() - 1, theme::BORDER);
+}
+
+/// Toolbar: the search box at left; on Apps, the Focus switch
+/// and the shared limit rate at right; on Connections, the app
+/// filter chip.
+pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
+    p.fill(r, theme::BG);
+    let pad = sc(ui, 20);
+    let bh = sc(ui, 32);
+    let by = r.y + (r.h - bh) / 2;
+    let rate = ui.tab == Tab::Apps && engine_ok(snap);
+
+    // Right cluster first (Apps): its width bounds the search box.
+    let mut right = r.right() - pad;
+    if rate {
+        // Limit: [ 100 KB/s ▾ ]
+        let field_w = sc(ui, 112);
+        let field = Rect::new(right - field_w, by, field_w, bh);
+        right = field.x;
+        let editing = ui.rate_edit.is_some();
+        let idx = ui.next();
+        let hov = ui.hovered(idx);
+        p.round(field, sc(ui, 7), theme::SURFACE, Some(if editing { theme::ACCENT } else if hov { theme::BORDER_HI } else { theme::BORDER }));
+        let arrow_w = sc(ui, 26);
+        let value_r = Rect::new(field.x, field.y, field.w - arrow_w, field.h);
+        let shown = match &ui.rate_edit {
+            Some(t) => t.clone(),
+            None => snap.limit_kb.to_string(),
+        };
+        let unit_w = sc(ui, 34);
+        p.text_right(Rect::new(value_r.x, value_r.y, value_r.w - unit_w - sc(ui, 4), value_r.h), &shown, p.fonts.num, theme::TEXT);
+        p.text(Rect::new(value_r.right() - unit_w, value_r.y, unit_w, value_r.h), "KB/s", p.fonts.small, theme::MUTED);
+        if editing {
+            let cx = value_r.right() - unit_w - sc(ui, 4) + 1;
+            p.line(cx, field.y + sc(ui, 8), cx, field.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+        }
+        ui.push(value_r, Act::RateEdit);
+        ui.tip("The rate used by Limit (per app, each way) and the budget Focus gives background apps. Click to type.");
+        let ar = Rect::new(field.right() - arrow_w, field.y, arrow_w, field.h);
+        let aidx = ui.next();
+        p.line(ar.x, field.y + sc(ui, 7), ar.x, field.bottom() - sc(ui, 7), theme::BORDER);
+        p.text_center(ar, "\u{25be}", p.fonts.small, if ui.hovered(aidx) { theme::TEXT } else { theme::MUTED });
+        ui.push(ar, Act::RatePresets);
+        ui.tip("Presets");
+        let lw = p.text_width("Limit", p.fonts.text);
+        right -= sc(ui, 8) + lw;
+        p.text(Rect::new(right, by, lw, bh), "Limit", p.fonts.text, theme::MUTED);
+
+        // Focus switch.
+        right -= sc(ui, 24);
+        let fw = p.text_width("Focus", p.fonts.text) + sc(ui, 8) + sc(ui, 36);
+        let fr = Rect::new(right - fw, by, fw, bh);
+        switch_labeled(p, ui, fr, "Focus", snap.focus, Act::Focus);
+        ui.tip("Keep the app you are using fast: every other app shares the Limit rate. Boosted apps are protected too.");
+        right = fr.x;
+    }
+
+    // Search box.
+    let avail = right - sc(ui, 24) - (r.x + pad);
+    let bw = avail.clamp(sc(ui, 160), sc(ui, 300));
+    let br = Rect::new(r.x + pad, by, bw, bh);
+    let focused = ui.search_focus;
+    let idx = ui.next();
+    let hov = ui.hovered(idx);
+    p.round(br, sc(ui, 7), theme::SURFACE, Some(if focused { theme::ACCENT } else if hov { theme::BORDER_HI } else { theme::BORDER }));
+    // Magnifier: a ring and a handle.
+    let mx = br.x + sc(ui, 15);
+    let my = br.y + br.h / 2 - sc(ui, 1);
+    p.dot(mx, my, sc(ui, 5), theme::FAINT);
+    p.dot(mx, my, sc(ui, 4), theme::SURFACE);
+    p.line(mx + sc(ui, 3), my + sc(ui, 3), mx + sc(ui, 7), my + sc(ui, 7), theme::FAINT);
+    let text_r = Rect::new(br.x + sc(ui, 30), br.y, br.w - sc(ui, 30) - sc(ui, 28), br.h);
+    let q = ui.search().to_string();
+    let hint = if ui.tab == Tab::Conns { "Search app, name or address" } else { "Search apps" };
+    if q.is_empty() {
+        p.text(text_r, hint, p.fonts.text, theme::FAINT);
+    } else {
+        p.text(text_r, &q, p.fonts.text, theme::TEXT);
+    }
+    if focused {
+        let w = p.text_width(&q, p.fonts.text);
+        let cx = (text_r.x + w + 1).min(text_r.right());
+        p.line(cx, br.y + sc(ui, 8), cx, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+    }
+    ui.push(br, Act::SearchFocus);
+    ui.tip("Type anywhere to search (Ctrl+F). Esc clears.");
+    if !q.is_empty() {
+        let xr = Rect::new(br.right() - sc(ui, 28), br.y, sc(ui, 28), br.h);
+        let xi = ui.next();
+        p.text_center(xr, "\u{2715}", p.fonts.small, if ui.hovered(xi) { theme::TEXT } else { theme::FAINT });
+        ui.push(xr, Act::SearchClear);
+    }
+
+    // Connections: the per-app filter chip beside the search.
+    let mut after = br.right() + sc(ui, 12);
+    if ui.tab == Tab::Conns {
+        if let Some(path) = ui.conn_filter.clone() {
+            let name = snap
+                .apps
+                .iter()
+                .find(|a| a.path == path)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(&path).to_string());
+            let label = format!("Only {name}");
+            let ch = sc(ui, 26);
+            let w = (p.text_width(&label, p.fonts.small) + sc(ui, 40)).min((right - after).max(0));
+            if w > sc(ui, 60) {
+                let chip = Rect::new(after, r.y + (r.h - ch) / 2, w, ch);
+                p.round(chip, ch / 2, theme::ACCENT_BG, None);
+                p.text(Rect::new(chip.x + sc(ui, 12), chip.y, chip.w - sc(ui, 34), chip.h), &label, p.fonts.small, theme::ACCENT_SOFT);
+                let xr = Rect::new(chip.right() - sc(ui, 26), chip.y, sc(ui, 22), chip.h);
+                p.text_center(xr, "\u{2715}", p.fonts.small, theme::ACCENT_SOFT);
+                ui.push(chip, Act::ConnFilterClear);
+                after = chip.right() + sc(ui, 12);
+            }
+        }
+    }
+
+    // Live count, when it fits.
+    let count = if ui.tab == Tab::Conns {
+        plural(snap.conns.len(), "connection", "connections")
+    } else {
+        let ruled = snap.apps.iter().filter(|a| a.blocked || a.mode != crate::core::settings::Mode::Free).count();
+        let base = plural(snap.apps.len(), "app", "apps");
+        if ruled > 0 { format!("{base} \u{b7} {ruled} with rules") } else { base }
+    };
+    let cw = p.text_width(&count, p.fonts.small);
+    if after + cw <= right - sc(ui, 12) {
+        p.text(Rect::new(after, by, cw + 2, bh), &count, p.fonts.small, theme::FAINT);
+    }
+}
+
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Status bar: engine state and what Focus is doing at left,
+/// session totals and credits at right.
+pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
+    p.fill(r, theme::SURFACE);
+    p.line(r.x, r.y, r.right(), r.y, theme::BORDER);
+    let pad = sc(ui, 20);
+
+    // Right: version, then the two glyphs, then the session.
+    let vw = p.text_width(VERSION, p.fonts.small) + 2;
+    let mut x = r.right() - pad - vw;
+    p.text(Rect::new(x, r.y, vw, r.h), VERSION, p.fonts.small, theme::FAINT);
+    let gs = sc(ui, 20);
+    let gy = r.y + (r.h - gs) / 2;
+    for (path, act) in [(GITHUB_PATH, Act::Github), (TELEGRAM_PATH, Act::Telegram)] {
+        x -= sc(ui, 8) + gs;
+        let gr = Rect::new(x, gy, gs, gs);
+        let idx = ui.next();
+        p.glyph(gr, path, sc(ui, 14), if ui.hovered(idx) { theme::ACCENT_SOFT } else { theme::FAINT });
+        let tip = if act == Act::Github { "Source code on GitHub" } else { "Telegram" };
+        ui.push(gr, act);
+        ui.tip(tip);
+    }
+    let (dv, du) = fmt::bytes(snap.session_down);
+    let (uv, uu) = fmt::bytes(snap.session_up);
+    let session = format!("Session  \u{2193} {dv} {du}   \u{2191} {uv} {uu}");
+    let sw = p.text_width(&session, p.fonts.small) + 2;
+    x -= sc(ui, 20) + sw;
+    let session_x = x;
+
+    // Left: one status line.
+    let (word, color): (String, COLORREF) = match &snap.engine {
+        EngineState::Unavailable(_) => ("Rate controls off".into(), theme::WARN),
+        _ if snap.focus => {
+            let protecting = snap
+                .protected
+                .as_ref()
+                .and_then(|p| snap.apps.iter().find(|a| &a.path == p))
+                .map(|a| a.name.clone());
+            let (v, u) = fmt::rate(snap.limit_kb as f64 * 1000.0 * snap.latency.guard_mult as f64);
+            match protecting {
+                Some(n) => (format!("Focus on {n} \u{b7} others share {v} {u}"), theme::ACCENT_SOFT),
+                None => (format!("Focus on \u{b7} background apps share {v} {u}"), theme::ACCENT_SOFT),
+            }
+        }
+        EngineState::Running => ("Rate engine running".into(), theme::GOOD),
+        EngineState::Idle => ("Ready".into(), theme::GOOD),
+    };
+    p.dot(r.x + pad + sc(ui, 3), r.y + r.h / 2, sc(ui, 3), color);
+    let lw = (session_x - sc(ui, 16) - (r.x + pad + sc(ui, 14))).max(0);
+    p.text(Rect::new(r.x + pad + sc(ui, 14), r.y, lw, r.h), &word, p.fonts.small, theme::MUTED);
+    if session_x > r.x + pad + sc(ui, 160) {
+        p.text(Rect::new(session_x, r.y, sw, r.h), &session, p.fonts.small, theme::FAINT);
+    }
+}
+
+/// One-line banner (read-only folder, engine trouble, lost
+/// events): a tinted strip with the message.
+pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF) {
+    let inner = Rect::new(r.x + sc(ui, 20), r.y + sc(ui, 6), r.w - sc(ui, 40), r.h - sc(ui, 12));
+    p.round(inner, sc(ui, 7), theme::SURFACE, Some(theme::BORDER));
+    p.dot(inner.x + sc(ui, 14), inner.y + inner.h / 2, sc(ui, 3), color);
+    p.text(Rect::new(inner.x + sc(ui, 26), inner.y, inner.w - sc(ui, 36), inner.h), msg, p.fonts.small, theme::TEXT);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BtnStyle {
+    /// Quiet until hovered; the default state of a row action.
+    Ghost,
+    /// The state is on (Boost, Limit).
+    On,
+    /// A blocking state is on (Block).
+    OnBad,
+}
+
+pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style: BtnStyle) {
+    if r.w <= 0 {
+        return;
+    }
+    let idx = ui.next();
+    let hov = ui.hovered(idx);
+    let rad = sc(ui, 7);
+    let (fill, border, text) = match style {
+        BtnStyle::On => (theme::ACCENT_BG, if hov { theme::ACCENT_SOFT } else { theme::ACCENT }, theme::ACCENT_SOFT),
+        BtnStyle::OnBad => (theme::BAD_BG, theme::BAD, if hov { theme::TEXT } else { theme::BAD }),
+        BtnStyle::Ghost => {
+            if hov {
+                (theme::SURFACE_HI, theme::BORDER_HI, theme::TEXT)
+            } else {
+                (theme::SURFACE, theme::BORDER, theme::MUTED)
+            }
+        }
+    };
+    p.round(r, rad, fill, Some(border));
+    p.text_center(r, label, p.fonts.small, text);
+    ui.push(r, act);
+}
+
+/// A switch with its label to the left; the whole rect clicks.
+pub fn switch_labeled(p: &Paint, ui: &mut UiState, r: Rect, label: &str, on: bool, act: Act) {
+    let idx = ui.next();
+    let hov = ui.hovered(idx);
+    let sw = sc(ui, 36);
+    let sh = sc(ui, 20);
+    let sr = Rect::new(r.right() - sw, r.y + (r.h - sh) / 2, sw, sh);
+    draw_switch(p, ui, sr, on, hov);
+    if !label.is_empty() {
+        p.text(Rect::new(r.x, r.y, (r.w - sw - sc(ui, 8)).max(0), r.h), label, p.fonts.text, if on || hov { theme::TEXT } else { theme::MUTED });
+    }
+    ui.push(r, act);
+}
+
+pub fn draw_switch(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool) {
+    let (fill, knob) = if on { (theme::ACCENT, theme::TEXT) } else if hov { (theme::BORDER_HI, theme::TEXT) } else { (theme::BORDER, theme::MUTED) };
+    p.round(sr, sr.h / 2, fill, None);
+    let kr = (sr.h - sc(ui, 6)) / 2;
+    let kx = if on { sr.right() - sc(ui, 3) - kr } else { sr.x + sc(ui, 3) + kr };
+    p.dot(kx, sr.y + sr.h / 2, kr, knob);
+}
+
+/// Scrollbar thumb for a virtual list; drawn only when the
+/// content is taller than the viewport.
+pub fn scrollbar(p: &Paint, ui: &UiState, list: Rect, total_h: i32, scroll: i32) {
+    if total_h <= list.h || list.h <= 0 {
+        return;
+    }
+    let track = Rect::new(list.right() - sc(ui, 7), list.y + sc(ui, 2), sc(ui, 4), list.h - sc(ui, 4));
+    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32).max(sc(ui, 28) as f32).min(track.h as f32) as i32;
+    let max_s = (total_h - list.h).max(1);
+    let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32) as i32;
+    p.round(Rect::new(track.x, ty, track.w, thumb_h), track.w / 2, theme::BORDER_HI, None);
+}
+
+/// A centered empty-state message with an optional hint below.
+pub fn empty(p: &Paint, ui: &UiState, r: Rect, msg: &str, hint: &str) {
+    let lh = sc(ui, 22);
+    let cy = r.y + r.h / 2 - sc(ui, 20);
+    p.text_center(Rect::new(r.x, cy, r.w, lh), msg, p.fonts.title, theme::MUTED);
+    if !hint.is_empty() {
+        p.text_center(Rect::new(r.x + sc(ui, 20), cy + lh + sc(ui, 4), r.w - sc(ui, 40), lh), hint, p.fonts.small, theme::FAINT);
+    }
+}
+
+/// A sortable column heading; the active one carries an arrow.
+pub fn heading(p: &Paint, ui: &mut UiState, r: Rect, label: &str, key: Option<crate::core::settings::SortKey>, right: bool) {
+    if r.w <= 0 {
+        return;
+    }
+    let active = key.map(|k| k == ui.sort).unwrap_or(false);
+    let text = if active { format!("{label} {}", if ui.sort_desc { "\u{25be}" } else { "\u{25b4}" }) } else { label.to_string() };
+    let idx = ui.next();
+    let hov = key.is_some() && ui.hovered(idx);
+    let color = if active { theme::MUTED } else if hov { theme::TEXT } else { theme::FAINT };
+    if right {
+        p.text_right(r, &text, p.fonts.small, color);
+    } else {
+        p.text(r, &text, p.fonts.small, color);
+    }
+    if let Some(k) = key {
+        ui.push(r, Act::Sort(k));
+        ui.tip("Sort (click again to reverse)");
+    }
+}
+
+/// The tooltip bubble, drawn last, near the pointer and inside
+/// the window.
+pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
+    let Some((text, (mx, my))) = ui.active_tip() else {
+        return;
+    };
+    let max_w = sc(ui, 320);
+    let pad = sc(ui, 10);
+    let lh = sc(ui, 17);
+    // Greedy word wrap.
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if !cur.is_empty() && p.text_width(&trial, p.fonts.small) > max_w - pad * 2 {
+            lines.push(std::mem::replace(&mut cur, word.to_string()));
+        } else {
+            cur = trial;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    let w = lines.iter().map(|l| p.text_width(l, p.fonts.small)).max().unwrap_or(0) + pad * 2 + 2;
+    let h = lines.len() as i32 * lh + pad;
+    let mut x = mx + sc(ui, 12);
+    let mut y = my + sc(ui, 22);
+    if x + w > client.right() - sc(ui, 4) {
+        x = (client.right() - sc(ui, 4) - w).max(client.x);
+    }
+    if y + h > client.bottom() - sc(ui, 4) {
+        y = (my - sc(ui, 10) - h).max(client.y);
+    }
+    let r = Rect::new(x, y, w, h);
+    p.round(r, sc(ui, 6), theme::SURFACE_HI, Some(theme::BORDER_HI));
+    for (i, l) in lines.iter().enumerate() {
+        p.text(Rect::new(x + pad, y + pad / 2 + i as i32 * lh, w - pad * 2 + 2, lh), l, p.fonts.small, theme::TEXT);
+    }
+}

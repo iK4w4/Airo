@@ -1,0 +1,153 @@
+//! The Latency Guard: while Focus is on, watch how much delay
+//! the load adds and trim the background budget until ping
+//! recovers. A pure state machine; the probe thread feeds it.
+
+pub struct Guard {
+    mult: f32,
+    ring: [f32; 6],
+    n: usize,
+    last_cut_ms: u64,
+    cuts: u32,
+}
+
+/// One evaluation input.
+pub struct Sample {
+    pub now_ms: u64,
+    /// Loaded-minus-idle delay, ms. None when not measurable.
+    pub extra: Option<f32>,
+    /// Background traffic as a fraction of its budget.
+    pub load: f32,
+    /// Effective background budget, bytes/sec (0 = unknown).
+    pub budget_bps: u64,
+    pub focus_on: bool,
+    /// False when probes have gone quiet; hold the last state.
+    pub probe_alive: bool,
+}
+
+impl Guard {
+    pub fn new() -> Self {
+        Self { mult: 1.0, ring: [0.0; 6], n: 0, last_cut_ms: 0, cuts: 0 }
+    }
+
+    pub fn multiplier(&self) -> f32 {
+        self.mult
+    }
+
+    /// Serialization compensation: a tiny budget makes even one
+    /// MTU take a while, and that delay is not bloat.
+    fn comp(budget_bps: u64) -> f32 {
+        if budget_bps == 0 {
+            return 20.0;
+        }
+        (12_304_000.0 / budget_bps as f32).min(20.0)
+    }
+
+    pub fn eval(&mut self, s: &Sample) -> f32 {
+        if !s.focus_on || !s.probe_alive {
+            return self.mult;
+        }
+        let extra = match s.extra {
+            Some(e) => e,
+            None => return self.mult,
+        };
+        self.ring[self.n % 6] = extra;
+        self.n += 1;
+        let comp = Self::comp(s.budget_bps);
+        let thr = 30.0 + comp;
+
+        let filled = self.n.min(6);
+        let bloated = self.ring[..filled].iter().filter(|&&e| e > thr).count();
+
+        if filled >= 4 && bloated >= 3 && s.now_ms.saturating_sub(self.last_cut_ms) >= 1000 {
+            // Cut harder the further past the threshold we are.
+            let worst = self.ring[..filled].iter().cloned().fold(0.0f32, f32::max);
+            let sev = ((worst - thr) / 120.0).clamp(0.0, 1.0);
+            let factor = 0.97 - 0.20 * sev;
+            self.mult = (self.mult * factor).max(0.25);
+            self.last_cut_ms = s.now_ms;
+            self.cuts += 1;
+        } else if extra < 15.0 && s.load < 0.25 {
+            // Quiet line: drift back toward full budget.
+            self.mult = (self.mult * 1.02).min(1.0);
+            if self.mult > 0.99 {
+                self.cuts = 0;
+            }
+        } else if s.load > 0.75 && extra < thr {
+            // Working hard without bloat: earn budget back faster.
+            self.mult = (self.mult * 1.04).min(1.0);
+        }
+        self.mult
+    }
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(now: u64, extra: f32, load: f32) -> Sample {
+        Sample {
+            now_ms: now,
+            extra: Some(extra),
+            load,
+            budget_bps: 1_000_000,
+            focus_on: true,
+            probe_alive: true,
+        }
+    }
+
+    #[test]
+    fn bloat_cuts_to_floor() {
+        let mut g = Guard::new();
+        for i in 0..60 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        assert_eq!(g.multiplier(), 0.25);
+    }
+
+    #[test]
+    fn idle_recovers() {
+        let mut g = Guard::new();
+        for i in 0..30 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        assert!(g.multiplier() < 0.5);
+        for i in 30..300 {
+            g.eval(&s(i * 1000, 2.0, 0.0));
+        }
+        assert_eq!(g.multiplier(), 1.0);
+    }
+
+    #[test]
+    fn off_and_dead_hold() {
+        let mut g = Guard::new();
+        for i in 0..20 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        let m = g.multiplier();
+        let mut off = s(99_000, 500.0, 1.0);
+        off.focus_on = false;
+        assert_eq!(g.eval(&off), m);
+        let mut dead = s(100_000, 500.0, 1.0);
+        dead.probe_alive = false;
+        assert_eq!(g.eval(&dead), m);
+    }
+
+    #[test]
+    fn small_budget_compensates() {
+        let mut g = Guard::new();
+        // 20 KB/s budget raises the threshold by the 20 ms cap;
+        // 45 ms extra is under it and must not trigger cuts.
+        for i in 0..20 {
+            let mut x = s(i * 1000, 45.0, 0.9);
+            x.budget_bps = 20_000;
+            g.eval(&x);
+        }
+        assert_eq!(g.multiplier(), 1.0);
+    }
+}

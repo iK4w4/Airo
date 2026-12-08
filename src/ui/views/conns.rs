@@ -1,0 +1,110 @@
+//! Connections: where each app is talking, names first. The
+//! toolbar's search filters by app, name, address or protocol;
+//! clicking an app narrows the list to that app.
+
+use crate::core::fmt;
+use crate::core::layout::{self, Rect};
+use crate::model::{ConnRow, Snapshot};
+
+use super::super::chrome;
+use super::super::paint::Paint;
+use super::super::state::{Act, UiState};
+use super::super::theme;
+
+pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
+    let s = ui.scale;
+    let sc = |v: i32| (v as f32 * s).round() as i32;
+    let pad = sc(layout::PAD);
+    let rh = layout::conn_row_height(s);
+    let cols = layout::conn_cols(body, s);
+
+    // Headings.
+    let hh = sc(layout::LIST_HEAD_H);
+    let y = body.y;
+    p.text(Rect::new(cols.app.x, y, cols.app.w, hh), "APP", p.fonts.small, theme::FAINT);
+    p.text(Rect::new(cols.remote.x, y, cols.remote.w, hh), "REMOTE", p.fonts.small, theme::FAINT);
+    p.text(Rect::new(cols.proto.x, y, cols.proto.w, hh), "PROTOCOL", p.fonts.small, theme::FAINT);
+    p.text_right(Rect::new(cols.age.x, y, cols.age.w, hh), "AGE", p.fonts.small, theme::FAINT);
+    p.line(body.x + pad, y + hh - 1, body.right() - pad, y + hh - 1, theme::BORDER);
+
+    let list = Rect::new(body.x, y + hh, body.w, (body.h - hh).max(0));
+    let q = ui.search().to_lowercase();
+    let rows: Vec<&ConnRow> = snap
+        .conns
+        .iter()
+        .filter(|c| ui.conn_filter.as_ref().map(|f| *f == c.path).unwrap_or(true))
+        .filter(|c| {
+            q.is_empty()
+                || c.app.to_lowercase().contains(&q)
+                || c.remote_ip.contains(&q)
+                || format!("{}:{}", c.remote_ip, c.remote_port).contains(&q)
+                || c.remote_name.as_ref().map(|n| n.contains(&q)).unwrap_or(false)
+                || c.proto.to_lowercase().contains(&q)
+        })
+        .collect();
+    ui.conn_rows = rows.iter().map(|c| (c.path.clone(), c.remote_ip.clone(), c.remote_name.clone(), c.remote_port)).collect();
+
+    if rows.is_empty() {
+        if !q.is_empty() {
+            chrome::empty(p, ui, list, &format!("No connections match \u{201c}{}\u{201d}", ui.search()), "Search matches app names, host names, addresses and protocols.");
+        } else if ui.conn_filter.is_some() {
+            chrome::empty(p, ui, list, "This app has no open connections", "Clear the filter to see every app.");
+        } else {
+            chrome::empty(p, ui, list, "No open connections", "");
+        }
+        return;
+    }
+
+    let scroll = ui.scroll[1].clamp(0, layout::max_scroll(list.h, rh, rows.len()));
+    ui.scroll[1] = scroll;
+    let (first, count) = layout::visible_range(list.h, rh, scroll, rows.len());
+    let saved = p.save();
+    p.clip(list);
+    for vi in 0..count {
+        let i = first + vi;
+        let c = rows[i];
+        let rr = Rect::new(list.x, list.y + vi as i32 * rh - (scroll % rh), list.w, rh);
+        if rr.bottom() <= list.y || rr.y >= list.bottom() {
+            continue;
+        }
+        let idx = ui.next();
+        let hov = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
+        ui.push_ctx(rr, Act::None, Act::ConnMenu(i));
+        if hov {
+            p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad, rr.h - sc(4)), sc(7), theme::SURFACE, None);
+        }
+
+        // App: click to show only this app.
+        let ar = Rect::new(cols.app.x, rr.y, cols.app.w, rh);
+        let aidx = ui.next();
+        let app_hov = ui.hovered(aidx);
+        let name = c.app.strip_suffix(".exe").unwrap_or(&c.app);
+        p.text(ar, name, p.fonts.text, if app_hov { theme::ACCENT_SOFT } else { theme::TEXT });
+        if ui.conn_filter.is_none() {
+            ui.push_ctx(ar, Act::ConnFilter(c.path.clone()), Act::ConnMenu(i));
+        }
+
+        // Remote: the host name when known, then the address.
+        let addr = if c.remote_ip.contains(':') {
+            format!("[{}]:{}", c.remote_ip, c.remote_port)
+        } else {
+            format!("{}:{}", c.remote_ip, c.remote_port)
+        };
+        match &c.remote_name {
+            Some(n) => {
+                let nw = p.text_width(n, p.fonts.text).min(cols.remote.w);
+                p.text(Rect::new(cols.remote.x, rr.y, nw, rh), n, p.fonts.text, theme::TEXT);
+                let rest = cols.remote.w - nw - sc(10);
+                if rest > sc(40) {
+                    p.text(Rect::new(cols.remote.x + nw + sc(10), rr.y, rest, rh), &addr, p.fonts.small, theme::FAINT);
+                }
+            }
+            None => p.text(Rect::new(cols.remote.x, rr.y, cols.remote.w, rh), &addr, p.fonts.num, theme::MUTED),
+        }
+        let proto = if c.state.is_empty() || c.state == "Established" { c.proto.to_string() } else { format!("{} \u{b7} {}", c.proto, c.state) };
+        p.text(Rect::new(cols.proto.x, rr.y, cols.proto.w, rh), &proto, p.fonts.small, theme::MUTED);
+        p.text_right(Rect::new(cols.age.x, rr.y, cols.age.w, rh), &fmt::age(c.age_secs), p.fonts.num, theme::FAINT);
+    }
+    p.restore(saved);
+    chrome::scrollbar(p, ui, list, rows.len() as i32 * rh, scroll);
+}

@@ -1,0 +1,312 @@
+//! Packet header parsing for the shaper: pure bytes in, facts
+//! out. Walks IPv6 extension headers so nothing slips past.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pkt {
+    pub v6: bool,
+    pub proto: u8,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    pub sport: u16,
+    pub dport: u16,
+    pub tcp_flags: u8,
+    pub payload: usize,
+    /// Offset of the TOS / traffic-class byte, for DSCP marking.
+    pub tos_off: usize,
+    /// Offset of the IPv4 header checksum (0 when v6).
+    pub cksum_off: usize,
+    pub ihl: usize,
+    /// First fragment or unfragmented: ports are meaningful.
+    pub has_ports: bool,
+}
+
+/// Normalize an IPv4-mapped v6 address to a v4 key.
+pub fn unmapped(v6: bool, a: [u8; 16]) -> (bool, [u8; 16]) {
+    if v6 && a[..10] == [0; 10] && a[10] == 0xff && a[11] == 0xff {
+        let mut out = [0u8; 16];
+        out[..4].copy_from_slice(&a[12..]);
+        (false, out)
+    } else {
+        (v6, a)
+    }
+}
+
+pub fn parse(p: &[u8]) -> Option<Pkt> {
+    if p.len() < 20 {
+        return None;
+    }
+    let ver = p[0] >> 4;
+    if ver == 4 {
+        let ihl = ((p[0] & 0x0f) as usize) * 4;
+        if ihl < 20 || p.len() < ihl {
+            return None;
+        }
+        let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+        let frag = u16::from_be_bytes([p[6], p[7]]);
+        let more_or_offset = frag & 0x3fff != 0;
+        let proto = p[9];
+        let mut src = [0u8; 16];
+        let mut dst = [0u8; 16];
+        src[..4].copy_from_slice(&p[12..16]);
+        dst[..4].copy_from_slice(&p[16..20]);
+        let (sport, dport, tcp_flags, payload) = if more_or_offset {
+            // Non-first fragments carry no ports; treat the rest
+            // as data so it stays chargeable.
+            (0, 0, 0, total.saturating_sub(ihl))
+        } else {
+            transport(p, ihl, proto, total)?
+        };
+        Some(Pkt {
+            v6: false,
+            proto,
+            src,
+            dst,
+            sport,
+            dport,
+            tcp_flags,
+            payload,
+            tos_off: 1,
+            cksum_off: 10,
+            ihl,
+            has_ports: !more_or_offset,
+        })
+    } else if ver == 6 {
+        if p.len() < 40 {
+            return None;
+        }
+        let plen = u16::from_be_bytes([p[4], p[5]]) as usize;
+        let mut next = p[6];
+        let mut off = 40usize;
+        // Extension header chain.
+        loop {
+            match next {
+                0 | 43 | 60 => {
+                    if p.len() < off + 2 {
+                        return None;
+                    }
+                    next = p[off];
+                    off += (p[off + 1] as usize + 1) * 8;
+                }
+                44 => {
+                    if p.len() < off + 8 {
+                        return None;
+                    }
+                    next = p[off];
+                    let frag = u16::from_be_bytes([p[off + 2], p[off + 3]]);
+                    if frag & 0xfff8 != 0 {
+                        let mut src = [0u8; 16];
+                        let mut dst = [0u8; 16];
+                        src.copy_from_slice(&p[8..24]);
+                        dst.copy_from_slice(&p[24..40]);
+                        return Some(Pkt {
+                            v6: true,
+                            proto: next,
+                            src,
+                            dst,
+                            sport: 0,
+                            dport: 0,
+                            tcp_flags: 0,
+                            payload: plen.saturating_sub(off - 40),
+                            tos_off: 0, // traffic class spans bytes 0..1
+                            cksum_off: 0,
+                            ihl: 40,
+                            has_ports: false,
+                        });
+                    }
+                    off += 8;
+                }
+                51 => {
+                    if p.len() < off + 2 {
+                        return None;
+                    }
+                    next = p[off];
+                    off += (p[off + 1] as usize + 2) * 4;
+                }
+                _ => break,
+            }
+            if off > p.len() {
+                return None;
+            }
+        }
+        let mut src = [0u8; 16];
+        let mut dst = [0u8; 16];
+        src.copy_from_slice(&p[8..24]);
+        dst.copy_from_slice(&p[24..40]);
+        let total = (40 + plen).min(p.len());
+        let (sport, dport, tcp_flags, payload) = transport(p, off, next, total)?;
+        Some(Pkt {
+            v6: true,
+            proto: next,
+            src,
+            dst,
+            sport,
+            dport,
+            tcp_flags,
+            payload,
+            tos_off: usize::MAX, // marker: v6 traffic class
+            cksum_off: 0,
+            ihl: off,
+            has_ports: true,
+        })
+    } else {
+        None
+    }
+}
+
+fn transport(p: &[u8], off: usize, proto: u8, total: usize) -> Option<(u16, u16, u8, usize)> {
+    match proto {
+        6 => {
+            if p.len() < off + 20 {
+                return None;
+            }
+            let sport = u16::from_be_bytes([p[off], p[off + 1]]);
+            let dport = u16::from_be_bytes([p[off + 2], p[off + 3]]);
+            let flags = p[off + 13];
+            let doff = ((p[off + 12] >> 4) as usize) * 4;
+            // A lying data-offset must not make a data packet
+            // look like a zero-payload control packet.
+            let payload = if doff < 20 || off + doff > total {
+                total.saturating_sub(off)
+            } else {
+                total.saturating_sub(off + doff)
+            };
+            Some((sport, dport, flags, payload))
+        }
+        17 => {
+            if p.len() < off + 8 {
+                return None;
+            }
+            let sport = u16::from_be_bytes([p[off], p[off + 1]]);
+            let dport = u16::from_be_bytes([p[off + 2], p[off + 3]]);
+            Some((sport, dport, 0, total.saturating_sub(off + 8)))
+        }
+        _ => None,
+    }
+}
+
+/// Set DSCP EF on the packet and fix the IPv4 header checksum.
+pub fn mark_ef(p: &mut [u8], info: &Pkt) {
+    if !info.v6 {
+        if p.len() < info.ihl {
+            return;
+        }
+        p[1] = (p[1] & 0x03) | (46 << 2);
+        p[10] = 0;
+        p[11] = 0;
+        let mut sum = 0u32;
+        for i in (0..info.ihl).step_by(2) {
+            sum += u16::from_be_bytes([p[i], p[i + 1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let ck = !(sum as u16);
+        p[10..12].copy_from_slice(&ck.to_be_bytes());
+    } else if p.len() >= 2 {
+        // Traffic class is the high nibble of byte 1 and low
+        // nibble of byte 0; keep flow label and ECN.
+        let tc = (46 << 2) | (p[1] & 0x03);
+        p[0] = (p[0] & 0xf0) | (tc >> 4);
+        p[1] = (p[1] & 0x0f) | ((tc & 0x0f) << 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4_tcp(payload: usize) -> Vec<u8> {
+        let total = 20 + 20 + payload;
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&80u16.to_be_bytes());
+        p[32] = 0x50; // data offset 20
+        p[33] = 0x10; // ACK
+        p
+    }
+
+    #[test]
+    fn v4_tcp_basic() {
+        let b = v4_tcp(100);
+        let k = parse(&b).unwrap();
+        assert!(!k.v6);
+        assert_eq!(k.proto, 6);
+        assert_eq!(k.sport, 1234);
+        assert_eq!(k.dport, 80);
+        assert_eq!(k.payload, 100);
+        assert_eq!(k.tcp_flags, 0x10);
+    }
+
+    #[test]
+    fn pure_ack() {
+        let b = v4_tcp(0);
+        let k = parse(&b).unwrap();
+        assert_eq!(k.payload, 0);
+    }
+
+    #[test]
+    fn lying_data_offset_stays_data() {
+        let mut b = v4_tcp(100);
+        b[32] = 0xf0; // claims 60-byte header
+        let k = parse(&b).unwrap();
+        assert!(k.payload > 0);
+    }
+
+    #[test]
+    fn v6_with_hopbyhop() {
+        let mut p = vec![0u8; 40 + 8 + 20 + 10];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(8 + 20 + 10u16).to_be_bytes());
+        p[6] = 0; // hop-by-hop
+        p[40] = 6; // next: tcp
+        p[41] = 0; // len 0 -> 8 bytes
+        p[48..50].copy_from_slice(&5555u16.to_be_bytes());
+        p[50..52].copy_from_slice(&443u16.to_be_bytes());
+        p[60] = 0x50;
+        let k = parse(&p).unwrap();
+        assert!(k.v6);
+        assert_eq!(k.sport, 5555);
+        assert_eq!(k.dport, 443);
+        assert_eq!(k.payload, 10);
+    }
+
+    #[test]
+    fn ef_mark_keeps_ecn_and_fixes_checksum() {
+        let mut b = v4_tcp(10);
+        b[1] = 0x02; // ECT(0)
+        let k = parse(&b).unwrap();
+        mark_ef(&mut b, &k);
+        assert_eq!(b[1] >> 2, 46);
+        assert_eq!(b[1] & 0x03, 0x02);
+        let mut sum = 0u32;
+        for i in (0..20).step_by(2) {
+            sum += u16::from_be_bytes([b[i], b[i + 1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(sum as u16, 0xffff);
+    }
+
+    #[test]
+    fn mapped_normalization() {
+        let mut a = [0u8; 16];
+        a[10] = 0xff;
+        a[11] = 0xff;
+        a[12..].copy_from_slice(&[192, 168, 1, 5]);
+        let (v6, n) = unmapped(true, a);
+        assert!(!v6);
+        assert_eq!(&n[..4], &[192, 168, 1, 5]);
+    }
+
+    #[test]
+    fn truncated_rejected() {
+        assert!(parse(&[0u8; 5]).is_none());
+        assert!(parse(&[]).is_none());
+    }
+}

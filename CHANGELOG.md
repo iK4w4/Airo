@@ -1,0 +1,311 @@
+# Changelog
+
+## 0.1.0
+
+First release. Airo is a per-app internet priority app for
+Windows 10 and 11: one portable exe that lives in the tray and
+keeps its settings beside itself. Two full debugging passes went
+into this build before it shipped — every thread and hot path
+traced, with a focus on wasted work, accuracy and standard
+behaviour.
+
+- The icon's mark sits at the exact centre of its tile (it was
+  drawn 38 px low), and the same icon is used everywhere: the
+  exe file, Explorer, Task Manager, the taskbar, the window and
+  the tray.
+
+### Fixed
+- **Focus could starve apps for good.** Each background app was
+  capped at the speed it had just measured, and a capped app always
+  measures its cap, so it could never speed up again; an app at
+  0 B/s got no cap at all. Shares are now max-min fair with
+  headroom, sum exactly to the budget, never go to zero, and leave
+  room for every app to grow.
+- **Focus protected Airo itself.** While you looked at Airo's
+  window, Airo counted as "the app you are using" and the game
+  behind it was capped. Airo is now ignored; the last app you used
+  stays protected.
+- **Blocked apps could become impossible to unblock.** They
+  dropped off the list a minute after going quiet. Every app with
+  a saved rule now stays listed, marked Closed when it is not running.
+- **Block didn't cut existing connections.** The firewall only
+  stops new ones; open IPv4 TCP connections are now reset too.
+- **Blocked apps got a moment of network access at every start.**
+  Startup removed all filters and then re-added them; now only
+  stale filters are removed.
+- **The rate engine wiped saved rules.** If the driver failed to
+  load even once (antivirus, a pending update), every Boost and
+  Limit rule and Focus was permanently erased. Rules are now kept,
+  and rows say "Boost paused · rate controls are off".
+- **The engine could spin a CPU core** when the driver kept failing
+  right after opening; it now backs off.
+- **Limits leaked through the small-packet lane.** Small packets
+  and DNS skipped the pacer entirely, so an app made of small
+  packets (games, calls) ignored a low limit. They still skip the
+  queue but now count toward the limit.
+- Quitting from a menu destroyed the window while its own handler
+  was still using it; quitting is now posted.
+- Two threads saving settings at once shared one temp file.
+- Adapter tweaks restored after a crash took effect only at the
+  next reboot; the adapter is now restarted right away.
+- If traffic measurement failed to start or stopped, the Apps list
+  sat empty and said "no network activity yet". Now a banner
+  explains why.
+
+### Faster
+- The engine deep-copied the whole socket table on every pass of
+  its packet loop (every batch and every 50 ms). It now swaps a
+  shared pointer only when the table changes.
+- Per packet, the engine copied the app's path string and
+  scanned the rule lists; it now uses shared keys and one hash
+  lookup.
+- Blocks alone no longer load the packet driver and route every
+  packet on the machine through it: the firewall already enforces
+  them.
+- The window repaints only when there is new data, not on every
+  timer tick.
+- The snapshot is published as one shared pointer instead of being
+  deep-copied by the UI on every paint and every click.
+- The router lookup (all adapters plus the route table) is cached
+  for 30 s instead of being repeated every few seconds.
+- The trace session flushes every 250 ms instead of every second,
+  so speeds follow reality without one-second bursts.
+- The flow tracker's process cache no longer grows forever.
+
+### More accurate
+- Kernel traffic (pid 4: file sharing, some updates) is listed as
+  "System", so the rows add up to the header totals.
+- Totals use the same decimal units as speeds (1 KB = 1000 B);
+  values never show four digits ("1000 KB/s" becomes "1.00 MB/s").
+- The log uses readable UTC timestamps instead of raw seconds.
+
+### Interface
+- Tooltips on every control, explaining what it does and its state
+  (for example "Limited to 100 KB/s each way. Click to remove.").
+- A ⋯ menu in the header: keep running in the tray, reset zoom,
+  open Airo's folder, remove all rules (confirmed) and quit. Quit
+  used to be reachable only from the tray.
+- The Apps count shows how many apps have rules.
+- System has no actions (it is not a file the firewall can match).
+
+### Code
+- The policy builder moved into the pure core with tests; budget,
+  units and timestamp logic gained tests (51 in total).
+- Host builds are warning-free; Windows builds pass
+  `clippy --all-targets -D warnings`.
+
+
+### Interface
+- **Simpler layout** — the view tabs moved into the header beside
+  the live totals, freeing a whole row; a slim status bar replaces
+  the footer and says in words what Airo is doing ("Focus on Steam ·
+  others share 250 KB/s").
+- **Quieter rows** — one row per app with its icon, name, speeds,
+  session total and a 24-second activity graph. A second line
+  appears only when the app has a state (Boosted, Limited to
+  100 KB/s each way, Blocked, Focus share, Closed); ".exe" is
+  dropped from names.
+- **Three actions and a menu** — Boost, Limit and Block stay on
+  each row; everything else lives behind "⋯" (or right-click):
+  Show connections, Open file location, Copy path, End process.
+- **Safer kill** — End process now always asks first, naming the
+  app; the old one-click ✕ beside Block is gone.
+- **Rows hold still under the pointer** — the list no longer
+  reorders while you aim, so a click can't land on an app that
+  just slid into place.
+- **Limit in one field** — the five preset buttons became a single
+  "Limit [100 KB/s ▾]" field: click to type, ▾ for presets
+  (50 KB/s to 10 MB/s, each shown in readable units).
+- **Search** — type anywhere on Apps or Connections to start
+  searching; each view keeps its own search; a clear (✕) button;
+  Esc clears.
+- **Connections** — host names first with the address beside
+  them, TCP state when it is not plain Established, click an app
+  to show only that app, right-click to copy an address or name.
+- **Latency** — ping in large type with its grade and a plain
+  verdict ("Great for gaming, calls and streaming"), a row of
+  Idle / Added by load / Jitter / Loss / Router, and a graph of
+  the last two minutes that scrolls with time and fills the
+  window.
+- **Game Boost** — calmer cards, "Applying…" while Windows works,
+  and the reason when a tweak fails.
+- **Keyboard** — Ctrl+1…4 jump to a view, Shift+Tab goes back,
+  Page Up/Down, Home and End scroll.
+- Antialiased rounded controls and dots; glows removed; one accent.
+- Empty states that explain what to expect.
+
+### Accuracy
+- Header totals count wire traffic only, so VPN traffic is no
+  longer counted twice.
+- An app's session total no longer drops when one of its
+  processes exits, and traffic that arrives just after a process
+  exits still counts for its app.
+- Speeds of an app that went quiet or closed now fall to zero
+  instead of freezing at their last value for a minute.
+- Jitter is measured between samples of the same test server; it
+  used to measure the distance between different servers.
+- The latency graph puts every server's samples on one scale (no
+  more saw-tooth), and lost probes break the line instead of
+  being bridged.
+- A newly swapped-in test server could read as 0 ms ping and an
+  A+ grade until it answered; it now waits for real replies.
+- Packet loss covers the last minute, not the whole session.
+- "Under load" marks on the graph now work with Focus off too.
+- Ping uses the system's millisecond reading to correct the
+  timer instead of capping it half a millisecond low.
+- The router ping targets the default route of the adapter in use.
+- Host names now appear for IPv4 connections (the DNS client
+  reports them as mapped IPv6 addresses, which never matched) and
+  for IPv6 connections (address formats didn't match); a name seen
+  by any app is used when the app's own lookup was not seen.
+- Rate engine attribution: flow addresses from the packet driver
+  are byte-reversed host order and never matched packets; sockets
+  bound to 0.0.0.0 or "::" (most UDP apps, dual-stack apps) now
+  attribute too.
+- Turning the Latency Guard off now really gives Focus its full
+  budget back.
+- Apps with equal values (every idle app) keep a stable order.
+
+### Fixed
+- The rate engine re-issued an overlapped read on every timeout,
+  stacking reads into one buffer with an OVERLAPPED that had gone
+  out of scope; one read is now kept in flight and cancelled
+  cleanly on shutdown.
+- The engine policy was rebuilt from hash-map order and looked
+  "changed" on every tick; it is now canonical.
+- Turning a Game Boost tweak on or off froze the window for
+  seconds (the UI and sampler waited on the tweak lock during the
+  adapter restart).
+- Re-applying a tweak after a failed restore could overwrite the
+  saved original values.
+- Adapter tweaks never saw the driver's own option labels (they
+  are registry values, not subkeys), and an option without a
+  "Disabled" choice could be written to "0"; such options are now
+  left alone.
+- Adapter restart treated a failed device-key open as success.
+- App icons could be destroyed while the window still drew them.
+- Icons were fetched without COM initialized on the worker thread.
+- Launching without elevation could start nothing: the elevated
+  copy found the exiting copy's single-instance lock and quit.
+- The tray icon vanished when the portable exe was moved, never
+  came back after Explorer restarted, and right-click opened its
+  menu twice.
+- Double-click on a row toggled Boost even when the clicks were
+  meant for another button.
+- Touchpad scrolling with small steps did nothing.
+- Hover stayed lit after the pointer left the window.
+- At high zoom the minimum window size could exceed the screen.
+- The rate field accepted some non-digit characters as digits.
+- Clipboard memory leaked when copying failed.
+- Engine shapers of apps that were no longer limited were kept
+  forever.
+
+
+### Added
+- **Speed sparklines** — every app row now carries a 24-second
+  mini graph of its total rate, violet while boosted, otherwise
+  the dominant direction's color. Trends at a glance, no extra
+  clicks.
+- **Full column sorting** — DOWN, UP, LINKS and NAME all sort
+  the Apps list now (click the header again to reverse); the
+  comparator is one pure, tested function.
+- **Search everywhere** — the search box now lives on the
+  Connections view too, filtering by app, remote name, address
+  or protocol; the Apps search also matches full paths. Ctrl+F
+  focuses it wherever you are.
+- **Keyboard navigation** — Tab cycles the four views; Up/Down
+  arrows scroll the active list; editors keep their keys.
+- **Live counts** — the toolbar shows how many apps (or
+  connections) are being watched.
+- **Calibrated latency graph** — quarter gridlines and a
+  top-right scale label so the line has units; the idle baseline
+  is dashed; samples under load draw 2px.
+- **Latency readout** — jitter, loss and router hop in one line
+  beside the verdicts.
+- **Clickable boost cards** — the whole Game Boost card toggles
+  now, not just the switch; cards light up on hover.
+- **Row hover** — Apps rows highlight under the cursor; right
+  click works across the whole row, not just the name column.
+- **Smarter empty states** — "No apps match “x”" when a filter
+  is active instead of the plain empty-list message.
+- **Rounded window corners** on Windows 11 (ignored gracefully
+  on 10), on top of the existing dark title bar.
+
+### Changed
+- Deeper charcoal + violet theme with a single elevation scale
+  (background < row < panel < hover) and hairline borders;
+  segmented pill tabs replace the underline strip; buttons,
+  toggles, presets and the banner (now with a severity bar)
+  were restyled to match.
+
+### Fixed
+- Row icons no longer go blank after the process cache passes
+  256 apps: the cache empties safely — a handle is only ever
+  used inside the paint that fetched it, and rows re-fetch
+  every paint.
+- Unconnected UDP sockets (remote 0.0.0.0:0) no longer show as
+  fake "connections"; they still count as links and still
+  attribute engine traffic.
+- The shutdown path no longer calls DestroyWindow on a window
+  that the quit path already destroyed.
+
+### Added
+- **Live per-app view** — apps using the network right now, with smooth
+  per-app download and upload speeds, session totals and open-link counts.
+  Speeds come from a private ETW session on the kernel network provider;
+  loopback is excluded and VPN legs are counted once.
+- **Boost** — an app's traffic goes first and is marked for expedited
+  forwarding (DSCP EF).
+- **Limit** — cap an app to a set rate in KB/s, uploads and downloads,
+  with a global rate and quick presets.
+- **Block** — cut an app from the network entirely via persistent Windows
+  Filtering Platform filters keyed by app path; survives restarts.
+- **Kill** — end an app and its child processes, with a two-step confirm
+  and a protected-system list.
+- **Focus mode** — while one app is boosted (or the foreground app is
+  protected), every other background app shares one capped budget, split
+  by measured demand.
+- **Latency view** — live round-trip, idle baseline, extra delay and a grade,
+  with a sample graph and Gaming / Calls / Streaming verdicts.
+- **Latency Guard** — while Focus is on, automatically trims the background
+  budget when load inflates ping, and restores it when the line is clean.
+- **Connections view** — where each app is talking, with resolved names
+  (per-app DNS), protocol, ports and age; filter to a single app.
+- **Game Boost** — five reversible system tweaks: adapter power saving,
+  interrupt moderation, Game DVR, power plan and app priority. Each is
+  snapshotted first, applied, read back from Windows, and restored to the
+  exact original on failure, on toggle-off, and on quit; a crash is healed
+  on the next launch.
+- **Tray** — minimize and close to tray, left-click toggle, right-click menu
+  (open, minimize-to-tray, remove all rules, quit); single-instance with
+  show-on-second-launch.
+- Flat slate + violet interface, fixed-width number slots, computed layout,
+  virtual scrolling, double-buffered painting, per-monitor DPI awareness.
+- **Zoom** — Ctrl+mouse wheel, Ctrl+plus and Ctrl+minus scale the whole
+  interface from 80% to 200% (Ctrl+0 resets); the level is remembered
+  between runs and combines with the screen's own DPI scaling.
+- Footer brand icons render exactly as drawn: the Telegram plane is a
+  cut-out inside its circle, and samples taken under load are marked in
+  violet on the latency graph, matching its caption.
+- Fixed a crash when opening Game Boost at high zoom: the rows' switches
+  carry an empty label, and an empty text buffer's pointer is the
+  dangling address 2, which the Windows text draw reads even at length
+  zero. Empty text is now skipped, as it draws nothing anyway.
+- Fixed names overlapping in the Apps and Connections lists: when the
+  list is scrolled, the first row is shifted up by the scroll remainder
+  and painted straight over the column headers. Rows are now clipped
+  to the list area. The Connections columns also keep every slot on
+  narrow windows — the remote column used to vanish entirely.
+- App logos are crisp now: rows used the shell's 16x16 small icon,
+  stretched over 50 pixels at high zoom. They now come from the
+  shell's 48x48 extra-large list, with the 32x32 icon as fallback.
+- Footer credit © 2026 iK4w4 with Telegram and GitHub buttons.
+
+### Notes
+- Rate controls (Boost, Limit, Focus, Guard) use an embedded
+  signed packet driver, isolated in one module. If the driver cannot load,
+  the app runs fully without it and those controls are hidden; Block, Kill,
+  monitoring, Latency, Connections and Game Boost still work.
+- If the app ever crashes, it writes what happened to airo-crash.log
+  beside the exe before it goes down.
+- Requires administrator rights (requested at launch).

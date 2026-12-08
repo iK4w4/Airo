@@ -1,0 +1,7 @@
+/target
+*.tmp
+airo.cfg
+airo-tweaks.bak
+airo.log
+airo.log.1
+/engine
