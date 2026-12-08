@@ -26,6 +26,12 @@
 
 ## Screenshots
 
+![Apps — live speeds, Boost, Limit and Block](screenshots/apps.png)
+*Apps — every app on the network, with live speeds and activity graphs; Discord boosted, Steam limited*
+
+![Latency — ping, jitter, loss and the two-minute graph](screenshots/latency.png)
+*Latency — ping graded and explained in plain words, with the last two minutes as a graph*
+
 ![Game Boost — five reversible tweaks](screenshots/game-boost.png)
 *Game Boost — five reversible tweaks, each one saved first and restored exactly*
 
