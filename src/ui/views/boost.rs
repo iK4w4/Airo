@@ -35,6 +35,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     ui.scroll[3] = scroll;
     let saved = p.save();
     p.clip(view);
+    ui.clip = Some(view);
     for (i, row) in snap.tweaks.iter().enumerate() {
         let rr = Rect::new(x, y + i as i32 * (rh + gap) - scroll, w, rh);
         if rr.bottom() <= view.y || rr.y >= view.bottom() {
@@ -65,12 +66,13 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             for k in 0..3 {
                 p.dot(sr.x + sc(8) + k * sc(10), sr.y + sr.h / 2, sc(2), theme::WARN);
             }
-            ui.push(rr, Act::None);
+            ui.push(rr.intersect(view), Act::None);
         } else {
             chrome::draw_switch(p, ui, sr, on, hov);
-            ui.push(rr, Act::Tweak(id));
+            ui.push(rr.intersect(view), Act::Tweak(id));
         }
     }
+    ui.clip = None;
     p.restore(saved);
     chrome::scrollbar(p, ui, view, total, scroll);
 }

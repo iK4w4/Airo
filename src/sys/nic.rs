@@ -63,7 +63,8 @@ pub fn restart(adapter_guid: &str) -> Result<(), String> {
                 continue;
             }
             let mut buf = [0u16; 128];
-            let mut len = buf.len() as u32;
+            // The length is in BYTES, not elements.
+            let mut len = (buf.len() * 2) as u32;
             let mut kind = 0u32;
             let name = wide("NetCfgInstanceId");
             let rc = windows_sys::Win32::System::Registry::RegQueryValueExW(
@@ -126,6 +127,12 @@ pub struct Param {
     pub name: String,
     pub desc: String,
     pub options: Vec<(String, String)>,
+    /// The driver's declared type for the value ("enum",
+    /// "int", "dword", …), lowercased; empty when undeclared.
+    /// Writing a string where the driver declared a number
+    /// makes the tweak a no-op that still verifies — the
+    /// registry holds what we wrote, the driver ignores it.
+    pub ptype: String,
 }
 
 /// All advanced properties of the adapter at `key`, read from
@@ -150,7 +157,13 @@ pub fn params(key: &str) -> Vec<Param> {
             .filter(|(name, _)| !name.is_empty())
             .map(|(name, v)| (name, v.as_sz().unwrap_or_default()))
             .collect();
-        out.push(Param { name, desc, options });
+        let ptype = reg::read(HKEY_LOCAL_MACHINE, &pk, "Type")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_sz())
+            .unwrap_or_default()
+            .to_lowercase();
+        out.push(Param { name, desc, options, ptype });
     }
     out
 }

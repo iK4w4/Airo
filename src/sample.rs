@@ -180,7 +180,11 @@ pub fn sampler(app: Arc<App>) {
                 agg.hist.pop_front();
             }
         }
-        st.paths.retain(|_, a| a.last_active.elapsed() < Duration::from_secs(60));
+        // Session totals are cumulative for the whole run: an
+        // app that moved bytes keeps its aggregate (and its
+        // total) even after it exits. Only silent, zero-byte
+        // entries age out.
+        st.paths.retain(|_, a| a.session_down + a.session_up > 0 || a.last_active.elapsed() < Duration::from_secs(60));
         if tick.is_multiple_of(20) {
             let mut live: HashSet<u32> = st.pid_paths.keys().copied().collect();
             live.extend(st.socket_pids.iter().copied());
@@ -564,7 +568,11 @@ pub fn latency_loop(app: Arc<App>) {
                     // Fast fall, slow rise.
                     baseline[idx] += 0.9 * (ms - baseline[idx]);
                 } else {
-                    baseline[idx] += 0.001 * (ms - baseline[idx]);
+                    // 1% per probe: a route change to a slower
+                    // path re-baselines in about a minute. The
+                    // old 0.1% took a quarter of an hour and
+                    // read as permanent "added by load".
+                    baseline[idx] += 0.01 * (ms - baseline[idx]);
                 }
                 if let Some(prev) = last_rtt[idx] {
                     // RFC 3550 style: smoothed |D| between
@@ -591,9 +599,9 @@ pub fn latency_loop(app: Arc<App>) {
             }
         }
         if tick.is_multiple_of(8) {
-            if let Some(gw) = icmp::gateway_ip() {
-                gateway = echo.ping(&gw);
-            }
+            // No gateway, no router tile: never keep showing a
+            // stale value from before the route went away.
+            gateway = icmp::gateway_ip().and_then(|gw| echo.ping(&gw));
         }
 
         // Primary: the closest reflector that has answered and is

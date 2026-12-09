@@ -6,6 +6,7 @@ use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, 
 use windows_sys::Win32::System::Registry::*;
 
 use super::{from_wide, wide};
+use crate::core::codec::{dehex, hex, hex_bytes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Val {
@@ -42,25 +43,35 @@ pub fn read(root: HKEY, key: &str, name: &str) -> Result<Option<Val>, u32> {
         if rc != ERROR_SUCCESS {
             return Err(rc);
         }
-        let mut kind = 0u32;
-        let mut len = 0u32;
-        let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len);
-        if rc == ERROR_FILE_NOT_FOUND {
-            RegCloseKey(h);
-            return Ok(None);
-        }
-        if rc != ERROR_SUCCESS {
-            RegCloseKey(h);
-            return Err(rc);
-        }
-        let mut bytes = vec![0u8; len as usize];
-        let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, bytes.as_mut_ptr(), &mut len);
+        // Size-then-read, retried: a value that grows between
+        // the two queries answers ERROR_MORE_DATA, which is a
+        // race, not a failure.
+        const ERROR_MORE_DATA: u32 = 234;
+        let mut attempt = 0;
+        let val = loop {
+            attempt += 1;
+            let mut kind = 0u32;
+            let mut len = 0u32;
+            let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len);
+            if rc == ERROR_FILE_NOT_FOUND {
+                break Ok(None);
+            }
+            if rc != ERROR_SUCCESS {
+                break Err(rc);
+            }
+            let mut bytes = vec![0u8; len as usize];
+            let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, bytes.as_mut_ptr(), &mut len);
+            if rc == ERROR_MORE_DATA && attempt < 3 {
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                break Err(rc);
+            }
+            bytes.truncate(len as usize);
+            break Ok(Some(Val { kind, bytes }));
+        };
         RegCloseKey(h);
-        if rc != ERROR_SUCCESS {
-            return Err(rc);
-        }
-        bytes.truncate(len as usize);
-        Ok(Some(Val { kind, bytes }))
+        val
     }
 }
 
@@ -163,24 +174,15 @@ impl Snapshot {
     }
 }
 
-fn hex(s: &str) -> String {
-    s.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
-}
-fn dehex(s: &str) -> Option<String> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let b: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
-    String::from_utf8(b?).ok()
-}
-fn hex_bytes(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+/// Snapshot value bytes: like the codec's, but empty is a
+/// real value here (a registry value can hold zero bytes), so
+/// it decodes to an empty vec instead of None. Byte-based —
+/// never slices the string (see codec::dehex_bytes).
 fn dehex_bytes(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
+    if s.is_empty() {
+        return Some(Vec::new());
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    crate::core::codec::dehex_bytes(s)
 }
 
 /// Enumerate the values of a key as (name, value). Driver

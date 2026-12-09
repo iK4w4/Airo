@@ -272,6 +272,10 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
         if trace.Value == u64::MAX {
             let rc = unsafe { GetLastError() };
             shared.set_error(Some(describe(rc)));
+            // No consumer is coming: stop the session instead
+            // of leaving it running with nobody draining it
+            // for the rest of the run.
+            stop(&shared);
             return;
         }
         let rc = unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };

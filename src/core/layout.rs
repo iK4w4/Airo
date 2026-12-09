@@ -22,6 +22,18 @@ impl Rect {
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
+    /// The overlap of two boxes (empty when they don't touch).
+    /// Hit regions for scrolled rows/cards are pushed through
+    /// this against the visible list area: painting is clipped,
+    /// and now clicking is too — a half-scrolled row must not
+    /// answer clicks in the band above the list.
+    pub fn intersect(&self, o: Rect) -> Rect {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let r = self.right().min(o.right());
+        let b = self.bottom().min(o.bottom());
+        Rect::new(x, y, (r - x).max(0), (b - y).max(0))
+    }
     /// The same box, vertically centered in `row` at height `h`.
     pub fn center_in(&self, row: Rect, h: i32) -> Rect {
         Rect::new(self.x, row.y + (row.h - h) / 2, self.w, h)

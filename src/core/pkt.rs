@@ -43,7 +43,10 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         }
         let total = u16::from_be_bytes([p[2], p[3]]) as usize;
         let frag = u16::from_be_bytes([p[6], p[7]]);
-        let more_or_offset = frag & 0x3fff != 0;
+        // Only a nonzero fragment OFFSET means "not the first
+        // fragment". The More-Fragments bit is set on a first
+        // fragment too, and a first fragment carries the ports.
+        let more_or_offset = frag & 0x1fff != 0;
         let proto = p[9];
         let mut src = [0u8; 16];
         let mut dst = [0u8; 16];
@@ -203,9 +206,12 @@ pub fn mark_ef(p: &mut [u8], info: &Pkt) {
         let ck = !(sum as u16);
         p[10..12].copy_from_slice(&ck.to_be_bytes());
     } else if p.len() >= 2 {
-        // Traffic class is the high nibble of byte 1 and low
-        // nibble of byte 0; keep flow label and ECN.
-        let tc = (46 << 2) | (p[1] & 0x03);
+        // Traffic class spans the low nibble of byte 0 and the
+        // high nibble of byte 1; its low two bits are the ECN,
+        // which live in byte 1's high nibble — not in the low
+        // bits of byte 1, which are flow label.
+        let ecn = (p[1] >> 4) & 0x03;
+        let tc = (46 << 2) | ecn;
         p[0] = (p[0] & 0xf0) | (tc >> 4);
         p[1] = (p[1] & 0x0f) | ((tc & 0x0f) << 4);
     }
@@ -291,6 +297,40 @@ mod tests {
             sum = (sum & 0xffff) + (sum >> 16);
         }
         assert_eq!(sum as u16, 0xffff);
+    }
+
+    #[test]
+    fn v4_first_fragment_keeps_ports() {
+        let mut b = v4_tcp(100);
+        // More-Fragments set, offset zero: a first fragment.
+        b[6] = 0x20;
+        b[7] = 0x00;
+        let k = parse(&b).unwrap();
+        assert!(k.has_ports);
+        assert_eq!(k.sport, 1234);
+        assert_eq!(k.dport, 80);
+        // A later fragment (offset nonzero) has no ports.
+        b[7] = 0x01;
+        let k = parse(&b).unwrap();
+        assert!(!k.has_ports);
+    }
+
+    #[test]
+    fn v6_ef_mark_keeps_ecn() {
+        let mut p = vec![0u8; 40 + 20];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&20u16.to_be_bytes());
+        p[6] = 6; // tcp
+        // Traffic class low bits (ECN) = 0b10, in byte 1's
+        // high nibble; byte 1's low nibble is flow label.
+        p[1] = 0x20; // ECN = 2 (ECT(0)), flow label high bits 0
+        p[48] = 0x50;
+        let k = parse(&p).unwrap();
+        assert!(k.v6);
+        mark_ef(&mut p, &k);
+        let tc = ((p[0] & 0x0f) << 4) | (p[1] >> 4);
+        assert_eq!(tc >> 2, 46, "DSCP must be EF");
+        assert_eq!(tc & 0x03, 2, "ECN must survive the marking");
     }
 
     #[test]

@@ -43,7 +43,14 @@ impl Guard {
     }
 
     pub fn eval(&mut self, s: &Sample) -> f32 {
-        if !s.focus_on || !s.probe_alive {
+        if !s.focus_on {
+            // A new Focus session starts clean: cuts and bloat
+            // evidence from an earlier session must not carry
+            // over into this one.
+            *self = Self::new();
+            return 1.0;
+        }
+        if !s.probe_alive {
             return self.mult;
         }
         let extra = match s.extra {
@@ -124,18 +131,22 @@ mod tests {
     }
 
     #[test]
-    fn off_and_dead_hold() {
+    fn off_resets_dead_holds() {
         let mut g = Guard::new();
         for i in 0..20 {
             g.eval(&s(i * 1000, 200.0, 0.9));
         }
         let m = g.multiplier();
-        let mut off = s(99_000, 500.0, 1.0);
-        off.focus_on = false;
-        assert_eq!(g.eval(&off), m);
+        assert!(m < 1.0);
+        // Probes dead: hold the state, cuts survive a blip.
         let mut dead = s(100_000, 500.0, 1.0);
         dead.probe_alive = false;
         assert_eq!(g.eval(&dead), m);
+        // Focus off: the next session starts from a clean 1.0.
+        let mut off = s(101_000, 500.0, 1.0);
+        off.focus_on = false;
+        assert_eq!(g.eval(&off), 1.0);
+        assert_eq!(g.multiplier(), 1.0);
     }
 
     #[test]

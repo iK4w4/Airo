@@ -28,21 +28,23 @@ pub fn signal_existing() -> bool {
 
 pub fn acquire() -> Result<Instance, ()> {
     unsafe {
-        let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\Airo").as_ptr());
-        if m.is_null() {
-            return Err(()); // fail closed
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let e = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\Airo.Show").as_ptr());
-            if !e.is_null() {
-                SetEvent(e);
-                CloseHandle(e);
-            }
-            CloseHandle(m);
-            return Err(());
-        }
+        // The show event is created BEFORE the mutex: a second
+        // launch that lands between the two creations must
+        // still find the event to signal. (With the mutex
+        // first, that launch saw ALREADY_EXISTS, failed to open
+        // a not-yet-created event, and exited silently.)
         let e = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\Airo.Show").as_ptr());
         if e.is_null() {
+            return Err(()); // fail closed
+        }
+        let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\Airo").as_ptr());
+        if m.is_null() {
+            CloseHandle(e);
+            return Err(());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            SetEvent(e);
+            CloseHandle(e);
             CloseHandle(m);
             return Err(());
         }

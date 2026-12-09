@@ -68,6 +68,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
     let (first, count) = layout::visible_range(list.h, rh, scroll, rows.len());
     let saved = p.save();
     p.clip(list);
+    ui.clip = Some(list);
     for vi in 0..count {
         let i = first + vi;
         let rr = Rect::new(list.x, list.y + vi as i32 * rh - (scroll % rh), list.w, rh);
@@ -77,6 +78,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
         let protected = snap.focus && snap.protected.as_deref() == Some(rows[i].path.as_str());
         row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.limit_kb);
     }
+    ui.clip = None;
     p.restore(saved);
     chrome::scrollbar(p, ui, list, rows.len() as i32 * rh, scroll);
 }

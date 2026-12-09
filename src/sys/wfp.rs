@@ -218,6 +218,13 @@ impl Wfp {
                 if FwpmFilterCreateEnumHandle0(self.engine, &t, &mut eh) != 0 {
                     continue;
                 }
+                // Collect first, delete after: deleting entries
+                // from under an open enum handle shifts the
+                // rest back past the handle's position, so the
+                // next page skipped entries it never showed
+                // (past ~64 blocked apps, some blocks survived
+                // a "remove all").
+                let mut keys = Vec::new();
                 loop {
                     let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
                     let mut n = 0u32;
@@ -225,23 +232,22 @@ impl Wfp {
                         break;
                     }
                     let slice = std::slice::from_raw_parts(entries, n as usize);
-                    let mut keys = Vec::new();
                     for &f in slice {
                         if guid_eq(&(*f).subLayerKey, &SUBLAYER) && !keep.iter().any(|k| guid_eq(k, &(*f).filterKey)) {
                             keys.push((*f).filterKey);
                         }
                     }
                     FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
-                    for k in keys {
-                        if FwpmFilterDeleteByKey0(self.engine, &k) == 0 {
-                            removed += 1;
-                        }
-                    }
                     if n < 256 {
                         break;
                     }
                 }
                 FwpmFilterDestroyEnumHandle0(self.engine, eh);
+                for k in keys {
+                    if FwpmFilterDeleteByKey0(self.engine, &k) == 0 {
+                        removed += 1;
+                    }
+                }
             }
             removed
         }

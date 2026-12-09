@@ -98,10 +98,16 @@ pub fn split_budget(demands: &[u64], budget: u64) -> Vec<u64> {
         let add = each + if extra > 0 { extra -= 1; 1 } else { 0 };
         shares[i] = if base { shares[i] + add } else { add };
     }
-    for v in &mut shares {
-        if *v == 0 {
-            *v = 1;
-        }
+    // Everyone gets at least 1 while the budget can pay for
+    // it, smallest shares first. A budget smaller than the app
+    // count cannot floor everyone — the rest stay 0 (no cap) —
+    // but the sum is exact either way.
+    let sum: u64 = shares.iter().sum();
+    let mut zeros: Vec<usize> = (0..n).filter(|&i| shares[i] == 0).collect();
+    zeros.sort_by_key(|&i| asks[i]);
+    let affordable = zeros.len().min(budget.saturating_sub(sum) as usize);
+    for &i in zeros.iter().take(affordable) {
+        shares[i] = 1;
     }
     shares
 }
@@ -185,8 +191,11 @@ mod tests {
     }
 
     #[test]
-    fn tiny_budget_never_yields_zero() {
+    fn tiny_budget_sum_stays_exact() {
+        // Budget 2 across 3 apps cannot give everyone 1 AND
+        // sum to 2; the exact sum wins.
         let s = split_budget(&[100, 100, 100], 2);
-        assert!(s.iter().all(|&v| v >= 1));
+        assert_eq!(s.iter().sum::<u64>(), 2);
+        assert_eq!(s.iter().filter(|&&v| v >= 1).count(), 2);
     }
 }

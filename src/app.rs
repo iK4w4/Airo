@@ -24,6 +24,11 @@ pub enum Cmd {
     Tweak(TweakId, bool),
     RemoveAll,
     EngineDown,
+    /// Shutdown: the control thread finishes the command it is
+    /// on, then exits, so main can join it before restoring
+    /// tweaks — an in-flight tweak must never land AFTER the
+    /// restore-everything pass.
+    Quit,
 }
 
 #[derive(Clone)]
@@ -137,6 +142,11 @@ pub fn control_loop(app: Arc<App>) {
         None => return,
     };
     let wfp = wfp::Wfp::open().ok();
+    if wfp.is_none() {
+        // The rows will still show Blocked from the saved
+        // state; the log is where the truth lives.
+        app.store.log_line("filter engine unavailable at startup; saved blocks not re-asserted");
+    }
     // Re-assert persisted blocks; sweep anything orphaned first.
     if let Some(w) = &wfp {
         let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
@@ -247,6 +257,7 @@ pub fn control_loop(app: Arc<App>) {
                 };
                 app.store.log_line(&format!("rate engine unavailable, rules kept: {reason}"));
             }
+            Cmd::Quit => break,
         }
     }
 }

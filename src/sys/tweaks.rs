@@ -94,7 +94,7 @@ impl Tweaks {
     /// with tweaks applied: restore everything before anything
     /// else touches the system.
     fn load_and_heal(&mut self) {
-        let text = match self.store.read("airo-tweaks.bak") {
+        let text = match self.store.read_anywhere("airo-tweaks.bak") {
             Some(t) => t,
             None => return,
         };
@@ -167,9 +167,11 @@ impl Tweaks {
             out.push_str(&format!("prio {pid} {created} {class}\n"));
         }
         if out.is_empty() {
-            let _ = std::fs::remove_file(self.store.path("airo-tweaks.bak"));
-        } else {
-            let _ = self.store.write("airo-tweaks.bak", &out);
+            self.store.remove_anywhere("airo-tweaks.bak");
+        } else if self.store.write_anywhere("airo-tweaks.bak", &out).is_err() {
+            // Nowhere would take the restore points: say so in
+            // the log — silently losing them strands tweaks.
+            self.store.log_line("could not save tweak restore points anywhere");
         }
     }
 
@@ -293,7 +295,14 @@ impl Tweaks {
             if PowerGetActiveScheme(std::ptr::null_mut(), &mut cur) != 0 || cur.is_null() {
                 return Err("cannot read the active power plan".into());
             }
-            self.plan_orig = Some(guid_bytes(&*cur));
+            // First capture wins: a re-apply while the tweak
+            // is already on must not overwrite the true
+            // original with the plan Airo itself set — the
+            // restore would strand the PC on High Performance
+            // while reporting success.
+            if self.plan_orig.is_none() {
+                self.plan_orig = Some(guid_bytes(&*cur));
+            }
             windows_sys::Win32::Foundation::LocalFree(cur as *mut _);
             let mut rc = PowerSetActiveScheme(std::ptr::null_mut(), &HIGH_PERF);
             if rc != 0 {
@@ -509,7 +518,10 @@ fn is_moderation(p: &super::nic::Param) -> bool {
 /// The property's own "off" value: the enum option the driver
 /// labels Disabled/Off. A property with options but no off
 /// option is left alone (None) — writing "0" there could pick
-/// some other mode. A property with no option list takes "0".
+/// some other mode. A property with no option list takes zero
+/// IN THE DRIVER'S DECLARED TYPE: a numeric property written
+/// as a string is ignored by the driver while still passing
+/// Airo's own read-back.
 fn off_value(p: &super::nic::Param) -> Option<Val> {
     for (value, label) in &p.options {
         let l = label.trim().to_lowercase();
@@ -518,7 +530,10 @@ fn off_value(p: &super::nic::Param) -> Option<Val> {
         }
     }
     if p.options.is_empty() {
-        Some(Val::sz("0"))
+        match p.ptype.as_str() {
+            "int" | "long" | "word" | "dword" => Some(Val::dword(0)),
+            _ => Some(Val::sz("0")),
+        }
     } else {
         None
     }

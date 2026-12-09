@@ -60,6 +60,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let (first, count) = layout::visible_range(list.h, rh, scroll, rows.len());
     let saved = p.save();
     p.clip(list);
+    ui.clip = Some(list);
     for vi in 0..count {
         let i = first + vi;
         let c = rows[i];
@@ -105,6 +106,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         p.text(Rect::new(cols.proto.x, rr.y, cols.proto.w, rh), &proto, p.fonts.small, theme::MUTED);
         p.text_right(Rect::new(cols.age.x, rr.y, cols.age.w, rh), &fmt::age(c.age_secs), p.fonts.num, theme::FAINT);
     }
+    ui.clip = None;
     p.restore(saved);
     chrome::scrollbar(p, ui, list, rows.len() as i32 * rh, scroll);
 }

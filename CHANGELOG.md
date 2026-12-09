@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.2.0
+
+A full deep audit of every module — user interface, traffic
+engine, tweaks, registry, persistence — with every finding
+checked against the code before it was fixed.
+
+### Fixed
+- **Turning on Limit or Boost could take the whole PC offline.**
+  With the rate engine running, every packet on the machine
+  passes through it, and the old capture loop could wedge with
+  the capture still open — traffic went in and never came out.
+  The engine is rebuilt around a simple blocking reader plus a
+  scheduler, and it now fails open by design: the driver queues
+  are set with the correct parameters, a watchdog ends the
+  session if the scheduler ever stalls, repeated send failures
+  close the capture at once, and a full queue reinjects instead
+  of dropping. Any engine failure now costs the shaping, never
+  the connection.
+- **The power plan's original could be lost.** Applying the
+  Game Boost power plan twice overwrote the saved original
+  with the plan Airo itself had set, so turning it off
+  "restored" High Performance and left the PC on it. The
+  first capture now wins, like every other tweak.
+- **Remove all rules could leave blocks behind.** The filter
+  sweep deleted entries while paging through them, which
+  skipped everything past the first page (about 64 blocked
+  apps). It now collects every key first, then deletes.
+- **Fragmented IPv4 traffic lost its ports.** A first
+  fragment (offset zero, More-Fragments set) was read as
+  "no ports", so that traffic escaped attribution. Only a
+  nonzero offset means port-less now.
+- **Boost marking corrupted IPv6 ECN bits.** The new traffic
+  class took its low bits from the flow label instead of the
+  old ECN. EF still lands; the ECN now survives.
+- **A rate edit leaked across views.** Starting a Limit edit
+  and jumping views with Ctrl+1–4 left the edit open in the
+  background: navigation keys died, typed digits went into an
+  invisible buffer, and Enter could commit a rate never seen.
+  Switching views now closes the edit.
+- **Half-scrolled rows answered clicks above the list.** Row
+  and card hit regions were pushed unclipped while painting
+  was clipped: clicks on the column headings' lower edge were
+  swallowed by the row below, and a mostly-hidden Game Boost
+  card could be toggled by clicking the intro text. Hit
+  regions are now clipped to the visible list, like the paint.
+- **Session totals reset** for an app that had been closed
+  for a minute and ran again. Totals are cumulative for the
+  whole run now; only zero-byte entries age out.
+- **The latency baseline adapted up far too slowly** after a
+  route or VPN change (0.1% per probe — a quarter of an hour
+  of phantom "added by load"). It now rises at 1% per probe
+  and re-baselines in about a minute.
+- **Latency Guard kept old cuts across Focus sessions.** Its
+  ring and multiplier now reset when Focus turns off, so a
+  new session starts from a clean budget.
+- **A hand-edited config could crash startup.** A malformed
+  unicode token in a saved path made the hex decoder slice a
+  character in half and panic. Decoding is byte-based now,
+  and an empty path token is rejected instead of becoming a
+  phantom rule.
+- **The Router tile kept its last value** after the default
+  gateway went away. No gateway, no router reading.
+- **Tweak restore points could be silently lost** when Airo
+  runs from a read-only folder: tweaks applied with no
+  snapshot saved, so a crash left them in place forever.
+  They now fall back to %LOCALAPPDATA%\Airo, and a total
+  failure is written to the log.
+- **Adapter off-values are written in the driver's declared
+  type.** A numeric property used to get a string "0", which
+  the driver ignored while Airo's read-back still passed.
+- **End process re-verifies identity at kill time.** A pid
+  recycled between the match and the kill is no longer
+  terminated by mistake.
+- **Quitting mid-tweak could leave the tweak applied.** The
+  control thread is now drained and joined before the
+  restore-everything pass runs.
+- **Traffic and name sessions stop** when their consumer
+  cannot open, instead of running undrained until exit.
+- **Size races are retried** when reading the registry and
+  the socket/adapter tables, instead of failing or reading
+  as empty for a cycle.
+- **A second launch in the startup gap** could exit without
+  showing the running window. The show event now exists
+  before the instance mutex.
+
 ## 0.1.0
 
 First release. Airo is a per-app internet priority app for

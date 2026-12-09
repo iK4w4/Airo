@@ -125,10 +125,10 @@ fn main() {
     sys::dns::start(app.names.clone());
 
     // Workers.
-    {
+    let control_thread = {
         let a = app.clone();
-        std::thread::spawn(move || app::control_loop(a));
-    }
+        std::thread::spawn(move || app::control_loop(a))
+    };
     {
         let a = app.clone();
         std::thread::spawn(move || sample::sampler(a));
@@ -153,6 +153,11 @@ fn main() {
     }
 
     // Shutdown: restore every system change, stop sessions.
+    // The control thread is drained and joined FIRST: a tweak
+    // command still in flight must land before the restore
+    // pass, never after it.
+    app.send(app::Cmd::Quit);
+    let _ = control_thread.join();
     app.stop.store(true, Ordering::Relaxed);
     app.engine.publish(model::Policy::default());
     app.engine.stop.store(true, Ordering::Relaxed);

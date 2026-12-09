@@ -256,7 +256,10 @@ impl<'a> Paint<'a> {
             }
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-            GdipCreateSolidFill(argb(c, 255), &mut brush);
+            if GdipCreateSolidFill(argb(c, 255), &mut brush) != 0 || brush.is_null() {
+                GdipDeleteGraphics(graphics);
+                return;
+            }
             // Every subpath goes into ONE path, filled once.
             // Filling subpaths one by one paints a nested
             // subpath solid — the Telegram plane inside its

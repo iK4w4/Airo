@@ -185,32 +185,36 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
             }
         }
         CloseHandle(snap);
-        // Roots: processes whose image path matches.
-        let mut roots: Vec<u32> = Vec::new();
+        // Roots: processes whose image path matches. Each
+        // root's create time is captured AT the match: a pid
+        // alone is not an identity, (pid, create time) is.
+        let mut set: Vec<(u32, u64)> = Vec::new();
         for (&pid, (_, name)) in &all {
             if pid == self_pid || pid <= 4 || protected(name) {
                 continue;
             }
             if let Some(p) = query_path(pid) {
                 if p.to_lowercase() == target {
-                    roots.push(pid);
+                    if let Some(t) = create_time(pid) {
+                        set.push((pid, t));
+                    }
                 }
             }
         }
         // Expand to children (parent pid + create-time check).
-        let mut set: Vec<u32> = roots.clone();
         loop {
             let before = set.len();
             for (&pid, (parent, name)) in &all {
-                if set.contains(&pid) || protected(name) || pid == self_pid {
+                if set.iter().any(|&(p, _)| p == pid) || protected(name) || pid == self_pid {
                     continue;
                 }
-                if set.contains(parent) {
+                if let Some(&(_, ptime)) = set.iter().find(|&&(p, _)| p == *parent) {
                     // Parent pid alone can be reused; require the
                     // child to have been born after the parent.
-                    match (create_time(pid), create_time(*parent)) {
-                        (Some(c), Some(p)) if c >= p => set.push(pid),
-                        _ => {}
+                    if let Some(c) = create_time(pid) {
+                        if c >= ptime {
+                            set.push((pid, c));
+                        }
                     }
                 }
             }
@@ -218,12 +222,16 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
                 break;
             }
         }
-        // Deepest first: sort by create time descending.
-        let mut with_time: Vec<(u32, u64)> =
-            set.iter().filter_map(|&p| create_time(p).map(|t| (p, t))).collect();
-        with_time.sort_by_key(|x| std::cmp::Reverse(x.1));
+        // Deepest first: youngest first.
+        set.sort_by_key(|x| std::cmp::Reverse(x.1));
         let mut killed = 0;
-        for (pid, _) in with_time {
+        for (pid, t) in set {
+            // Re-verify identity at the moment of the kill: if
+            // the pid was recycled since the match, its create
+            // time differs and it is NOT the app the user picked.
+            if create_time(pid) != Some(t) {
+                continue;
+            }
             let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
             if !h.is_null() {
                 if TerminateProcess(h, 1) != 0 {

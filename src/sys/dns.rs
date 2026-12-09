@@ -228,6 +228,9 @@ pub fn start(shared: Arc<Names>) {
         logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 { EventRecordCallback: Some(on_event) };
         let trace = unsafe { OpenTraceW(&mut logfile) };
         if trace.Value == u64::MAX {
+            // Same rule as the traffic session: no consumer,
+            // no lingering session.
+            stop(&shared);
             return;
         }
         unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };

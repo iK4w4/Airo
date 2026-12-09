@@ -34,21 +34,38 @@ fn v4_bytes(v: u32) -> [u8; 16] {
 }
 
 fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
-    let mut size = 0u32;
     let table_kind = if tcp { TCP_TABLE_OWNER_PID_ALL } else { UDP_TABLE_OWNER_PID };
     unsafe {
-        if tcp {
-            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, table_kind, 0);
-        } else {
-            GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, family, table_kind, 0);
+        // Size-then-fill, retried: if the table grows between
+        // the two calls the fill answers ERROR_INSUFFICIENT_
+        // BUFFER (122). Returning empty there emptied the
+        // engine's fallback attribution for a whole scan cycle.
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut filled = false;
+        for _ in 0..3 {
+            let mut size = 0u32;
+            if tcp {
+                GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, table_kind, 0);
+            } else {
+                GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, family, table_kind, 0);
+            }
+            buf = vec![0u8; size as usize + 4096];
+            let mut fill_size = buf.len() as u32;
+            let rc = if tcp {
+                GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut fill_size, 0, family, table_kind, 0)
+            } else {
+                GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut fill_size, 0, family, table_kind, 0)
+            };
+            if rc == ERROR_SUCCESS {
+                filled = true;
+                break;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
         }
-        let mut buf = vec![0u8; size as usize + 4096];
-        let rc = if tcp {
-            GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, family, table_kind, 0)
-        } else {
-            GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, family, table_kind, 0)
-        };
-        if rc != ERROR_SUCCESS {
+        if !filled {
             return Vec::new();
         }
         let n = *(buf.as_ptr() as *const u32) as usize;
@@ -174,14 +191,16 @@ pub fn adapters() -> Vec<Adapter> {
     let mut size = 16 * 1024u32;
     let mut buf = vec![0u8; size as usize];
     let family = AF_UNSPEC as u32;
-    let mut rc = unsafe {
-        GetAdaptersAddresses(family, flags, std::ptr::null(), buf.as_mut_ptr() as *mut _, &mut size)
-    };
-    if rc == ERROR_BUFFER_OVERFLOW {
+    // Retry while the adapter list keeps outgrowing the buffer
+    // (an adapter arriving mid-call): one retry was not enough
+    // on a busy machine and the whole list read as empty.
+    let mut rc = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..4 {
+        rc = unsafe { GetAdaptersAddresses(family, flags, std::ptr::null(), buf.as_mut_ptr() as *mut _, &mut size) };
+        if rc != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
         buf = vec![0u8; size as usize];
-        rc = unsafe {
-            GetAdaptersAddresses(family, flags, std::ptr::null(), buf.as_mut_ptr() as *mut _, &mut size)
-        };
     }
     if rc != ERROR_SUCCESS {
         return Vec::new();

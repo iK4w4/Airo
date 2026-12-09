@@ -89,6 +89,9 @@ pub struct UiState {
     pub conn_rows: Vec<(String, String, Option<String>, u16)>,
     /// When the hovered region last changed (tooltip delay).
     pub hover_since: std::time::Instant,
+    /// Hit-region clip while a scrolled list is drawn; see
+    /// `clipped()`. Set by the list views, cleared each paint.
+    pub clip: Option<Rect>,
 }
 
 impl UiState {
@@ -112,6 +115,7 @@ impl UiState {
             sort_desc: true,
             conn_rows: Vec::new(),
             hover_since: std::time::Instant::now(),
+            clip: None,
         }
     }
 
@@ -147,6 +151,11 @@ impl UiState {
             self.tab = t;
             self.hover = None;
             self.search_focus = false;
+            // A rate edit belongs to the Apps view. Leaving it
+            // open across a switch hid it: nav keys died and
+            // typed digits went into an invisible buffer that
+            // Enter could still commit.
+            self.rate_edit = None;
         }
     }
 
@@ -157,13 +166,30 @@ impl UiState {
 
     pub fn begin_paint(&mut self) {
         self.regions.clear();
+        self.clip = None;
+    }
+
+    /// While a scrolled list is being drawn, every region is
+    /// intersected with the clip box (see the field) — the same
+    /// box painting is clipped to. A half-scrolled row paints
+    /// clipped; without this its region still answered clicks
+    /// in the band above the list (over the headings, or the
+    /// Game Boost intro). Regions are always pushed (possibly
+    /// empty) so hover indices stay aligned.
+    fn clipped(&self, rect: Rect) -> Rect {
+        match self.clip {
+            Some(c) => rect.intersect(c),
+            None => rect,
+        }
     }
 
     pub fn push(&mut self, rect: Rect, act: Act) {
+        let rect = self.clipped(rect);
         self.regions.push(Region { rect, act, ctx: None, tip: None });
     }
 
     pub fn push_ctx(&mut self, rect: Rect, act: Act, ctx: Act) {
+        let rect = self.clipped(rect);
         self.regions.push(Region { rect, act, ctx: Some(ctx), tip: None });
     }
 

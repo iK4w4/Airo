@@ -22,20 +22,14 @@ const SYS_BYTES: &[u8] = include_bytes!("../../vendor/WinDivert64.sys");
 // so these pointers stay valid for the process lifetime.
 pub type OpenFn = unsafe extern "system" fn(*const u8, i32, i16, u64) -> isize;
 pub type RecvFn = unsafe extern "system" fn(isize, *mut u8, u32, *mut u32, *mut u8) -> i32;
-pub type RecvExFn = unsafe extern "system" fn(
-    isize,
-    *mut u8,
-    u32,
-    *mut u32,
-    u64,
-    *mut u8,
-    *mut u32,
-    *mut windows_sys::Win32::System::IO::OVERLAPPED,
-) -> i32;
 pub type SendFn = unsafe extern "system" fn(isize, *const u8, u32, *mut u32, *const u8) -> i32;
 pub type CloseFn = unsafe extern "system" fn(isize) -> i32;
 pub type ShutdownFn = unsafe extern "system" fn(isize, i32) -> i32;
 pub type SetParamFn = unsafe extern "system" fn(isize, u32, u64) -> i32;
+// Note: WinDivertGetParam is BOOL + out-pointer, NOT a value
+// return — a wrong signature here once made a readback check
+// refuse to run on a healthy driver. It is not loaded: queue
+// tuning is best-effort and nothing gates on it any more.
 
 pub const ADDR_LEN: usize = 80;
 pub const LAYER_NETWORK: i32 = 0;
@@ -43,14 +37,19 @@ pub const LAYER_FLOW: i32 = 2;
 pub const FLAG_SNIFF: u64 = 0x0001;
 pub const FLAG_RECV_ONLY: u64 = 0x0004;
 pub const SHUTDOWN_RECV: i32 = 0x1;
+pub const SHUTDOWN_BOTH: i32 = 0x3;
+// The documented 2.2 WINDIVERT_PARAM enum. (Queue length is 0;
+// 2 is queue SIZE in bytes — a build that set "length" through
+// 2 was silently refused by the driver for being under the
+// size minimum, and never knew.)
+pub const PARAM_QUEUE_LENGTH: u32 = 0;
 pub const PARAM_QUEUE_TIME: u32 = 1;
-pub const PARAM_QUEUE_LEN: u32 = 2;
+pub const PARAM_QUEUE_SIZE: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub struct Api {
     pub open: OpenFn,
     pub recv: RecvFn,
-    pub recv_ex: RecvExFn,
     pub send: SendFn,
     pub close: CloseFn,
     pub shutdown: ShutdownFn,
@@ -81,7 +80,6 @@ pub fn load(exe_dir: &std::path::Path, writable: bool) -> Result<Api, String> {
         Ok(Api {
             open: std::mem::transmute::<usize, OpenFn>(get("WinDivertOpen")?),
             recv: std::mem::transmute::<usize, RecvFn>(get("WinDivertRecv")?),
-            recv_ex: std::mem::transmute::<usize, RecvExFn>(get("WinDivertRecvEx")?),
             send: std::mem::transmute::<usize, SendFn>(get("WinDivertSend")?),
             close: std::mem::transmute::<usize, CloseFn>(get("WinDivertClose")?),
             shutdown: std::mem::transmute::<usize, ShutdownFn>(get("WinDivertShutdown")?),
