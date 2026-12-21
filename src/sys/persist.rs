@@ -1,5 +1,11 @@
 //! Portable persistence beside the exe: atomic writes, a small
-//! rotating log, and a writability probe done once at startup.
+//! rotating log, a writability probe done once at startup, and
+//! the config recovery rules.
+//!
+//! Config contract: a file that cannot be read as a config is
+//! copied aside as airo.cfg.bak before anything overwrites it,
+//! and a config this build only partly understands keeps the
+//! lines it did not understand. Rules are never lost silently.
 
 use std::fs;
 use std::io::Write;
@@ -15,6 +21,9 @@ pub struct Store {
     /// One writer at a time: two threads saving at once shared one
     /// temp file and could rename a half-written one into place.
     write: Mutex<()>,
+    /// Lines of airo.cfg this build did not understand, kept so
+    /// they are written back untouched.
+    pub unknown: Mutex<Vec<String>>,
 }
 
 impl Store {
@@ -24,7 +33,7 @@ impl Store {
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
         let writable = probe(&dir);
-        Self { dir, writable, log: Mutex::new(()), write: Mutex::new(()) }
+        Self { dir, writable, log: Mutex::new(()), write: Mutex::new(()), unknown: Mutex::new(Vec::new()) }
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -48,6 +57,29 @@ impl Store {
         f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
         fs::rename(&tmp, &final_p).map_err(|e| e.to_string())
+    }
+
+    /// Copy a file aside before it is replaced, so a bad config
+    /// is recoverable. One backup is kept, but it is always the
+    /// file about to be replaced: an older .bak must not stop a
+    /// later corrupt config from being backed up before the
+    /// next save overwrites it.
+    pub fn backup(&self, name: &str) {
+        let src = self.path(name);
+        let dst = self.path(&format!("{name}.bak"));
+        if !src.exists() {
+            return;
+        }
+        if dst.exists() {
+            let same = match (fs::read(&src), fs::read(&dst)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+        }
+        let _ = fs::copy(&src, &dst);
     }
 
     /// Fallback copies for files that MUST survive (the tweak
@@ -128,3 +160,33 @@ fn probe(dir: &Path) -> bool {
         Err(_) => false,
     }
 }
+
+/// Read and parse the config, applying the recovery rules from
+/// core::config: a file that cannot be trusted is copied aside as
+/// airo.cfg.bak before anything overwrites it, and lines this
+/// build does not understand are kept for the next save.
+pub fn load_config(store: &Store) -> (crate::core::settings::State, Option<String>) {
+    let bytes = fs::read(store.path("airo.cfg")).ok();
+    if let Some(b) = &bytes {
+        if let Ok(text) = std::str::from_utf8(b) {
+            *lock(&store.unknown) = crate::core::config::unknown_lines(text);
+        }
+    }
+    let loaded = crate::core::config::recover(bytes);
+    if loaded.needs_backup() {
+        store.backup("airo.cfg");
+    }
+    let note = loaded.note();
+    if let Some(n) = &note {
+        store.log_line(n);
+    }
+    (loaded.state(), note)
+}
+
+/// Serialize the state with the unknown lines preserved.
+pub fn save_config(store: &Store, state: &crate::core::settings::State) -> Result<(), String> {
+    let unknown = lock(&store.unknown).clone();
+    let text = crate::core::settings::serialize_with(state, &unknown);
+    store.write("airo.cfg", &text)
+}
+

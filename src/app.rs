@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-
 use crate::core::settings::{Mode, State};
 use crate::model::{LatencySnap, Snapshot, TweakId};
 use crate::sys::engine::EngineShared;
@@ -24,6 +23,22 @@ pub enum Cmd {
     Tweak(TweakId, bool),
     RemoveAll,
     EngineDown,
+    /// Save the current rules under a name (replacing one of the
+    /// same name).
+    SaveProfile(String),
+    /// Replace the live rules with a saved profile's.
+    ApplyProfile(String),
+    DeleteProfile(String),
+    /// Add or replace a schedule for a path.
+    SetSchedule(crate::core::settings::Schedule),
+    /// Remove every schedule for a path.
+    ClearSchedule(String),
+    /// Opt-in auto-boost of a foreground game.
+    AutoBoost(bool),
+    /// Monthly download budget in MB; 0 turns it off.
+    BudgetMb(u32),
+    /// Write the usage history out as CSV beside the exe.
+    ExportUsage,
     /// Shutdown: the control thread finishes the command it is
     /// on, then exits, so main can join it before restoring
     /// tweaks — an in-flight tweak must never land AFTER the
@@ -67,6 +82,19 @@ pub struct App {
     /// it cannot change mid-session, and re-resolving after an
     /// adapter restart races the adapter coming back.
     pub adapter_guid: Mutex<Option<String>>,
+    /// Why the firewall filter engine is not available, when it
+    /// is not: saved blocks are on disk but not enforced.
+    pub filter_error: Mutex<Option<String>>,
+    /// Daily usage history, owned by the sampler and saved on a
+    /// slow cadence.
+    pub usage: Mutex<crate::core::usage::Usage>,
+    /// Local UTC offset in minutes. The sampler re-resolves it
+    /// on a slow cadence: DST and travel change it under a
+    /// running Airo, and schedules/usage must follow.
+    pub tz_offset_min: Mutex<i32>,
+    /// A note shown once in the banner (config recovery, export
+    /// done), cleared when the user dismisses it.
+    pub notice: Mutex<Option<String>>,
     pub tx: Mutex<std::sync::mpsc::Sender<Cmd>>,
     pub rx: Mutex<Option<std::sync::mpsc::Receiver<Cmd>>>,
 }
@@ -74,16 +102,18 @@ pub struct App {
 impl App {
     pub fn new() -> Arc<Self> {
         let store = Arc::new(persist::Store::new());
-        let state = Arc::new(Mutex::new(
-            store.read("airo.cfg").map(|t| crate::core::settings::parse(&t)).unwrap_or_default(),
-        ));
+        let (state, note) = persist::load_config(&store);
+        let usage = store
+            .read("airo-usage.txt")
+            .map(|t| crate::core::usage::parse(&t))
+            .unwrap_or_default();
         let (tx, rx) = std::sync::mpsc::channel();
         let tw = tweaks::Tweaks::new(store.clone());
         let tweak_rows = tw.shared_rows.clone();
         let tweaks = Arc::new(Mutex::new(tw));
         Arc::new(Self {
             store,
-            state,
+            state: Arc::new(Mutex::new(state)),
             snap: Mutex::new(Arc::new(Snapshot::default())),
             engine: EngineShared::new(),
             traffic: etw::Shared::new(),
@@ -97,6 +127,10 @@ impl App {
             tweak_rows,
             load_bps: std::sync::atomic::AtomicU64::new(0),
             adapter_guid: Mutex::new(None),
+            filter_error: Mutex::new(None),
+            usage: Mutex::new(usage),
+            tz_offset_min: Mutex::new(local_offset_minutes()),
+            notice: Mutex::new(note),
             tx: Mutex::new(tx),
             rx: Mutex::new(Some(rx)),
         })
@@ -130,7 +164,6 @@ impl App {
         }
         None
     }
-
 }
 
 /// The control thread: every system mutation happens here, one
@@ -144,18 +177,27 @@ pub fn control_loop(app: Arc<App>) {
     let wfp = wfp::Wfp::open().ok();
     if wfp.is_none() {
         // The rows will still show Blocked from the saved
-        // state; the log is where the truth lives.
+        // state; the log and the banner are where the truth lives.
+        let why = "Windows would not open the firewall filter engine, so saved Block rules are not being enforced right now.";
+        *crate::sys::lock(&app.filter_error) = Some(why.to_string());
         app.store.log_line("filter engine unavailable at startup; saved blocks not re-asserted");
     }
     // Re-assert persisted blocks; sweep anything orphaned first.
     if let Some(w) = &wfp {
         let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
         w.sweep_except(&blocked);
+        let mut failed = 0usize;
         for path in blocked {
             if let Err(e) = w.block(&path) {
                 app.store.log_line(&format!("block restore failed for {path}: {e}"));
                 crate::sys::lock(&app.state).blocked.remove(&path);
+                failed += 1;
             }
+        }
+        if failed > 0 {
+            *crate::sys::lock(&app.notice) = Some(format!(
+                "{failed} saved Block rule(s) could not be re-applied and were removed; the rest are in force."
+            ));
         }
         persist_state(&app);
     }
@@ -172,6 +214,9 @@ pub fn control_loop(app: Arc<App>) {
                 } else {
                     st.modes.insert(path, mode);
                 }
+                // A manual change ends the "this came from a
+                // profile" label: the rules are the user's now.
+                st.settings.profile.clear();
                 drop(st);
                 persist_state(&app);
             }
@@ -196,10 +241,14 @@ pub fn control_loop(app: Arc<App>) {
                         } else {
                             st.blocked.remove(&path);
                         }
+                        st.settings.profile.clear();
                         drop(st);
                         persist_state(&app);
                     }
-                    Err(e) => app.store.log_line(&format!("block change failed: {e}")),
+                    Err(e) => {
+                        app.store.log_line(&format!("block change failed: {e}"));
+                        *crate::sys::lock(&app.notice) = Some(format!("Block could not be applied: {e}"));
+                    }
                 }
             }
             Cmd::Kill(path) => {
@@ -242,7 +291,9 @@ pub fn control_loop(app: Arc<App>) {
                 let mut st = crate::sys::lock(&app.state);
                 st.modes.clear();
                 st.blocked.clear();
+                st.schedules.clear();
                 st.settings.focus = false;
+                st.settings.profile.clear();
                 drop(st);
                 persist_state(&app);
             }
@@ -257,6 +308,105 @@ pub fn control_loop(app: Arc<App>) {
                 };
                 app.store.log_line(&format!("rate engine unavailable, rules kept: {reason}"));
             }
+            Cmd::SaveProfile(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let mut st = crate::sys::lock(&app.state);
+                let p = st.capture(&name);
+                st.profiles.retain(|x| x.name != name);
+                st.profiles.push(p);
+                st.settings.profile = name;
+                drop(st);
+                persist_state(&app);
+            }
+            Cmd::ApplyProfile(name) => {
+                let mut st = crate::sys::lock(&app.state);
+                if let Some(p) = st.profiles.iter().find(|p| p.name == name).cloned() {
+                    st.apply_profile(&p);
+                    drop(st);
+                    // Blocks are firewall state, not just a list:
+                    // reconcile the filters with the profile, and
+                    // never leave a Block saved that the firewall
+                    // refused — the row would read Blocked while
+                    // traffic flows.
+                    let want: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
+                    let mut failed = 0usize;
+                    match &wfp {
+                        Some(w) => {
+                            w.sweep_except(&want);
+                            for path in &want {
+                                if let Err(e) = w.block(path) {
+                                    app.store.log_line(&format!("profile block failed for {path}: {e}"));
+                                    crate::sys::lock(&app.state).blocked.remove(path);
+                                    failed += 1;
+                                }
+                            }
+                        }
+                        None => {
+                            if !want.is_empty() {
+                                *crate::sys::lock(&app.notice) = Some(
+                                    "Profile applied, but the filter engine is unavailable: its Block rules are saved, not enforced.".into(),
+                                );
+                            }
+                        }
+                    }
+                    if failed > 0 {
+                        *crate::sys::lock(&app.notice) = Some(format!(
+                            "Profile applied, but {failed} Block rule(s) could not be enforced and were removed."
+                        ));
+                    }
+                    persist_state(&app);
+                }
+            }
+            Cmd::DeleteProfile(name) => {
+                let mut st = crate::sys::lock(&app.state);
+                st.profiles.retain(|p| p.name != name);
+                if st.settings.profile == name {
+                    st.settings.profile.clear();
+                }
+                drop(st);
+                persist_state(&app);
+            }
+            Cmd::SetSchedule(sc) => {
+                let mut st = crate::sys::lock(&app.state);
+                st.schedules.retain(|s| s.path != sc.path);
+                st.schedules.push(sc);
+                drop(st);
+                persist_state(&app);
+            }
+            Cmd::ClearSchedule(path) => {
+                let mut st = crate::sys::lock(&app.state);
+                st.schedules.retain(|s| s.path != path);
+                drop(st);
+                persist_state(&app);
+            }
+            Cmd::AutoBoost(on) => {
+                // Auto-boost is an overlay on the effective modes;
+                // it writes no saved rule, so toggling it leaves
+                // nothing behind to take back.
+                crate::sys::lock(&app.state).settings.autoboost = on;
+                persist_state(&app);
+            }
+            Cmd::BudgetMb(mb) => {
+                crate::sys::lock(&app.state).settings.budget_mb = mb.min(10_000_000);
+                persist_state(&app);
+            }
+            Cmd::ExportUsage => {
+                let text = crate::core::usage::export_csv(&crate::sys::lock(&app.usage));
+                match app.store.write("airo-usage.csv", &text) {
+                    Ok(()) => {
+                        let p = app.store.path("airo-usage.csv");
+                        *crate::sys::lock(&app.notice) = Some(format!("Usage exported to {}", p.display()));
+                        app.store.log_line(&format!("usage exported to {}", p.display()));
+                    }
+                    Err(e) => {
+                        *crate::sys::lock(&app.notice) = Some(format!("Usage export failed: {e}"));
+                        app.store.log_line(&format!("usage export failed: {e}"));
+                    }
+                }
+            }
             Cmd::Quit => break,
         }
     }
@@ -268,11 +418,34 @@ pub fn default_adapter_guid() -> Option<String> {
 }
 
 pub fn persist_state(app: &App) {
-    let st = crate::sys::lock(&app.state);
-    let text = crate::core::settings::serialize(&st);
-    drop(st);
-    if let Err(e) = app.store.write("airo.cfg", &text) {
+    // Clone under the lock, write after dropping it: the atomic
+    // write + fsync must not stall the sampler and UI.
+    let st = crate::sys::lock(&app.state).clone();
+    if let Err(e) = persist::save_config(&app.store, &st) {
         app.store.log_line(&format!("settings save failed: {e}"));
     }
 }
 
+/// Local UTC offset in minutes, from the Windows time zone. Used
+/// for the day rollover in usage history and the schedule clock.
+pub(crate) fn local_offset_minutes() -> i32 {
+    use windows_sys::Win32::System::Time::*;
+    unsafe {
+        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        // GetTimeZoneInformation returns 1 (standard) or 2
+        // (daylight); the constants are not exported by this
+        // windows-sys version.
+        const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+        const TIME_ZONE_ID_STANDARD: u32 = 1;
+        let kind = GetTimeZoneInformation(&mut tz) as u32;
+        let bias = if kind == TIME_ZONE_ID_DAYLIGHT {
+            tz.Bias + tz.DaylightBias
+        } else if kind == TIME_ZONE_ID_STANDARD {
+            tz.Bias + tz.StandardBias
+        } else {
+            tz.Bias
+        };
+        // Bias is minutes west of UTC, so the offset is its negative.
+        (-bias) as i32
+    }
+}

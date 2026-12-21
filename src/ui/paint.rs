@@ -159,6 +159,13 @@ impl<'a> Paint<'a> {
         self.text_align(r, s, f, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
+    /// Wrapped multi-line text, top-aligned. For the confirm
+    /// subject: the user must see the whole thing being
+    /// destroyed, not one ellipsized line of it.
+    pub fn text_wrap(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
+        self.text_align(r, s, f, c, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
     /// Right-aligned text in a fixed slot: digits never move.
     pub fn text_right(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
         self.text_align(r, s, f, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);

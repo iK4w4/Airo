@@ -256,7 +256,10 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         } else {
             None
         };
-        shared.set_state(EngineState::Running);
+        // The state says Running only once the reader thread is
+        // actually draining the capture: a session that dies
+        // between the open and the first receive must not read
+        // as "running" for even one tick.
         let err = shaper(a, handle, &shared, &pol);
         // Session over: closing the capture hands every packet
         // back to the machine, whatever state the queues are in.
@@ -278,6 +281,12 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
             shared.set_state(EngineState::Unavailable(e));
             shared.wait_wake(backoff * 1000);
             backoff = (backoff * 2).min(25);
+        } else {
+            // A clean end (policy emptied, or stop): no rate
+            // policy is active any more, and the state must say
+            // so rather than leaving "Running" over a closed
+            // capture.
+            shared.set_state(EngineState::Idle);
         }
     }
 }
@@ -360,6 +369,8 @@ fn shaper(a: Api, handle: isize, shared: &EngineShared, initial: &Policy) -> Opt
         let (a2, stop2, hb2, h2) = (a, reader_stop.clone(), heartbeat.clone(), health.clone());
         std::thread::spawn(move || reader_loop(a2, handle, tx, stop2, hb2, h2))
     };
+    // The reader exists now: the session is really running.
+    shared.set_state(EngineState::Running);
 
     let result = 'session: loop {
         heartbeat.store(now_ns(), Ordering::Relaxed);

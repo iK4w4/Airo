@@ -81,6 +81,9 @@ impl Wfp {
         };
         let rc = unsafe { FwpmSubLayerAdd0(engine, &sub, std::ptr::null_mut()) };
         if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
+            // Close the engine handle: returning Err used to drop
+            // it on the floor and leak the WFP session.
+            unsafe { FwpmEngineClose0(engine) };
             return Err(format!("sublayer add failed ({rc})"));
         }
         Ok(w)

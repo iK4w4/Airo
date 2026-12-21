@@ -9,6 +9,10 @@ pub const HIST_LEN: usize = 48;
 /// Latency graph history: 300 probes at 400 ms = two minutes.
 pub const LATENCY_RING: usize = 300;
 
+/// Longer per-app history for the detail view: 720 ticks at
+/// 500 ms = six minutes.
+pub const LONG_HIST_LEN: usize = 720;
+
 #[derive(Clone, Debug)]
 pub struct AppRow {
     pub path: String,
@@ -27,6 +31,11 @@ pub struct AppRow {
     /// Recent total rate samples, bytes/sec, oldest first: the
     /// row's sparkline. One sample per sampler tick (500 ms).
     pub hist: Vec<f32>,
+    /// Longer history for the app detail view (six minutes).
+    pub long_hist: Vec<f32>,
+    /// A schedule is deciding this app's mode right now, and
+    /// which one, so the row can say so.
+    pub scheduled: Option<Mode>,
 }
 
 impl AppRow {
@@ -240,6 +249,36 @@ pub struct Snapshot {
     pub lost_events: bool,
     /// Why traffic measurement is not running, when it is not.
     pub traffic_error: Option<String>,
+    /// The WFP filter engine could not be opened: saved Block
+    /// rules are on disk but not enforced right now.
+    pub filter_error: Option<String>,
+    /// Drift between the saved rules and what the engine runs.
+    pub drift: Vec<String>,
+    /// Today's total bytes moved (all apps), for the budget bar.
+    pub today_bytes: u64,
+    /// This month's total bytes moved, for the budget alert.
+    pub month_bytes: u64,
+    /// Names of the saved profiles, for the profile menu.
+    pub profiles: Vec<String>,
+    /// The profile last applied, if any.
+    pub active_profile: String,
+    /// Schedules that are firing right now, as (app name, mode).
+    pub schedules_active: Vec<(String, Mode)>,
+    /// Every saved schedule, for the detail panel.
+    pub schedules: Vec<crate::core::settings::Schedule>,
+    /// Opt-in auto-boost of a foreground game.
+    pub autoboost: bool,
+    /// Local UTC offset in minutes, for schedule copy in the UI.
+    pub tz_offset_min: i32,
+    /// Monthly budget in MB (0 = none).
+    pub budget_mb: u32,
+}
+
+impl Snapshot {
+    /// The schedule saved for this path, if any.
+    pub fn schedule_for(&self, path: &str) -> Option<&crate::core::settings::Schedule> {
+        self.schedules.iter().find(|s| s.path == path)
+    }
 }
 
 impl Default for Snapshot {
@@ -264,6 +303,17 @@ impl Default for Snapshot {
             folder_writable: true,
             lost_events: false,
             traffic_error: None,
+            filter_error: None,
+            drift: Vec::new(),
+            today_bytes: 0,
+            month_bytes: 0,
+            profiles: Vec::new(),
+            active_profile: String::new(),
+            schedules_active: Vec::new(),
+            schedules: Vec::new(),
+            autoboost: false,
+            tz_offset_min: 0,
+            budget_mb: 0,
         }
     }
 }
@@ -299,6 +349,8 @@ mod tests {
             running: true,
             focus_share: None,
             hist: Vec::new(),
+            long_hist: Vec::new(),
+            scheduled: None,
         }
     }
 

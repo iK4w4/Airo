@@ -76,7 +76,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
             continue;
         }
         let protected = snap.focus && snap.protected.as_deref() == Some(rows[i].path.as_str());
-        row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.limit_kb);
+        row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.limit_kb, snap.filter_error.is_none());
     }
     ui.clip = None;
     p.restore(saved);
@@ -94,6 +94,7 @@ fn row(
     rate: bool,
     protected: bool,
     limit_kb: u32,
+    filter_ok: bool,
 ) {
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
@@ -121,7 +122,9 @@ fn row(
     }
 
     // Name, plus one short state line only when there is a state.
-    let (state, state_color) = state_line(a, protected, limit_kb, rate);
+    // The name area opens the detail panel; the row's own region
+    // still answers right-click everywhere.
+    let (state, state_color) = state_line(a, protected, limit_kb, rate, filter_ok);
     let name_color = if a.blocked || !a.running { theme::MUTED } else { theme::TEXT };
     let display = display_name(&a.name);
     if state.is_empty() {
@@ -129,6 +132,10 @@ fn row(
     } else {
         p.text(Rect::new(cols.name.x, mid - sc(17), cols.name.w, sc(18)), &display, p.fonts.text, name_color);
         p.text(Rect::new(cols.name.x, mid + sc(1), cols.name.w, sc(16)), &state, p.fonts.small, state_color);
+    }
+    if a.is_file() {
+        ui.push_ctx(Rect::new(cols.name.x, rr.y, cols.name.w, rr.h), Act::AppDetail(a.path.clone()), Act::AppMenu(a.path.clone()));
+        ui.tip("Details: six-minute graph, schedule and actions. Right-click for more.");
     }
 
     // Rates: value right-aligned, unit in a fixed slot.
@@ -178,11 +185,16 @@ fn display_name(name: &str) -> String {
     }
 }
 
-fn state_line(a: &AppRow, protected: bool, limit_kb: u32, rate: bool) -> (String, windows_sys::Win32::Foundation::COLORREF) {
+fn state_line(a: &AppRow, protected: bool, limit_kb: u32, rate: bool, filter_ok: bool) -> (String, windows_sys::Win32::Foundation::COLORREF) {
     if !a.is_file() {
         return ("Windows kernel traffic".into(), theme::FAINT);
     }
     if a.blocked {
+        // Never claim a block that is not being enforced: the
+        // rule is saved, the firewall is not applying it.
+        if !filter_ok {
+            return ("Block saved \u{b7} firewall unavailable, not enforced".into(), theme::WARN);
+        }
         return ("Blocked from the network".into(), theme::BAD);
     }
     if !rate && a.mode != Mode::Free {
@@ -190,10 +202,20 @@ fn state_line(a: &AppRow, protected: bool, limit_kb: u32, rate: bool) -> (String
         return (format!("{what} paused \u{b7} rate controls are off"), theme::WARN);
     }
     match a.mode {
-        Mode::Boost => ("Boosted \u{b7} sent first".into(), theme::ACCENT_SOFT),
+        Mode::Boost => {
+            if a.scheduled == Some(Mode::Boost) {
+                ("Boosted by a schedule \u{b7} sent first".into(), theme::ACCENT_SOFT)
+            } else {
+                ("Boosted \u{b7} sent first".into(), theme::ACCENT_SOFT)
+            }
+        }
         Mode::Limit => {
             let (v, u) = fmt::rate(limit_kb as f64 * 1000.0);
-            (format!("Limited to {v} {u} each way"), theme::ACCENT_SOFT)
+            if a.scheduled == Some(Mode::Limit) {
+                (format!("Limited to {v} {u} each way by a schedule"), theme::ACCENT_SOFT)
+            } else {
+                (format!("Limited to {v} {u} each way"), theme::ACCENT_SOFT)
+            }
         }
         Mode::Free => {
             if protected {

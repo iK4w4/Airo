@@ -2,32 +2,34 @@
 //! shares. Pure: the sampler calls it every tick and compares the
 //! result with the running policy, so it must be canonical.
 
-use crate::core::settings::{Mode, State};
+use std::collections::HashMap;
+
+use crate::core::settings::Mode;
 use crate::model::Policy;
 
-/// Build the engine policy. `extra_caps` are Focus shares;
-/// `blocked` the blocked paths (WFP enforces them; the engine
-/// also drops their packets while it happens to be running).
-pub fn build(st: &State, extra_caps: &[(String, u64)], blocked: &[String]) -> Policy {
-    let limit = st.settings.limit_kb as u64 * 1000;
-    let mut caps: Vec<(String, u64)> = st
-        .modes
+/// Build the engine policy from the *effective* modes (manual
+/// rules with any firing schedule laid over them).
+pub fn build_modes(
+    modes: &HashMap<String, Mode>,
+    settings: &crate::core::settings::Settings,
+    extra_caps: &[(String, u64)],
+    blocked: &[String],
+) -> Policy {
+    let limit = settings.limit_kb as u64 * 1000;
+    let mut caps: Vec<(String, u64)> = modes
         .iter()
         .filter(|(_, m)| **m == Mode::Limit)
         .map(|(p, _)| (p.clone(), limit))
         .collect();
     for (p, c) in extra_caps {
-        // A manual Limit wins over a Focus share for the same app.
-        if !caps.iter().any(|(x, _)| x == p) {
+        // A zero share would mean "no cap" to the engine, so it is
+        // never handed over as one; a manual Limit wins over a
+        // Focus share for the same app.
+        if *c > 0 && !caps.iter().any(|(x, _)| x == p) {
             caps.push((p.clone(), *c));
         }
     }
-    let mut boosted: Vec<String> = st
-        .modes
-        .iter()
-        .filter(|(_, m)| **m == Mode::Boost)
-        .map(|(p, _)| p.clone())
-        .collect();
+    let mut boosted: Vec<String> = modes.iter().filter(|(_, m)| **m == Mode::Boost).map(|(p, _)| p.clone()).collect();
     let mut blocked = blocked.to_vec();
     // Canonical order: the rules come out of hash maps, whose
     // iteration order differs between calls.
@@ -46,6 +48,11 @@ pub fn build(st: &State, extra_caps: &[(String, u64)], blocked: &[String]) -> Po
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::settings::State;
+
+    fn build(st: &State, extra_caps: &[(String, u64)], blocked: &[String]) -> Policy {
+        build_modes(&st.modes, &st.settings, extra_caps, blocked)
+    }
 
     #[test]
     fn canonical_whatever_the_map_order() {
@@ -81,5 +88,28 @@ mod tests {
         let mut st = State::default();
         st.modes.insert("y".into(), Mode::Boost);
         assert!(build(&st, &[], &[]).any);
+    }
+
+    #[test]
+    fn effective_modes_drive_the_policy() {
+        // A schedule that turned an app into Limit produces a cap
+        // even though the saved rule says Boost.
+        let mut modes = HashMap::new();
+        modes.insert("c:\\steam.exe".to_string(), Mode::Boost);
+        modes.insert("c:\\steam.exe".to_string(), Mode::Limit);
+        let st = State::default();
+        let p = build_modes(&modes, &st.settings, &[], &[]);
+        assert!(p.caps.iter().any(|(p, _)| p == "c:\\steam.exe"));
+        assert!(!p.boosted.contains(&"c:\\steam.exe".to_string()));
+    }
+
+    #[test]
+    fn zero_cap_is_not_a_cap() {
+        let mut st = State::default();
+        st.modes.insert("a".into(), Mode::Limit);
+        let p = build(&st, &[("b".into(), 0)], &[]);
+        // A zero share would mean "no cap" to the engine, so it
+        // must never reach the policy as a cap entry.
+        assert!(p.caps.iter().all(|(_, c)| *c > 0));
     }
 }

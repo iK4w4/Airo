@@ -6,6 +6,7 @@ use windows_sys::Win32::Foundation::COLORREF;
 
 use crate::core::fmt;
 use crate::core::layout::Rect;
+use crate::core::settings::Mode;
 use crate::model::{EngineState, Snapshot};
 
 use super::paint::{Paint, GITHUB_PATH, TELEGRAM_PATH};
@@ -42,33 +43,42 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     ui.push(mr, Act::AppMenuMain);
     ui.tip("Settings, remove all rules, quit");
 
-    // Live totals: fixed slots so digits never shift.
+    // Tabs are navigation: they never vanish. Measure them
+    // first; their padding shrinks in a narrow window, and the
+    // live totals (information, also on the rows) yield before
+    // a tab does.
+    let tabs_x = r.x + pad + word_w + sc(ui, 28);
+    let label_ws: Vec<i32> = TABS.iter().map(|(_, label)| p.text_width(label, p.fonts.strong)).collect();
+    let labels_w: i32 = label_ws.iter().sum();
     let slot = sc(ui, 52);
     let unit_w = sc(ui, 38);
     let arrow_w = sc(ui, 14);
     let group = arrow_w + slot + sc(ui, 4) + unit_w;
     let up_x = mr.x - sc(ui, 16) - group;
     let down_x = up_x - sc(ui, 14) - group;
-    let mid = r.y + r.h / 2;
-    let lh = sc(ui, 24);
-    for (x, bps, arrow, color) in [
-        (down_x, snap.total_down, "\u{2193}", theme::DOWN_C),
-        (up_x, snap.total_up, "\u{2191}", theme::UP_C),
-    ] {
-        let (v, u) = fmt::rate(bps);
-        p.text_center(Rect::new(x, mid - lh / 2, arrow_w, lh), arrow, p.fonts.strong, color);
-        p.text_right(Rect::new(x + arrow_w, mid - lh / 2, slot, lh), &v, p.fonts.num_big, theme::TEXT);
-        p.text(Rect::new(x + arrow_w + slot + sc(ui, 4), mid - lh / 2 + sc(ui, 2), unit_w, lh), u, p.fonts.small, theme::MUTED);
+    let show_totals = tabs_x + labels_w + sc(ui, 6) * TABS.len() as i32 <= down_x - sc(ui, 16);
+    let limit = if show_totals { down_x - sc(ui, 16) } else { mr.x - sc(ui, 16) };
+    let tab_pad = ((limit - tabs_x - labels_w) / TABS.len() as i32).clamp(sc(ui, 6), sc(ui, 18));
+
+    // Live totals: fixed slots so digits never shift.
+    if show_totals {
+        let mid = r.y + r.h / 2;
+        let lh = sc(ui, 24);
+        for (x, bps, arrow, color) in [
+            (down_x, snap.total_down, "\u{2193}", theme::DOWN_C),
+            (up_x, snap.total_up, "\u{2191}", theme::UP_C),
+        ] {
+            let (v, u) = fmt::rate(bps);
+            p.text_center(Rect::new(x, mid - lh / 2, arrow_w, lh), arrow, p.fonts.strong, color);
+            p.text_right(Rect::new(x + arrow_w, mid - lh / 2, slot, lh), &v, p.fonts.num_big, theme::TEXT);
+            p.text(Rect::new(x + arrow_w + slot + sc(ui, 4), mid - lh / 2 + sc(ui, 2), unit_w, lh), u, p.fonts.small, theme::MUTED);
+        }
     }
 
     // Tabs: text with an accent underline on the active one.
-    let mut x = r.x + pad + word_w + sc(ui, 36);
-    let limit = down_x - sc(ui, 16);
-    for (tab, label) in TABS.iter() {
-        let tw = p.text_width(label, p.fonts.strong) + sc(ui, 24);
-        if x + tw > limit {
-            break;
-        }
+    let mut x = tabs_x;
+    for ((tab, label), label_w) in TABS.iter().zip(label_ws.iter()) {
+        let tw = label_w + tab_pad;
         let tr = Rect::new(x, r.y, tw, r.h);
         let active = ui.tab == *tab;
         let idx = ui.next();
@@ -76,8 +86,8 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         let color = if active { theme::TEXT } else if hov { theme::ACCENT_SOFT } else { theme::MUTED };
         p.text_center(tr, label, if active { p.fonts.strong } else { p.fonts.text }, color);
         if active {
-            let lw = tw - sc(ui, 24);
-            p.round(Rect::new(tr.x + sc(ui, 12), r.bottom() - sc(ui, 3), lw, sc(ui, 3)), sc(ui, 1), theme::ACCENT, None);
+            let lw = tw - tab_pad;
+            p.round(Rect::new(tr.x + tab_pad / 2, r.bottom() - sc(ui, 3), lw, sc(ui, 3)), sc(ui, 1), theme::ACCENT, None);
         }
         ui.push(tr, Act::Tab(*tab));
         ui.tip(match tab {
@@ -85,6 +95,8 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             Tab::Conns => "Who each app is talking to (Ctrl+2)",
             Tab::Latency => "Ping, jitter and loss right now (Ctrl+3)",
             Tab::Boost => "Reversible Windows tweaks for games (Ctrl+4)",
+            Tab::Usage => "Bytes per day and per app, last 30 days (Ctrl+5)",
+            Tab::Diag => "Self-check and a report you can copy (Ctrl+6)",
         });
         x += tw;
     }
@@ -146,10 +158,25 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         right = fr.x;
     }
 
+    // Profile chip, when profiles exist: one click applies one.
+    let mut left = r.x + pad;
+    if !snap.profiles.is_empty() {
+        let label = if snap.active_profile.is_empty() { "Profile".to_string() } else { snap.active_profile.clone() };
+        let pw = p.text_width(&label, p.fonts.small) + sc(ui, 34);
+        let pr = Rect::new(left, by, pw.min(sc(ui, 180)), bh);
+        let pi = ui.next();
+        p.round(pr, sc(ui, 7), theme::SURFACE, Some(if ui.hovered(pi) { theme::BORDER_HI } else { theme::BORDER }));
+        p.text(Rect::new(pr.x + sc(ui, 10), pr.y, pr.w - sc(ui, 26), pr.h), &label, p.fonts.small, theme::TEXT);
+        p.text_center(Rect::new(pr.right() - sc(ui, 22), pr.y, sc(ui, 18), pr.h), "\u{25be}", p.fonts.small, theme::MUTED);
+        ui.push(pr, Act::ProfileMenu);
+        ui.tip("Apply a saved profile of rules, or save the current rules as one");
+        left = pr.right() + sc(ui, 10);
+    }
+
     // Search box.
-    let avail = right - sc(ui, 24) - (r.x + pad);
+    let avail = right - sc(ui, 24) - left;
     let bw = avail.clamp(sc(ui, 160), sc(ui, 300));
-    let br = Rect::new(r.x + pad, by, bw, bh);
+    let br = Rect::new(left, by, bw, bh);
     let focused = ui.search_focus;
     let idx = ui.next();
     let hov = ui.hovered(idx);
@@ -257,6 +284,12 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     // Left: one status line.
     let (word, color): (String, COLORREF) = match &snap.engine {
         EngineState::Unavailable(_) => ("Rate controls off".into(), theme::WARN),
+        _ if !snap.schedules_active.is_empty() => {
+            let (n, mode) = &snap.schedules_active[0];
+            let what = if *mode == Mode::Boost { "boosted" } else { "limited" };
+            let extra = if snap.schedules_active.len() > 1 { format!(" +{}", snap.schedules_active.len() - 1) } else { String::new() };
+            (format!("Schedule: {n} {what}{extra}"), theme::ACCENT_SOFT)
+        }
         _ if snap.focus => {
             let protecting = snap
                 .protected
@@ -301,6 +334,10 @@ pub enum BtnStyle {
 
 pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style: BtnStyle) {
     if r.w <= 0 {
+        // Still push an (empty) region: the caller's next
+        // ui.tip() attaches to the last region pushed, and a
+        // skipped push made it land on the wrong control.
+        ui.push(Rect::default(), Act::None);
         return;
     }
     let idx = ui.next();
@@ -370,6 +407,7 @@ pub fn empty(p: &Paint, ui: &UiState, r: Rect, msg: &str, hint: &str) {
 /// A sortable column heading; the active one carries an arrow.
 pub fn heading(p: &Paint, ui: &mut UiState, r: Rect, label: &str, key: Option<crate::core::settings::SortKey>, right: bool) {
     if r.w <= 0 {
+        ui.push(Rect::default(), Act::None);
         return;
     }
     let active = key.map(|k| k == ui.sort).unwrap_or(false);

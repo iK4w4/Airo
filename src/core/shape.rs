@@ -13,8 +13,7 @@ pub struct Pacer {
 
 impl Pacer {
     pub fn new(rate_bps: u64) -> Self {
-        // ~10 ms of burst, clamped to sane bounds.
-        let burst = (rate_bps / 100).clamp(8 * 1024, 256 * 1024);
+        let burst = burst_for(rate_bps);
         Self { rate: rate_bps.max(1), burst, t: 0 }
     }
 
@@ -22,7 +21,7 @@ impl Pacer {
         let r = rate_bps.max(1);
         if r != self.rate {
             self.rate = r;
-            self.burst = (r / 100).clamp(8 * 1024, 256 * 1024);
+            self.burst = burst_for(r);
         }
     }
 
@@ -44,6 +43,15 @@ impl Pacer {
     fn burst_ns(&self) -> u64 {
         self.burst.saturating_mul(1_000_000_000) / self.rate
     }
+}
+
+fn burst_for(rate_bps: u64) -> u64 {
+    // Burst credit: about 10 ms of traffic, but never more than a
+    // quarter second of the cap. The old 8 KB floor let a 10 KB/s
+    // limit release 8 KB at once — 0.8 s of budget in one burst,
+    // which read as "the limit does nothing" on a small cap.
+    let r = rate_bps.max(1);
+    (r / 100).clamp(1200, 256 * 1024).min((r / 4).max(1))
 }
 
 /// Headroom an app asks for above what it moved last tick. A
@@ -197,5 +205,41 @@ mod tests {
         let s = split_budget(&[100, 100, 100], 2);
         assert_eq!(s.iter().sum::<u64>(), 2);
         assert_eq!(s.iter().filter(|&&v| v >= 1).count(), 2);
+    }
+
+    #[test]
+    fn low_cap_does_not_release_a_big_burst() {
+        // 10 KB/s used to allow an 8 KB instant burst (0.8 s of
+        // budget). The burst must stay a fraction of a second.
+        let mut p = Pacer::new(10_000);
+        let now = 5_000_000_000u64;
+        let mut sent = 0u64;
+        let mut waited = 0u64;
+        for _ in 0..100 {
+            let d = p.delay(now + waited, 1400);
+            waited += d;
+            sent += 1400;
+        }
+        let secs = waited as f64 / 1e9;
+        // Over 100 packets the average must respect the cap.
+        assert!(sent as f64 / (secs + 0.001) <= 10_500.0, "rate {}", sent as f64 / (secs + 0.001));
+        // And the first packet cannot be followed by a free 8 KB.
+        let mut p2 = Pacer::new(10_000);
+        let first = p2.delay(now, 1400);
+        assert_eq!(first, 0);
+        let second = p2.delay(now, 1400);
+        assert!(second > 0, "the second packet must already wait at a 10 KB/s cap");
+    }
+
+    #[test]
+    fn burst_is_bounded_at_both_ends() {
+        // Very high rates still cap the burst at 256 KB.
+        let p = Pacer::new(100_000_000);
+        assert!(p.burst <= 256 * 1024);
+        // A tiny rate keeps a burst of at least one packet, and
+        // never more than a quarter second of its own budget.
+        let p = Pacer::new(1_000);
+        assert!(p.burst >= 250);
+        assert!(p.burst <= 250);
     }
 }

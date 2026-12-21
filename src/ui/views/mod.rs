@@ -1,4 +1,9 @@
 pub mod apps;
 pub mod boost;
 pub mod conns;
+pub mod detail;
+pub mod diag;
 pub mod latency;
+pub mod prompt;
+pub mod sched;
+pub mod usage;

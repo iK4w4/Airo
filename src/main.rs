@@ -168,6 +168,14 @@ fn main() {
     }
     sys::etw::stop(&app.traffic);
     sys::dns::stop(&app.names);
+    {
+        // Keep today's usage even if the minute timer had not
+        // fired: the file is tiny and the user asked for it.
+        let u = sys::lock(&app.usage);
+        let text = crate::core::usage::serialize(&u);
+        drop(u);
+        let _ = app.store.write("airo-usage.txt", &text);
+    }
     let guid = app.cached_adapter_guid().or_else(app::default_adapter_guid);
     sys::lock(&app.tweaks).restore_everything(guid.as_deref());
     app::persist_state(&app);

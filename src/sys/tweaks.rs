@@ -466,14 +466,21 @@ impl Tweaks {
 
     pub fn restore_everything(&mut self, adapter_guid: Option<&str>) {
         for id in TWEAK_IDS {
-            if self.phase(id) == TweakPhase::On {
+            // A tweak whose restore failed earlier is still On
+            // in Windows and still has its snapshot: restore it
+            // too, or quitting would leave it applied forever.
+            let pending = self.snaps.contains_key(&id)
+                || self.phase(id) == TweakPhase::On
+                || (id == TweakId::PowerPlan && self.plan_orig.is_some());
+            if pending {
                 let _ = self.restore(id, adapter_guid);
             }
         }
         self.restore_all_priority();
         for r in &mut self.rows {
-            if r.phase == TweakPhase::On {
+            if r.phase == TweakPhase::On || r.phase == TweakPhase::Failed {
                 r.phase = TweakPhase::Off;
+                r.detail.clear();
             }
         }
         self.publish();

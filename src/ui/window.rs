@@ -18,13 +18,15 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, Cmd};
+use crate::core::confirm::{Confirm, ConfirmAction};
+use crate::core::diag::Report;
 use crate::core::layout::{self, Rect};
 use crate::core::settings::Mode;
 use crate::model::{EngineState, Snapshot, TweakPhase};
 use crate::sys::{single, tray, wide};
 
 use super::chrome;
-use super::state::{Act, Tab, UiState};
+use super::state::{Act, Prompt, Tab, TextAct, UiState};
 use super::theme::{self, Fonts};
 use super::views;
 
@@ -53,6 +55,8 @@ struct Ctx {
     taskbar_created: u32,
     /// Snapshot sequence of the last paint.
     painted_seq: u64,
+    /// The diagnostics report, rebuilt when the snapshot changes.
+    report: Report,
 }
 
 impl Ctx {
@@ -76,6 +80,7 @@ impl Ctx {
             tracking_leave: false,
             taskbar_created,
             painted_seq: u64::MAX,
+            report: Report::default(),
         }
     }
 
@@ -161,8 +166,14 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
         let show_handle = instance.handle() as usize;
         let hwnd_usize = hwnd as usize;
         std::thread::spawn(move || loop {
-            let r = windows_sys::Win32::System::Threading::WaitForSingleObject(show_handle as *mut _, u32::MAX);
+            // A bounded wait so the thread can notice the window
+            // is gone: a second launch after quit used to post to
+            // a destroyed handle forever.
+            let r = windows_sys::Win32::System::Threading::WaitForSingleObject(show_handle as *mut _, 500);
             if r != 0 {
+                continue;
+            }
+            if IsWindow(hwnd_usize as *mut _) == 0 {
                 break;
             }
             PostMessageW(hwnd_usize as *mut _, WM_SHOWAPP, 0, 0);
@@ -310,6 +321,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_RBUTTONUP => {
+                // A modal prompt or the schedule editor owns the
+                // mouse; a right-click must not open a context
+                // menu behind it (or replace the pending confirm).
+                if ctx.ui.modal() || ctx.ui.sched_edit.is_some() {
+                    return 0;
+                }
                 let (x, y) = xy(lparam);
                 if let Some(i) = ctx.ui.hit(x, y) {
                     if let Some(act) = ctx.ui.regions[i].ctx.clone() {
@@ -320,7 +337,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_MOUSEWHEEL => {
+                if ctx.ui.modal() {
+                    return 0;
+                }
                 let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
+                if ctx.ui.sched_edit.is_some() && GetKeyState(VK_CONTROL) >= 0 {
+                    return 0;
+                }
                 if GetKeyState(VK_CONTROL) < 0 {
                     let step = if delta > 0 { 0.1 } else { -0.1 };
                     apply_zoom(ctx, hwnd, ctx.ui.zoom + step);
@@ -376,7 +399,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             Some(1) => show(ctx, hwnd),
                             Some(2) => quit(ctx, hwnd),
                             Some(3) => ctx.app.send(Cmd::Tray(!tray_on)),
-                            Some(4) => remove_all(ctx, hwnd),
+                            Some(4) => {
+                                // The confirm is drawn in the window,
+                                // so the window has to be visible.
+                                show(ctx, hwnd);
+                                remove_all(ctx, hwnd);
+                            }
                             _ => {}
                         }
                     }
@@ -414,6 +442,24 @@ fn scroll_by(ctx: &mut Ctx, hwnd: HWND, dy: i32) {
 }
 
 fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
+    // A modal prompt handles its own keys through WM_CHAR.
+    if ctx.ui.modal() {
+        if vk == 0x1B {
+            ctx.ui.prompt = None;
+            invalidate(hwnd);
+        }
+        return;
+    }
+    // The schedule editor is a dialog: no tab switches, no
+    // scrolling behind it. Esc closes it.
+    if ctx.ui.sched_edit.is_some() {
+        if vk == 0x1B {
+            ctx.ui.sched_edit = None;
+            ctx.ui.sched_draft = None;
+            invalidate(hwnd);
+        }
+        return;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
     if ctrl {
         match vk {
@@ -430,9 +476,9 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
             0xBB | 0x6B => apply_zoom(ctx, hwnd, ctx.ui.zoom + 0.1), // Ctrl+plus
             0xBD | 0x6D => apply_zoom(ctx, hwnd, ctx.ui.zoom - 0.1), // Ctrl+minus
             0x30 | 0x60 => apply_zoom(ctx, hwnd, 1.0),               // Ctrl+0
-            0x31..=0x34 => {
-                // Ctrl+1..4 jump to a view.
-                let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost];
+            0x31..=0x36 => {
+                // Ctrl+1..6 jump to a view.
+                let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
                 ctx.ui.set_tab(tabs[(vk - 0x31) as usize]);
                 invalidate(hwnd);
             }
@@ -443,13 +489,27 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
     if ctx.ui.search_focus || ctx.ui.rate_edit.is_some() {
         return; // the editor takes its keys through WM_CHAR
     }
+    // Esc closes the detail panel or the schedule editor first.
+    if vk == 0x1B {
+        if ctx.ui.sched_edit.is_some() {
+            ctx.ui.sched_edit = None;
+            ctx.ui.sched_draft = None;
+            invalidate(hwnd);
+            return;
+        }
+        if ctx.ui.detail.is_some() {
+            ctx.ui.detail = None;
+            invalidate(hwnd);
+            return;
+        }
+    }
     let ti = ctx.ui.tab_index();
     let rh = if ti == 1 { layout::conn_row_height(ctx.ui.scale) } else { layout::row_height(ctx.ui.scale) };
     let page = (ctx.h - layout::row_height(ctx.ui.scale) * 4).max(rh);
     match vk {
         0x09 => {
             // Tab / Shift+Tab cycle the views.
-            let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost];
+            let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
             let cur = tabs.iter().position(|t| *t == ctx.ui.tab).unwrap_or(0);
             let back = unsafe { GetKeyState(0x10) } < 0;
             let next = if back { (cur + tabs.len() - 1) % tabs.len() } else { (cur + 1) % tabs.len() };
@@ -537,13 +597,20 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             if has_toolbar {
                 chrome::toolbar(&p, &mut ctx.ui, &snap, f.toolbar);
             }
-            // One banner at a time, above the body.
+            // One banner at a time, above the body. The most
+            // consequential truth wins: a filter engine that is
+            // not enforcing saved blocks comes before anything.
+            let notice = crate::sys::lock(&ctx.app.notice).clone();
             let banner_msg: Option<(String, windows_sys::Win32::Foundation::COLORREF)> = if let Some(e) = &snap.traffic_error {
+                Some((e.clone(), theme::BAD))
+            } else if let Some(e) = &snap.filter_error {
                 Some((e.clone(), theme::BAD))
             } else if !snap.folder_writable {
                 Some(("Airo's folder is read-only, so settings will not be saved. Move Airo.exe to a folder you can write to.".into(), theme::WARN))
             } else if let EngineState::Unavailable(e) = &snap.engine {
                 Some((format!("{e} Block, Kill and monitoring still work."), theme::WARN))
+            } else if let Some(n) = &notice {
+                Some((n.clone(), theme::ACCENT_SOFT))
             } else if snap.lost_events {
                 Some(("Some traffic events were dropped under heavy load, so speeds may read a little low.".into(), theme::WARN))
             } else {
@@ -553,6 +620,14 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             if let Some((msg, color)) = banner_msg {
                 let bh = ctx.fonts.s(44);
                 chrome::banner(&p, &ctx.ui, Rect::new(body.x, body.y, body.w, bh), &msg, color);
+                if notice.is_some() && snap.traffic_error.is_none() && snap.filter_error.is_none() && snap.folder_writable && !matches!(snap.engine, EngineState::Unavailable(_)) {
+                    // The notice has a dismiss button.
+                    let xr = Rect::new(body.right() - ctx.fonts.s(40), body.y + ctx.fonts.s(14), ctx.fonts.s(24), ctx.fonts.s(24));
+                    let xi = ctx.ui.next();
+                    p.text_center(xr, "\u{2715}", p.fonts.small, if ctx.ui.hovered(xi) { theme::TEXT } else { theme::MUTED });
+                    ctx.ui.push(xr, Act::NoticeDismiss);
+                    ctx.ui.tip("Dismiss");
+                }
                 body = Rect::new(body.x, body.y + bh, body.w, (body.h - bh).max(0));
             }
             match ctx.ui.tab {
@@ -562,6 +637,33 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                 Tab::Latency => views::latency::draw(&p, &mut ctx.ui, &snap, body),
                 Tab::Conns => views::conns::draw(&p, &mut ctx.ui, &snap, body),
                 Tab::Boost => views::boost::draw(&p, &mut ctx.ui, &snap, body),
+                Tab::Usage => {
+                    let u = crate::sys::lock(&ctx.app.usage).clone();
+                    views::usage::draw(&p, &mut ctx.ui, &snap, body, &u);
+                }
+                Tab::Diag => {
+                    if ctx.painted_seq != snap.seq {
+                        ctx.report = build_report(&ctx.app, &snap);
+                    }
+                    views::diag::draw(&p, &mut ctx.ui, &snap, body, &ctx.report);
+                }
+            }
+            // The app detail panel sits over the list it came from.
+            if let Some(path) = ctx.ui.detail.clone() {
+                if let Some(row) = snap.apps.iter().find(|a| a.path == path) {
+                    views::detail::draw(&p, &mut ctx.ui, &snap, body, row);
+                } else {
+                    ctx.ui.detail = None;
+                }
+            }
+            // The schedule editor, when open.
+            if let (Some(path), Some(draft)) = (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone()) {
+                let has_existing = crate::sys::lock(&ctx.app.state).schedules.iter().any(|s| s.path == path);
+                views::sched::draw(&p, &mut ctx.ui, body, &path, &draft, has_existing);
+            }
+            // A modal prompt is the only thing that takes clicks.
+            if let Some(prompt) = ctx.ui.prompt.clone() {
+                views::prompt::draw(&p, &mut ctx.ui, body, &prompt);
             }
             chrome::status(&p, &mut ctx.ui, &snap, f.status);
             chrome::tooltip(&p, &ctx.ui, Rect::new(0, 0, rc.right, rc.bottom));
@@ -579,11 +681,131 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
     }
 }
 
+/// The diagnostics report, built from what is true right now.
+fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
+    let st = crate::sys::lock(&app.state);
+    let (weekday, minute) = crate::core::sched::local_parts(unix_now(), *crate::sys::lock(&app.tz_offset_min));
+    let active = st.schedules.iter().filter(|s| s.active(weekday, minute)).count();
+    let engine = match &snap.engine {
+        EngineState::Running => "running".to_string(),
+        EngineState::Idle => "idle".to_string(),
+        EngineState::Unavailable(e) => format!("unavailable: {e}"),
+    };
+    let tweaks_on: Vec<String> = snap.tweaks.iter().filter(|t| t.phase == TweakPhase::On).map(|t| t.id.label().to_string()).collect();
+    let tweaks_failed: Vec<String> = snap.tweaks.iter().filter(|t| t.phase == TweakPhase::Failed).map(|t| format!("{} ({})", t.id.label(), t.detail)).collect();
+    let mut notes = Vec::new();
+    if let Some(e) = &snap.traffic_error {
+        notes.push(e.clone());
+    }
+    if let Some(e) = &snap.filter_error {
+        notes.push(e.clone());
+    }
+    if let Some(e) = &crate::sys::lock(&app.notice).clone() {
+        notes.push(e.clone());
+    }
+    Report {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: os_label(),
+        elevated: crate::sys::proc::is_elevated(),
+        engine,
+        traffic: if snap.traffic_error.is_some() { "off".into() } else { "running".into() },
+        names: "running".into(),
+        folder_writable: snap.folder_writable,
+        rules_boost: st.modes.values().filter(|m| **m == Mode::Boost).count(),
+        rules_limit: st.modes.values().filter(|m| **m == Mode::Limit).count(),
+        rules_block: st.blocked.len(),
+        focus: snap.focus,
+        guard: snap.latency.guard_on,
+        limit_kb: snap.limit_kb,
+        autoboost: snap.autoboost,
+        budget_mb: snap.budget_mb,
+        profiles: st.profiles.len(),
+        schedules: st.schedules.len(),
+        schedule_active: active,
+        apps_listed: snap.apps.len(),
+        conns_listed: snap.conns.len(),
+        latency_alive: snap.latency.probe_alive,
+        latency_ms: snap.latency.now_ms,
+        tweaks_on,
+        tweaks_failed,
+        drift: snap.drift.clone(),
+        notes,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn os_label() -> String {
+    // GetVersionEx is shimmed; RtlGetVersion is the honest one.
+    let mut v: windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    v.dwOSVersionInfoSize = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW>() as u32;
+    let ok = unsafe {
+        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        if ntdll.is_null() {
+            false
+        } else {
+            let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, c"RtlGetVersion".as_ptr() as *const u8);
+            match f {
+                Some(f) => {
+                    let f: unsafe extern "system" fn(*mut windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW) -> i32 =
+                        std::mem::transmute(f);
+                    f(&mut v) == 0
+                }
+                None => false,
+            }
+        }
+    };
+    if ok {
+        format!("Windows {}.{} build {}", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
+    } else {
+        "Windows".to_string()
+    }
+}
+
 fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     // A click dismisses the tooltip until the pointer rests again.
     ctx.ui.hover_since = std::time::Instant::now();
     let hit = ctx.ui.hit(x, y);
     let act = hit.map(|i| ctx.ui.regions[i].act.clone()).unwrap_or(Act::None);
+    // A modal prompt is the only thing that takes clicks.
+    if ctx.ui.modal() {
+        if matches!(act, Act::ConfirmAccept | Act::ConfirmCancel) {
+            dispatch(ctx, hwnd, act);
+            invalidate(hwnd);
+        }
+        return;
+    }
+    // The schedule editor is a dialog: only its own controls
+    // answer, and a click outside it closes it.
+    if ctx.ui.sched_edit.is_some() {
+        let editor_act = matches!(
+            act,
+            Act::ConfirmAccept
+                | Act::ConfirmCancel
+                | Act::SchedMode(_)
+                | Act::SchedDay(_)
+                | Act::SchedTime(_)
+                | Act::ScheduleClear(_)
+        );
+        if editor_act {
+            dispatch(ctx, hwnd, act);
+        } else {
+            ctx.ui.sched_edit = None;
+            ctx.ui.sched_draft = None;
+        }
+        invalidate(hwnd);
+        return;
+    }
+    if ctx.ui.detail.is_some() && matches!(act, Act::None) {
+        ctx.ui.detail = None;
+        invalidate(hwnd);
+        return;
+    }
     // Clicking elsewhere ends editing: search keeps its text,
     // the rate field commits.
     if !matches!(act, Act::SearchFocus | Act::SearchClear) {
@@ -665,6 +887,157 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::AppMenuMain => main_menu(ctx, hwnd),
         Act::Telegram => open_url("https://t.me/iK4w4"),
         Act::Github => open_url("https://github.com/iK4w4/Airo"),
+        Act::AppDetail(path) => {
+            ctx.ui.detail = Some(path);
+        }
+        Act::AppDetailClose => {
+            ctx.ui.detail = None;
+        }
+        Act::ProfileMenu => profile_menu(ctx, hwnd, &snap),
+        Act::ProfileSave => {
+            ctx.ui.prompt = Some(Prompt::Text {
+                title: "Save profile".into(),
+                hint: "A name for this set of rules. Saving replaces a profile with the same name.".into(),
+                value: String::new(),
+                act: TextAct::SaveProfile,
+            });
+        }
+        Act::ProfileDelete(name) => {
+            ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
+                format!("Delete the profile \u{201c}{name}\u{201d}? The rules it holds are lost; the rules in force right now are not touched."),
+                ConfirmAction::DeleteProfile(name),
+            )));
+        }
+        Act::ScheduleEdit(path) => {
+            let st = crate::sys::lock(&ctx.app.state);
+            ctx.ui.sched_draft = Some(views::sched::draft_for(&st.schedules, &path));
+            ctx.ui.sched_edit = Some(path);
+        }
+        Act::ScheduleClear(path) => {
+            ctx.app.send(Cmd::ClearSchedule(path));
+            ctx.ui.sched_edit = None;
+            ctx.ui.sched_draft = None;
+        }
+        Act::SchedMode(m) => {
+            if let Some(d) = &mut ctx.ui.sched_draft {
+                d.mode = m;
+            }
+        }
+        Act::SchedDay(bit) => {
+            if let Some(d) = &mut ctx.ui.sched_draft {
+                d.days ^= bit;
+            }
+        }
+        Act::SchedTime(start) => {
+            let cur = ctx
+                .ui
+                .sched_draft
+                .as_ref()
+                .map(|d| if start { d.start_min } else { d.end_min })
+                .unwrap_or(0);
+            ctx.ui.prompt = Some(Prompt::Text {
+                title: if start { "Start time".into() } else { "End time".into() },
+                hint: "24-hour time, HH:MM. A window that ends before it starts runs past midnight.".into(),
+                value: views::sched::min_label(cur),
+                act: if start { TextAct::ScheduleStart } else { TextAct::ScheduleEnd },
+            });
+        }
+
+
+        Act::BudgetEdit => {
+            ctx.ui.prompt = Some(Prompt::Text {
+                title: "Monthly download budget".into(),
+                hint: "In MB. 0 turns the budget bar off.".into(),
+                value: snap.budget_mb.to_string(),
+                act: TextAct::Budget,
+            });
+        }
+        Act::ExportUsage => {
+            ctx.app.send(Cmd::ExportUsage);
+        }
+        Act::DiagCopy => {
+            let report = build_report(&ctx.app, &snap);
+            copy_text(&report.to_text());
+            *crate::sys::lock(&ctx.app.notice) = Some("Diagnostics copied to the clipboard.".into());
+        }
+        Act::DiagSave => {
+            let report = build_report(&ctx.app, &snap);
+            match ctx.app.store.write("airo-diagnostics.txt", &report.to_text()) {
+                Ok(()) => {
+                    let p = ctx.app.store.path("airo-diagnostics.txt");
+                    *crate::sys::lock(&ctx.app.notice) = Some(format!("Diagnostics saved to {}", p.display()));
+                }
+                Err(e) => {
+                    *crate::sys::lock(&ctx.app.notice) = Some(format!("Diagnostics save failed: {e}"));
+                }
+            }
+        }
+        Act::NoticeDismiss => {
+            *crate::sys::lock(&ctx.app.notice) = None;
+        }
+        Act::ConfirmAccept => {
+            let Some(prompt) = ctx.ui.prompt.clone() else {
+                // Not a prompt: this is the schedule editor's Save.
+                if let (Some(path), Some(draft)) = (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone()) {
+                    ctx.app.send(Cmd::SetSchedule(draft));
+                    ctx.ui.sched_edit = None;
+                    ctx.ui.sched_draft = None;
+                    let _ = path;
+                }
+                return;
+            };
+            match prompt {
+                Prompt::Confirm(c) => {
+                    if c.armed() {
+                        match c.action {
+                            ConfirmAction::RemoveAll => ctx.app.send(Cmd::RemoveAll),
+                            ConfirmAction::Kill(path) => ctx.app.send(Cmd::Kill(path)),
+                            ConfirmAction::DeleteProfile(name) => ctx.app.send(Cmd::DeleteProfile(name)),
+                            ConfirmAction::None => {}
+                        }
+                        ctx.ui.prompt = None;
+                    }
+                }
+                Prompt::Text { value, act, .. } => {
+                    match act {
+                        TextAct::SaveProfile => {
+                            if !value.trim().is_empty() {
+                                ctx.app.send(Cmd::SaveProfile(value.trim().to_string()));
+                                ctx.ui.prompt = None;
+                            }
+                        }
+                        TextAct::Budget => {
+                            if let Ok(v) = value.trim().parse::<u32>() {
+                                ctx.app.send(Cmd::BudgetMb(v));
+                                ctx.ui.prompt = None;
+                            }
+                        }
+                        TextAct::ScheduleStart | TextAct::ScheduleEnd => {
+                            if let Some(m) = views::sched::parse_min(&value) {
+                                if let Some(d) = &mut ctx.ui.sched_draft {
+                                    if act == TextAct::ScheduleStart {
+                                        d.start_min = m;
+                                    } else {
+                                        d.end_min = m;
+                                    }
+                                }
+                                ctx.ui.prompt = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Act::ConfirmCancel => {
+            if ctx.ui.prompt.is_some() {
+                // A prompt over the schedule editor (a time field)
+                // cancels the prompt only, not the editor.
+                ctx.ui.prompt = None;
+            } else {
+                ctx.ui.sched_edit = None;
+                ctx.ui.sched_draft = None;
+            }
+        }
         Act::None => {}
     }
 }
@@ -680,6 +1053,46 @@ fn commit_rate(ctx: &mut Ctx) {
 fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     let c = char::from_u32(ch);
     let mut changed = true;
+    // A modal prompt owns the keyboard.
+    if let Some(prompt) = &mut ctx.ui.prompt {
+        match prompt {
+            Prompt::Confirm(cf) => match ch {
+                13 => {
+                    if cf.armed() {
+                        dispatch(ctx, hwnd, Act::ConfirmAccept);
+                    }
+                }
+                27 => {
+                    ctx.ui.prompt = None;
+                }
+                8 => cf.pop(),
+                _ => {
+                    if let Some(ch) = c {
+                        cf.push(ch);
+                    }
+                }
+            },
+            Prompt::Text { value, .. } => match ch {
+                13 => dispatch(ctx, hwnd, Act::ConfirmAccept),
+                27 => ctx.ui.prompt = None,
+                8 => {
+                    value.pop();
+                }
+                _ => {
+                    if let Some(ch) = c {
+                        if !ch.is_control() && value.chars().count() < 48 {
+                            value.push(ch);
+                        }
+                    }
+                }
+            },
+        }
+        invalidate(hwnd);
+        return;
+    }
+    if ctx.ui.sched_edit.is_some() {
+        return;
+    }
     if ctx.ui.rate_edit.is_some() {
         match ch {
             13 => commit_rate(ctx),
@@ -792,10 +1205,14 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
     let blocked = crate::sys::lock(&ctx.app.state).blocked.contains_key(path);
     let running = row.map(|a| a.running).unwrap_or(false);
     let file = path.contains('\\');
+    let has_sched = crate::sys::lock(&ctx.app.state).schedules.iter().any(|s| s.path == path);
     let items = [
+        Some(("Details", false, file)),
+        None,
         Some(("Boost", mode == Some(Mode::Boost), engine_ok && file)),
         Some(("Limit", mode == Some(Mode::Limit), engine_ok && file)),
         Some(("Block", blocked, file)),
+        Some(("Schedule\u{2026}", has_sched, file)),
         None,
         Some(("Show connections", false, true)),
         Some(("Open file location", false, file)),
@@ -804,19 +1221,19 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
         Some(("End process\u{2026}", false, running && file)),
     ];
     match popup(hwnd, &items) {
-        1 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Boost)),
-        2 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Limit)),
-        3 => dispatch(ctx, hwnd, Act::Block(path.into())),
-        5 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
-        6 => reveal(path),
-        7 => copy_text(path),
-        9 => {
-            let text = format!(
-                "End every {name} process?\n\nAnything unsaved in {name} will be lost. Its child processes end too."
-            );
-            if confirm(hwnd, &text, "End process") {
-                ctx.app.send(Cmd::Kill(path.into()));
-            }
+        1 => dispatch(ctx, hwnd, Act::AppDetail(path.into())),
+        3 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Boost)),
+        4 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Limit)),
+        5 => dispatch(ctx, hwnd, Act::Block(path.into())),
+        6 => dispatch(ctx, hwnd, Act::ScheduleEdit(path.into())),
+        8 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
+        9 => reveal(path),
+        10 => copy_text(path),
+        12 => {
+            ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
+                format!("End every {name} process? Anything unsaved in {name} will be lost. Its child processes end too."),
+                ConfirmAction::Kill(path.into()),
+            )));
         }
         _ => {}
     }
@@ -853,12 +1270,18 @@ fn quit(ctx: &mut Ctx, hwnd: HWND) {
 }
 
 fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
+    let snap = ctx.snap();
     let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
     let zoom = format!("Reset zoom ({}%)", (ctx.ui.zoom * 100.0).round() as i32);
+    let budget = format!("Monthly budget ({} MB)\u{2026}", if snap.budget_mb == 0 { "off".to_string() } else { snap.budget_mb.to_string() });
     let items = [
         Some(("Keep running in the tray when closed", tray_on, true)),
+        Some(("Boost a foreground game automatically", snap.autoboost, true)),
+        Some((budget.as_str(), false, true)),
         Some((zoom.as_str(), false, (ctx.ui.zoom - 1.0).abs() > 0.001)),
         Some(("Open Airo's folder", false, true)),
+        None,
+        Some(("Save current rules as profile\u{2026}", false, true)),
         None,
         Some(("Remove all rules\u{2026}", false, true)),
         None,
@@ -866,27 +1289,63 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
     ];
     match popup(hwnd, &items) {
         1 => ctx.app.send(Cmd::Tray(!tray_on)),
-        2 => apply_zoom(ctx, hwnd, 1.0),
-        3 => {
+        2 => ctx.app.send(Cmd::AutoBoost(!snap.autoboost)),
+        3 => dispatch(ctx, hwnd, Act::BudgetEdit),
+        4 => apply_zoom(ctx, hwnd, 1.0),
+        5 => {
             let dir = ctx.app.store.path("");
             open_url(&dir.to_string_lossy());
         }
-        5 => remove_all(ctx, hwnd),
-        7 => quit(ctx, hwnd),
+        7 => dispatch(ctx, hwnd, Act::ProfileSave),
+        9 => remove_all(ctx, hwnd),
+        11 => quit(ctx, hwnd),
         _ => {}
     }
 }
 
-fn remove_all(ctx: &mut Ctx, hwnd: HWND) {
-    if confirm(hwnd, "Remove every Boost, Limit and Block rule and turn Focus off?", "Remove all rules") {
-        ctx.app.send(Cmd::RemoveAll);
+/// The profile menu: apply one, save the current rules as one,
+/// or delete one (type-to-confirm).
+fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot) {
+    let mut items: Vec<Option<(String, bool, bool)>> = Vec::new();
+    for p in &snap.profiles {
+        items.push(Some((p.clone(), *p == snap.active_profile, true)));
+    }
+    if !items.is_empty() {
+        items.push(None);
+    }
+    items.push(Some(("Save current rules as profile\u{2026}".into(), false, true)));
+    if !snap.profiles.is_empty() {
+        items.push(Some(("Delete a profile\u{2026}".into(), false, true)));
+    }
+    let refs: Vec<Option<(&str, bool, bool)>> = items.iter().map(|o| o.as_ref().map(|(l, c, e)| (l.as_str(), *c, *e))).collect();
+    let pick = popup(hwnd, &refs);
+    if pick == 0 {
+        return;
+    }
+    let n = snap.profiles.len();
+    // popup() numbers every item including the separator, so
+    // Save sits after profiles + separator (or first, when
+    // there are no profiles and no separator).
+    let save_id = n + if n > 0 { 2 } else { 1 };
+    if pick <= n {
+        ctx.app.send(Cmd::ApplyProfile(snap.profiles[pick - 1].clone()));
+    } else if pick == save_id {
+        dispatch(ctx, hwnd, Act::ProfileSave);
+    } else if pick == save_id + 1 {
+        // Pick which one to delete, then confirm by typing.
+        let refs: Vec<Option<(&str, bool, bool)>> = snap.profiles.iter().map(|p| Some((p.as_str(), false, true))).collect();
+        let which = popup(hwnd, &refs);
+        if which >= 1 && which <= n {
+            dispatch(ctx, hwnd, Act::ProfileDelete(snap.profiles[which - 1].clone()));
+        }
     }
 }
 
-fn confirm(hwnd: HWND, text: &str, title: &str) -> bool {
-    unsafe {
-        MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
-    }
+fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
+    ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
+        "Remove every Boost, Limit and Block rule, every schedule, and turn Focus off?",
+        ConfirmAction::RemoveAll,
+    )));
 }
 
 fn copy_text(text: &str) {

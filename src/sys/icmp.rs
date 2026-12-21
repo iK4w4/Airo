@@ -103,7 +103,7 @@ fn lookup_gateway() -> Option<String> {
     let mut size = 0u32;
     unsafe {
         GetIpForwardTable(std::ptr::null_mut(), &mut size, 0);
-        let mut buf = vec![0u8; size as usize + 4096];
+        let mut buf = super::AlignedBuf::new(size as usize + 4096);
         if GetIpForwardTable(buf.as_mut_ptr() as *mut _, &mut size, 0) != 0 {
             return None;
         }

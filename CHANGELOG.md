@@ -1,5 +1,50 @@
 # Changelog
 
+## What's different since 0.2.0
+
+A major step: the engine's honesty and the config's safety were
+tightened, and Airo gained the four things a per-app network tool
+is asked for most — schedules, profiles, usage history and a
+self-check. Version 0.3.0 because the scope is a feature release,
+not a patch: new views, new config keys, new commands.
+
+### Added
+- **Schedules** — limit or boost an app only during set hours and days, with a window that may wrap past midnight.
+- **Profiles** — save the current rules under a name and apply them in one click from the toolbar.
+- **Usage history** — bytes per day and per app for 30 days, kept in airo-usage.txt beside the exe.
+- **Usage export** — one click writes airo-usage.csv, one row per app per day, with paths quoted safely.
+- **Monthly budget** — an optional MB budget with a bar in the Usage view and a warning colour past 80%.
+- **App detail panel** — six minutes of history for one app, its numbers, its rules and its schedule.
+- **Diagnostics view** — a plain-text report of exactly what Airo thinks is true, plus a drift check between the saved rules and the engine.
+- **Copy or save the report** — one click to the clipboard, or airo-diagnostics.txt beside the exe; nothing is sent anywhere.
+- **Auto-boost a foreground game** — opt-in, default off; boosts a known game while it is in front, without ever touching a rule you set.
+- **Type-to-confirm** — removing all rules, ending a process and deleting a profile now require typing CONFIRM.
+- **Unknown-key preservation** — lines in airo.cfg this build does not understand are kept verbatim and written back.
+- **Corrupt-config recovery** — an unreadable or unusable airo.cfg is copied to airo.cfg.bak before anything overwrites it.
+- **Benchmark binary** — cargo run --release --bin bench prints the per-op cost of the pure hot paths.
+
+### Changed
+- **Burst is bounded by the cap** — a 10 KB/s Limit no longer releases an 8 KB instant burst; the burst is about 10 ms of the rate.
+- **The engine reports Running only once its reader exists**, and a clean session end sets Idle instead of leaving Running over a closed capture.
+- **A zero Focus share is never sent as a cap** — it would have meant "no cap" to the engine.
+- **A saved Block that the firewall is not enforcing now says so** in the row and in a banner, instead of reading as Blocked.
+- **Block rules that fail to re-apply at startup are reported** in a banner with the count, not only in the log.
+- **Quitting restores a tweak whose earlier restore failed** — any tweak with a saved snapshot is restored, not only those marked On.
+- **The DNS event handler caches pid to path** instead of opening the process twice per lookup.
+- **Win32 table buffers are 8-byte aligned** (AlignedBuf) instead of casting a Vec<u8> to struct pointers.
+- **The config is read once at startup**, not twice.
+- **The show-event waiter thread exits when the window is gone**, instead of posting to a destroyed handle forever.
+- **A second launch before the first has created the show event** now creates it and signals, instead of failing silently.
+- **The toolbar carries the profile chip** and the header carries six tabs; Ctrl+1…6 and Tab cycle them.
+- **The status bar names an active schedule** before Focus, so the most specific rule is the one you see.
+
+### Fixed
+- **A tooltip could attach to the wrong control** when a button or heading had zero width and skipped its region.
+- **A WFP engine handle leaked** when the sublayer add failed.
+- **The usage hot path was O(days x apps) per call**; a last-touched hint makes the common case O(1) (44.8 ns to 22.1 ns per call).
+- **The schedule editor and detail panel** close on a click outside and ignore clicks behind them.
+- **A tray "Remove all rules"** now shows the window first, because the confirm is drawn in it.
+
 ## 0.2.0
 
 A full deep audit of every module — user interface, traffic
@@ -179,7 +224,6 @@ behaviour.
 - Host builds are warning-free; Windows builds pass
   `clippy --all-targets -D warnings`.
 
-
 ### Interface
 - **Simpler layout** — the view tabs moved into the header beside
   the live totals, freeing a whole row; a slim status bar replaces
@@ -259,8 +303,8 @@ behaviour.
 - The engine policy was rebuilt from hash-map order and looked
   "changed" on every tick; it is now canonical.
 - Turning a Game Boost tweak on or off froze the window for
-  seconds (the UI and sampler waited on the tweak lock during the
-  adapter restart).
+  seconds (the UI and sampler waited on the tweak lock during
+  the adapter restart).
 - Re-applying a tweak after a failed restore could overwrite the
   saved original values.
 - Adapter tweaks never saw the driver's own option labels (they
@@ -284,7 +328,6 @@ behaviour.
 - Clipboard memory leaked when copying failed.
 - Engine shapers of apps that were no longer limited were kept
   forever.
-
 
 ### Added
 - **Speed sparklines** — every app row now carries a 24-second

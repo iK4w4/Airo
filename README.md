@@ -51,12 +51,18 @@ file — drop it in any folder. Everything it needs lives next to the exe.
 | **Limit** | Cap any app, each way, from a single field (50 KB/s to 10 MB/s) |
 | **Block** | Firewall block that also cuts the app's open connections; blocked apps stay listed so you can always unblock them |
 | **Focus** | While it is on, background apps share one capped budget — fairly, with room to grow — so the app you are using stays fast |
+| **Schedules** | Limit or Boost an app only during set hours and days; a window may run past midnight |
+| **Profiles** | Save the current rules under a name and apply them in one click |
 | **Connections** | Where each app is talking, by host name, with TCP state |
 | **Latency** | Ping with a grade and a plain verdict, jitter, loss, router ping and a two-minute graph |
 | **Latency Guard** | Trims background traffic when it raises your ping |
 | **Game Boost** | Five reversible Windows tweaks — adapter power saving, interrupt moderation, Game DVR, power plan, app priority |
+| **Usage** | Bytes per day and per app for 30 days, a monthly budget bar, and a one-click CSV export |
+| **App details** | Six minutes of history for one app, its numbers, its rules and its schedule |
+| **Diagnostics** | A plain-text report of exactly what Airo thinks is true, a drift check between your rules and the engine, and one-click copy or save |
+| **Auto-boost a game** | Opt-in and off by default: boosts a known game while it is in front, without ever touching a rule you set |
 | **Rows hold still** | The list never reorders under your pointer, so a click can't land on an app that just slid into place |
-| **Search & keys** | Type anywhere to search; Ctrl+1…4 switch views; Ctrl+wheel zooms |
+| **Search & keys** | Type anywhere to search; Ctrl+1…6 switch views; Ctrl+wheel zooms |
 | **Rules are kept** | If the rate driver can't load, your saved Boost and Limit rules stay saved and the rows say so |
 | **Tray** | Lives in the tray; the ⋯ menu covers tray mode, zoom reset, removing all rules and quit |
 
@@ -66,11 +72,16 @@ Everything sits next to the exe — the app is fully portable:
 
 ```
 Airo.exe
-airo.cfg          settings and your Boost / Limit / Block rules
-airo-tweaks.bak   the original value of every Game Boost tweak, for exact restore
-airo.log          a plain log (the previous one is kept as airo.log.1)
-engine/           the packet driver, extracted from the exe the first time rate controls run
+airo.cfg            settings, your Boost / Limit / Block rules, profiles and schedules
+airo.cfg.bak        a copy of a config that could not be read, kept before it was replaced
+airo-usage.txt      bytes per day and per app, last 30 days
+airo-tweaks.bak     the original value of every Game Boost tweak, for exact restore
+airo.log            a plain log (the previous one is kept as airo.log.1)
+engine/             the packet driver, extracted from the exe the first time rate controls run
 ```
+
+`airo-usage.csv` and `airo-diagnostics.txt` are written only when you
+press Export or Save. Nothing is ever sent anywhere.
 
 ## Build from source
 
@@ -89,6 +100,7 @@ by `build.rs`.
 ```bash
 cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 cargo test   # pure-logic unit tests, runs on any host
+cargo run --release --bin bench   # per-op cost of the pure hot paths
 ```
 
 ## Security

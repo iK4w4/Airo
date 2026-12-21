@@ -2,6 +2,7 @@
 //! pass registers clickable regions; the message loop hit-tests
 //! against them. Every region is a computed rect.
 
+use crate::core::confirm::Confirm;
 use crate::core::layout::Rect;
 use crate::core::settings::{Mode, SortKey};
 use crate::model::TweakId;
@@ -12,16 +13,20 @@ pub enum Tab {
     Conns,
     Latency,
     Boost,
+    Usage,
+    Diag,
 }
 
 /// How long the pointer rests before a tooltip shows.
 pub const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 
-pub const TABS: [(Tab, &str); 4] = [
+pub const TABS: [(Tab, &str); 6] = [
     (Tab::Apps, "Apps"),
     (Tab::Conns, "Connections"),
     (Tab::Latency, "Latency"),
     (Tab::Boost, "Game Boost"),
+    (Tab::Usage, "Usage"),
+    (Tab::Diag, "Diagnostics"),
 ];
 
 /// Everything a click can do.
@@ -45,6 +50,39 @@ pub enum Act {
     Telegram,
     Github,
     AppMenuMain,
+    /// Open the app detail panel for this path.
+    AppDetail(String),
+    /// Close the app detail panel.
+    AppDetailClose,
+    /// Open the profile menu.
+    ProfileMenu,
+    /// Save the current rules as a profile (opens the name prompt).
+    ProfileSave,
+    /// Delete a saved profile (type-to-confirm).
+    ProfileDelete(String),
+    /// Edit the schedule for this app.
+    ScheduleEdit(String),
+    /// Schedule editor: choose the rule mode.
+    SchedMode(Mode),
+    /// Schedule editor: toggle a weekday bit.
+    SchedDay(u8),
+    /// Schedule editor: edit the start or end time.
+    SchedTime(bool),
+    /// Remove the schedule for this app.
+    ScheduleClear(String),
+    /// Edit the monthly budget.
+    BudgetEdit,
+    /// Export the usage history to CSV.
+    ExportUsage,
+    /// Copy the diagnostics report.
+    DiagCopy,
+    /// Save the diagnostics report beside the exe.
+    DiagSave,
+    /// Dismiss the one-line notice.
+    NoticeDismiss,
+    /// Confirm-dialog buttons.
+    ConfirmAccept,
+    ConfirmCancel,
     None,
 }
 
@@ -58,13 +96,30 @@ pub struct Region {
     pub tip: Option<String>,
 }
 
+/// A modal prompt the window draws over everything else.
+#[derive(Clone, Debug)]
+pub enum Prompt {
+    /// Type CONFIRM to run a destructive action.
+    Confirm(Confirm),
+    /// A one-line text field (profile name, budget).
+    Text { title: String, hint: String, value: String, act: TextAct },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextAct {
+    SaveProfile,
+    Budget,
+    ScheduleStart,
+    ScheduleEnd,
+}
+
 pub struct UiState {
     pub tab: Tab,
-    pub scroll: [i32; 4],
+    pub scroll: [i32; 6],
     pub hover: Option<usize>,
     pub regions: Vec<Region>,
     /// Search text per view (Apps and Connections keep their own).
-    pub search: [String; 4],
+    pub search: [String; 6],
     pub search_focus: bool,
     pub rate_edit: Option<String>,
     pub conn_filter: Option<String>,
@@ -92,13 +147,21 @@ pub struct UiState {
     /// Hit-region clip while a scrolled list is drawn; see
     /// `clipped()`. Set by the list views, cleared each paint.
     pub clip: Option<Rect>,
+    /// The app whose detail panel is open, if any.
+    pub detail: Option<String>,
+    /// A modal prompt, drawn over the window.
+    pub prompt: Option<Prompt>,
+    /// The schedule editor's target path, when it is open.
+    pub sched_edit: Option<String>,
+    /// The schedule editor's draft.
+    pub sched_draft: Option<crate::core::settings::Schedule>,
 }
 
 impl UiState {
     pub fn new() -> Self {
         Self {
             tab: Tab::Apps,
-            scroll: [0; 4],
+            scroll: [0; 6],
             hover: None,
             regions: Vec::new(),
             search: Default::default(),
@@ -116,6 +179,10 @@ impl UiState {
             conn_rows: Vec::new(),
             hover_since: std::time::Instant::now(),
             clip: None,
+            detail: None,
+            prompt: None,
+            sched_edit: None,
+            sched_draft: None,
         }
     }
 
@@ -130,6 +197,8 @@ impl UiState {
             Tab::Conns => 1,
             Tab::Latency => 2,
             Tab::Boost => 3,
+            Tab::Usage => 4,
+            Tab::Diag => 5,
         }
     }
 
@@ -143,7 +212,7 @@ impl UiState {
     }
 
     pub fn has_search(&self) -> bool {
-        matches!(self.tab, Tab::Apps | Tab::Conns)
+        matches!(self.tab, Tab::Apps | Tab::Conns | Tab::Usage)
     }
 
     pub fn set_tab(&mut self, t: Tab) {
@@ -156,6 +225,12 @@ impl UiState {
             // typed digits went into an invisible buffer that
             // Enter could still commit.
             self.rate_edit = None;
+            self.sched_edit = None;
+            self.sched_draft = None;
+            // The detail panel belongs to the Apps list it came
+            // from; left open it floats over the next view and
+            // swallows its clicks.
+            self.detail = None;
         }
     }
 
@@ -233,5 +308,11 @@ impl UiState {
 
     pub fn mouse_in(&self, r: Rect) -> bool {
         self.mouse.map(|(x, y)| r.contains(x, y)).unwrap_or(false)
+    }
+
+    /// Is a modal prompt up? While it is, the window's own
+    /// controls do not take clicks or keys.
+    pub fn modal(&self) -> bool {
+        self.prompt.is_some()
     }
 }

@@ -28,6 +28,10 @@ pub struct Names {
     any: Mutex<HashMap<String, (String, Instant)>>,
     session: Mutex<Option<CONTROLTRACE_HANDLE>>,
     stopped: std::sync::atomic::AtomicBool,
+    /// pid -> (path, create time, checked at). A DNS event used
+    /// to open the process twice and query its path on every
+    /// single lookup; the same pid asks again and again.
+    paths: Mutex<HashMap<u32, (String, u64, Instant)>>,
 }
 
 static SHARED: OnceLock<Arc<Names>> = OnceLock::new();
@@ -39,6 +43,7 @@ impl Names {
             any: Mutex::new(HashMap::new()),
             session: Mutex::new(None),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            paths: Mutex::new(HashMap::new()),
         })
     }
 
@@ -137,7 +142,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             None => return,
         };
         let pid = rec.EventHeader.ProcessId;
-        let path = match super::proc::create_time(pid).and_then(|_| query_path_lower(pid)) {
+        let path = match cached_path(shared, pid) {
             Some(p) => p,
             None => return,
         };
@@ -169,6 +174,33 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             }
         }
     }
+}
+
+/// The image path for a pid, cached for a few seconds and
+/// re-verified against the process create time so a recycled pid
+/// is never attributed to the old app.
+fn cached_path(shared: &Names, pid: u32) -> Option<String> {
+    if let Some((p, created, _at)) = lock(&shared.paths).get(&pid).cloned() {
+        // Verify on every hit: a pid recycled inside a blind
+        // trust window would attribute host names to the dead
+        // app. The create-time check is one open; the path
+        // query it saves is the expensive half.
+        if super::proc::create_time(pid) == Some(created) {
+            lock(&shared.paths).insert(pid, (p.clone(), created, Instant::now()));
+            return Some(p);
+        }
+    }
+    let created = super::proc::create_time(pid)?;
+    let path = query_path_lower(pid)?;
+    let mut m = lock(&shared.paths);
+    if m.len() > 2048 {
+        m.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(30));
+        if m.len() > 2048 {
+            m.clear();
+        }
+    }
+    m.insert(pid, (path.clone(), created, Instant::now()));
+    Some(path)
 }
 
 fn query_path_lower(pid: u32) -> Option<String> {

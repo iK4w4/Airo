@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::app::{App, Cmd, GuardInput};
 use crate::core::rate::RateMeter;
 use crate::core::settings::Mode;
-use crate::core::{guard, shape};
-use crate::model::{AppRow, ConnRow, EngineState, Grade, Snapshot, TweakId, TweakPhase};
+use crate::core::{diag, game, guard, sched, shape, usage};
+use crate::model::{AppRow, ConnRow, EngineState, Grade, Snapshot, TweakId, TweakPhase, LONG_HIST_LEN};
 use crate::sys::{icmp, proc, tables};
 
 struct AppState {
@@ -43,6 +43,11 @@ struct AppState {
     wire_down: RateMeter,
     wire_up: RateMeter,
     engine_down_sent: bool,
+    /// Last time the usage file was written.
+    last_usage_save: Instant,
+    /// Last drift check, refreshed slowly: it takes the state lock.
+    drift: Vec<String>,
+    last_drift: Instant,
 }
 
 struct PathAgg {
@@ -58,6 +63,8 @@ struct PathAgg {
     last_active: Instant,
     /// Recent total-rate samples for the row sparkline, oldest first.
     hist: VecDeque<f32>,
+    /// Six minutes of the same, for the app detail view.
+    long_hist: VecDeque<f32>,
 }
 
 use crate::model::HIST_LEN;
@@ -73,6 +80,7 @@ impl PathAgg {
             name,
             last_active: Instant::now(),
             hist: VecDeque::with_capacity(HIST_LEN),
+            long_hist: VecDeque::with_capacity(LONG_HIST_LEN),
         }
     }
 }
@@ -103,6 +111,9 @@ pub fn sampler(app: Arc<App>) {
         wire_down: RateMeter::default(),
         wire_up: RateMeter::default(),
         engine_down_sent: false,
+        last_usage_save: Instant::now(),
+        drift: Vec::new(),
+        last_drift: Instant::now() - Duration::from_secs(10),
     };
     let mut tick = 0u64;
     loop {
@@ -112,6 +123,14 @@ pub fn sampler(app: Arc<App>) {
         let t0 = Instant::now();
         let visible = app.visible.load(Ordering::Relaxed);
         tick += 1;
+
+        // The UTC offset can change under a running Airo (DST,
+        // travel); re-resolve it on a slow cadence instead of
+        // freezing the startup value into schedules and usage.
+        if tick.is_multiple_of(240) {
+            *crate::sys::lock(&app.tz_offset_min) = crate::app::local_offset_minutes();
+        }
+        let tz_offset_min = *crate::sys::lock(&app.tz_offset_min);
 
         // 1. Drain the counters (deltas since the last drain) and
         // charge each one to its app's session totals.
@@ -131,11 +150,15 @@ pub fn sampler(app: Arc<App>) {
                     None => continue,
                 },
             };
-            let agg = st.paths.entry(path).or_insert_with(|| PathAgg::new(name.clone()));
-            agg.name = name;
+            let agg = st.paths.entry(path.clone()).or_insert_with(|| PathAgg::new(name.clone()));
+            agg.name = name.clone();
             agg.session_down += wi + ti;
             agg.session_up += wo + to;
             agg.last_active = now;
+            // Daily history: one row per day per app, saved slowly.
+            let day = usage::local_day(unix_now(), tz_offset_min);
+            let mut u = crate::sys::lock(&app.usage);
+            u.add(day, &path, &name, wi + ti, wo + to);
         }
         let total_down = st.wire_down.feed(now, st.session_wire.0);
         let total_up = st.wire_up.feed(now, st.session_wire.1);
@@ -175,9 +198,14 @@ pub fn sampler(app: Arc<App>) {
             }
             agg.down.feed(now, agg.session_down);
             agg.up.feed(now, agg.session_up);
-            agg.hist.push_back((agg.down.value() + agg.up.value()) as f32);
+            let total = (agg.down.value() + agg.up.value()) as f32;
+            agg.hist.push_back(total);
             while agg.hist.len() > HIST_LEN {
                 agg.hist.pop_front();
+            }
+            agg.long_hist.push_back(total);
+            while agg.long_hist.len() > LONG_HIST_LEN {
+                agg.long_hist.pop_front();
             }
         }
         // Session totals are cumulative for the whole run: an
@@ -264,7 +292,9 @@ pub fn sampler(app: Arc<App>) {
             st.socket_pids = socket_pids;
         }
 
-        // 5. Rules and focus.
+        // 5. Rules and focus. Schedules lay over the manual rules
+        // for this local minute, so what the rows show and what
+        // the engine runs are the same effective set.
         let rules = crate::sys::lock(&app.state).clone();
         let engine_state = crate::sys::lock(&app.engine.state).clone();
         let engine_ok = !matches!(engine_state, EngineState::Unavailable(_));
@@ -274,6 +304,34 @@ pub fn sampler(app: Arc<App>) {
         }
         if engine_ok {
             st.engine_down_sent = false;
+        }
+        let (weekday, minute) = sched::local_parts(unix_now(), tz_offset_min);
+        let mut eff_modes = sched::resolve(&rules.modes, &rules.schedules, weekday, minute);
+        let mut sched_active: Vec<(String, Mode)> = Vec::new();
+        for sc in &rules.schedules {
+            if sc.active(weekday, minute) && sc.mode != Mode::Free {
+                let name = st
+                    .paths
+                    .get(&sc.path)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| sc.path.rsplit(['\\', '/']).next().unwrap_or(&sc.path).to_string());
+                sched_active.push((name, sc.mode));
+            }
+        }
+
+        // Opt-in auto-boost: while a game is the foreground app
+        // it is boosted as an overlay on the effective modes,
+        // exactly like a schedule. It never writes a saved rule,
+        // so it can never replace or delete one the user set,
+        // and turning it off (or quitting) leaves nothing behind.
+        // A manual or schedule rule for the game always wins.
+        if rules.settings.autoboost && engine_ok {
+            let fg = foreground_path(&mut st.proc_cache, &mut st.last_fg);
+            if let Some(g) = fg.as_deref().filter(|p| game::is_game(p)) {
+                if !rules.blocked.contains_key(g) {
+                    eff_modes.entry(g.to_string()).or_insert(Mode::Boost);
+                }
+            }
         }
 
         let mut apps: Vec<AppRow> = Vec::with_capacity(st.paths.len());
@@ -286,11 +344,13 @@ pub fn sampler(app: Arc<App>) {
                 session_down: agg.session_down,
                 session_up: agg.session_up,
                 links: st.links.get(path).copied().unwrap_or(0),
-                mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
+                mode: eff_modes.get(path).copied().unwrap_or(Mode::Free),
                 blocked: rules.blocked.contains_key(path),
                 running: !agg.pids.is_empty(),
                 focus_share: None,
                 hist: agg.hist.iter().copied().collect(),
+                long_hist: agg.long_hist.iter().copied().collect(),
+                scheduled: sched::firing(&rules.schedules, path, weekday, minute).map(|s| s.mode),
             });
         }
 
@@ -298,7 +358,12 @@ pub fn sampler(app: Arc<App>) {
         // not running, so a blocked app can always be unblocked
         // (it used to vanish a minute after it went quiet, and
         // only "Remove all rules" could free it).
-        let ruled: HashSet<&String> = rules.modes.keys().chain(rules.blocked.keys()).collect();
+        let ruled: HashSet<&String> = rules
+            .modes
+            .keys()
+            .chain(rules.blocked.keys())
+            .chain(rules.schedules.iter().map(|s| &s.path))
+            .collect();
         for path in ruled {
             if !st.paths.contains_key(path) {
                 apps.push(AppRow {
@@ -309,11 +374,13 @@ pub fn sampler(app: Arc<App>) {
                     session_down: 0,
                     session_up: 0,
                     links: 0,
-                    mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
+                    mode: eff_modes.get(path).copied().unwrap_or(Mode::Free),
                     blocked: rules.blocked.contains_key(path),
                     running: false,
                     focus_share: None,
                     hist: Vec::new(),
+                    long_hist: Vec::new(),
+                    scheduled: sched::firing(&rules.schedules, path, weekday, minute).map(|s| s.mode),
                 });
             }
         }
@@ -362,10 +429,18 @@ pub fn sampler(app: Arc<App>) {
             *crate::sys::lock(&app.guard_input) = GuardInput::default();
         }
         let blocked_all: Vec<String> = rules.blocked.keys().cloned().collect();
-        let policy = crate::core::policy::build(&rules, &caps_extra, &blocked_all);
+        let policy = crate::core::policy::build_modes(&eff_modes, &rules.settings, &caps_extra, &blocked_all);
         let cur = crate::sys::lock(&app.engine.policy).clone();
         if policy != cur {
-            app.engine.publish(policy);
+            app.engine.publish(policy.clone());
+        }
+        // Drift check, every few seconds: the saved rules against
+        // the policy the engine now holds (the one just published,
+        // not the one it replaced, or every change would read as
+        // drift for one tick).
+        if st.last_drift.elapsed() >= Duration::from_secs(3) {
+            st.last_drift = Instant::now();
+            st.drift = diag::drift(&eff_modes, &blocked_all, &caps_extra, &policy, engine_ok && matches!(engine_state, EngineState::Running));
         }
 
         // 6. App priority tweak follows the boosted set. Never
@@ -422,11 +497,31 @@ pub fn sampler(app: Arc<App>) {
             }
         }
 
+        // Usage history is saved every minute, not every tick:
+        // the file is small but the disk does not need it 2x a
+        // second. A day rollover trims the window.
+        if st.last_usage_save.elapsed() >= Duration::from_secs(60) {
+            st.last_usage_save = Instant::now();
+            let today = usage::local_day(unix_now(), tz_offset_min);
+            let mut u = crate::sys::lock(&app.usage);
+            u.trim(today);
+            let text = usage::serialize(&u);
+            drop(u);
+            if let Err(e) = app.store.write("airo-usage.txt", &text) {
+                app.store.log_line(&format!("usage save failed: {e}"));
+            }
+        }
+
         // 8. Publish the snapshot: built off-lock, then swapped in
         // as one Arc, so readers clone a pointer, not the data.
         if tick.is_multiple_of(10) || tick == 1 {
             st.lost_events = app.traffic.events_lost() > 0;
         }
+        let (today_bytes, month_bytes) = {
+            let u = crate::sys::lock(&app.usage);
+            let today = usage::local_day(unix_now(), tz_offset_min);
+            (u.days.iter().find(|d| d.day == today).map(|d| d.total()).unwrap_or(0), u.month_total(today))
+        };
         let snap = Snapshot {
             seq: tick,
             apps,
@@ -444,6 +539,17 @@ pub fn sampler(app: Arc<App>) {
             folder_writable: app.store.writable,
             lost_events: st.lost_events,
             traffic_error: app.traffic.error(),
+            filter_error: crate::sys::lock(&app.filter_error).clone(),
+            drift: st.drift.clone(),
+            today_bytes,
+            month_bytes,
+            profiles: rules.profiles.iter().map(|p| p.name.clone()).collect(),
+            active_profile: rules.settings.profile.clone(),
+            schedules_active: sched_active,
+            schedules: rules.schedules.clone(),
+            autoboost: rules.settings.autoboost,
+            tz_offset_min,
+            budget_mb: rules.settings.budget_mb,
         };
         *crate::sys::lock(&app.snap) = Arc::new(snap);
 
@@ -453,6 +559,13 @@ pub fn sampler(app: Arc<App>) {
             std::thread::sleep(period - elapsed);
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn destroy_icon(h: usize) {

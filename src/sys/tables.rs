@@ -41,7 +41,7 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
         // BUFFER (122). Returning empty there emptied the
         // engine's fallback attribution for a whole scan cycle.
         const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = super::AlignedBuf::new(0);
         let mut filled = false;
         for _ in 0..3 {
             let mut size = 0u32;
@@ -50,7 +50,7 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
             } else {
                 GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, family, table_kind, 0);
             }
-            buf = vec![0u8; size as usize + 4096];
+            buf.resize(size as usize + 4096);
             let mut fill_size = buf.len() as u32;
             let rc = if tcp {
                 GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut fill_size, 0, family, table_kind, 0)
@@ -189,7 +189,7 @@ pub fn ip_class(adapters: &[Adapter]) -> IpClass {
 pub fn adapters() -> Vec<Adapter> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 16 * 1024u32;
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = super::AlignedBuf::new(size as usize);
     let family = AF_UNSPEC as u32;
     // Retry while the adapter list keeps outgrowing the buffer
     // (an adapter arriving mid-call): one retry was not enough
@@ -200,7 +200,7 @@ pub fn adapters() -> Vec<Adapter> {
         if rc != ERROR_BUFFER_OVERFLOW {
             break;
         }
-        buf = vec![0u8; size as usize];
+        buf.resize(size as usize);
     }
     if rc != ERROR_SUCCESS {
         return Vec::new();
@@ -312,7 +312,7 @@ pub fn reset_tcp_of(path: &str) -> usize {
     let mut reset = 0;
     unsafe {
         GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
-        let mut buf = vec![0u8; size as usize + 4096];
+        let mut buf = super::AlignedBuf::new(size as usize + 4096);
         if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != ERROR_SUCCESS {
             return 0;
         }

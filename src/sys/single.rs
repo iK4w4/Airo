@@ -14,6 +14,14 @@ pub struct Instance {
 }
 
 /// Ask a running Airo to show itself. True when one answered.
+///
+/// Open only, never create: the non-elevated launch path reads
+/// "false" as "nothing is running, relaunch elevated". Creating
+/// the event here would make that path believe an Airo answered
+/// and exit without running anything. The startup race this
+/// cannot cover (second launch before the first created the
+/// event) is closed on the other side: acquire() creates the
+/// event before the mutex, and its ALREADY_EXISTS branch signals.
 pub fn signal_existing() -> bool {
     unsafe {
         let e = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\Airo.Show").as_ptr());
