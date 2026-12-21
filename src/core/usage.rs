@@ -23,10 +23,29 @@ pub struct DayApp {
 pub struct Day {
     pub day: u32,
     pub apps: Vec<DayApp>,
+    /// Bytes that actually crossed the physical adapter. Per-app
+    /// rows charge max(wire, tunnel) so an app behind a VPN still
+    /// shows its traffic — which means the rows sum to more than
+    /// the wire when a VPN is up. Totals and the budget use the
+    /// wire, never the row sum, or a VPN doubles the bill.
+    pub wire_down: u64,
+    pub wire_up: u64,
+    pub wire_known: bool,
+    /// Came from the history file: its rows may predate wire
+    /// counting, so the first live wire bytes seed from them.
+    pub loaded: bool,
 }
 
 impl Day {
     pub fn total(&self) -> u64 {
+        if self.wire_known {
+            self.wire_down + self.wire_up
+        } else {
+            self.row_total()
+        }
+    }
+
+    pub fn row_total(&self) -> u64 {
         self.apps.iter().map(|a| a.down + a.up).sum()
     }
 }
@@ -66,7 +85,7 @@ impl Usage {
         let di = match self.days.iter().position(|d| d.day == day) {
             Some(i) => i,
             None => {
-                self.days.push(Day { day, apps: Vec::new() });
+                self.days.push(Day { day, ..Day::default() });
                 self.days.sort_by_key(|d| d.day);
                 self.days.iter().position(|d| d.day == day).unwrap()
             }
@@ -90,19 +109,66 @@ impl Usage {
         self.hint = Some((di, ai));
     }
 
+    /// Charge wire bytes to a day (see Day::wire_down).
+    pub fn add_wire(&mut self, day: u32, down: u64, up: u64) {
+        if down == 0 && up == 0 {
+            return;
+        }
+        let di = match self.days.iter().position(|d| d.day == day) {
+            Some(i) => i,
+            None => {
+                self.days.push(Day { day, ..Day::default() });
+                self.days.sort_by_key(|d| d.day);
+                self.days.iter().position(|d| d.day == day).unwrap()
+            }
+        };
+        let d = &mut self.days[di];
+        if d.loaded && !d.wire_known {
+            // First wire bytes for a day an older build already
+            // counted per-app: seed from the rows, or today and
+            // the budget would drop to only what crossed since
+            // the upgrade.
+            d.wire_down = d.apps.iter().map(|a| a.down).sum();
+            d.wire_up = d.apps.iter().map(|a| a.up).sum();
+            d.loaded = false;
+        }
+        d.wire_down += down;
+        d.wire_up += up;
+        d.wire_known = true;
+    }
+
     /// Drop days older than the window and cap each day's app
-    /// list, folding the smallest into one "Other" row.
+    /// list, folding the smallest into one "Other" row. Folding
+    /// is idempotent: trimming an already-folded day changes
+    /// nothing (it used to fold one more app every minute until
+    /// the day's detail was gone).
     pub fn trim(&mut self, today: u32) {
         self.hint = None;
-        self.days.retain(|d| d.day + KEEP_DAYS as u32 > today && d.day <= today);
+        // Future days (clock moved back, timezone change) are
+        // kept, not deleted: they fall out of totals on their
+        // own and become today again.
+        self.days.retain(|d| d.day + KEEP_DAYS as u32 > today);
         for d in &mut self.days {
-            if d.apps.len() > APPS_PER_DAY {
-                d.apps.sort_by_key(|a| std::cmp::Reverse(a.down + a.up));
-                let rest = d.apps.split_off(APPS_PER_DAY);
-                let down: u64 = rest.iter().map(|a| a.down).sum();
-                let up: u64 = rest.iter().map(|a| a.up).sum();
-                d.apps.push(DayApp { path: String::new(), name: "Other".into(), down, up });
+            let real = d.apps.iter().filter(|a| !a.path.is_empty()).count();
+            if real <= APPS_PER_DAY {
+                continue;
             }
+            d.apps.sort_by_key(|a| std::cmp::Reverse(a.down + a.up));
+            let mut kept: Vec<DayApp> = Vec::with_capacity(APPS_PER_DAY + 1);
+            let (mut od, mut ou) = (0u64, 0u64);
+            for a in d.apps.drain(..) {
+                if a.path.is_empty() {
+                    od += a.down;
+                    ou += a.up;
+                } else if kept.len() < APPS_PER_DAY {
+                    kept.push(a);
+                } else {
+                    od += a.down;
+                    ou += a.up;
+                }
+            }
+            kept.push(DayApp { path: String::new(), name: "Other".into(), down: od, up: ou });
+            d.apps = kept;
         }
     }
 
@@ -211,6 +277,9 @@ pub fn serialize(u: &Usage) -> String {
     let mut days = u.days.clone();
     days.sort_by_key(|d| d.day);
     for d in &days {
+        if d.wire_known {
+            out.push_str(&format!("wire {} {} {}\n", d.day, d.wire_down, d.wire_up));
+        }
         for a in &d.apps {
             // The folded "Other" row has no path; "-" is its
             // token, because an empty hex token does not parse
@@ -235,6 +304,15 @@ pub fn parse(text: &str) -> Usage {
         let mut it = line.split(' ');
         match it.next() {
             Some("usage") => {}
+            Some("wire") => {
+                let day: u32 = match it.next().and_then(|v| v.parse().ok()) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let down: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let up: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                u.add_wire(day, down, up);
+            }
             Some(day) => {
                 let day: u32 = match day.parse() {
                     Ok(v) => v,
@@ -255,6 +333,9 @@ pub fn parse(text: &str) -> Usage {
             }
             None => {}
         }
+    }
+    for d in &mut u.days {
+        d.loaded = true;
     }
     u
 }
@@ -309,6 +390,38 @@ mod tests {
         assert!(other.path.is_empty());
         // Nothing was lost in the fold.
         assert_eq!(d.total(), (1..=60u64).map(|i| i * 100).sum::<u64>());
+    }
+
+    #[test]
+    fn trim_is_idempotent_and_never_eats_more_detail() {
+        // The minute timer trims forever; the second trim must
+        // change nothing (it used to fold one more app each run).
+        let mut u = Usage::default();
+        for i in 0..60 {
+            u.add(5, &format!("c:\\app{i}.exe"), &format!("app{i}"), (i as u64 + 1) * 100, 0);
+        }
+        u.trim(5);
+        let once = u.days[0].clone();
+        for _ in 0..10 {
+            u.trim(5);
+        }
+        assert_eq!(u.days[0], once);
+        assert_eq!(u.days[0].apps.iter().filter(|a| a.name == "Other").count(), 1);
+    }
+
+    #[test]
+    fn wire_total_wins_over_row_sum_and_round_trips() {
+        // Behind a VPN the rows sum past the wire; the budget
+        // must count the wire.
+        let mut u = Usage::default();
+        u.add(7, "c:\\vpn.exe", "vpn", 1000, 0);
+        u.add(7, "c:\\app.exe", "app", 1000, 0);
+        u.add_wire(7, 1000, 0);
+        assert_eq!(u.days[0].row_total(), 2000);
+        assert_eq!(u.days[0].total(), 1000);
+        let back = parse(&serialize(&u));
+        assert_eq!(back.days[0].total(), 1000);
+        assert!(back.days[0].wire_known);
     }
 
     #[test]

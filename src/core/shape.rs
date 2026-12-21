@@ -5,6 +5,10 @@
 /// `advance` returns how long a packet must wait so the
 /// long-run average never exceeds the rate, while allowing a
 /// bounded burst.
+/// Longest pacer debt: held packets older than this are
+/// useless to TCP anyway.
+pub const MAX_WAIT_NS: u64 = 1_500_000_000;
+
 pub struct Pacer {
     rate: u64,      // bytes/sec
     burst: u64,     // bytes of credit
@@ -31,13 +35,19 @@ impl Pacer {
     /// actually send (or queue) the packet.
     pub fn delay(&mut self, now_ns: u64, len: u64) -> u64 {
         let cost = len.saturating_mul(1_000_000_000) / self.rate;
-        let floor = now_ns.saturating_sub(self.burst_ns());
-        if self.t < floor {
-            self.t = floor;
-        }
-        let wait = self.t.saturating_sub(now_ns);
-        self.t += cost;
+        let wait = self.wait(now_ns);
+        // Debt is capped: under sustained overload arrivals must
+        // not push due times seconds ahead, or held packets die
+        // of old age and throughput collapses below the cap.
+        self.t = (self.t.max(now_ns.saturating_sub(self.burst_ns())) + cost)
+            .min(now_ns + MAX_WAIT_NS);
         wait
+    }
+
+    /// The wait `delay` would return, without charging.
+    pub fn wait(&self, now_ns: u64) -> u64 {
+        let floor = now_ns.saturating_sub(self.burst_ns());
+        self.t.max(floor).saturating_sub(now_ns)
     }
 
     fn burst_ns(&self) -> u64 {

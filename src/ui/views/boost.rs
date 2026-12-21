@@ -49,10 +49,6 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
 
         let sw = sc(36);
         let sr = Rect::new(rr.right() - sc(18) - sw, rr.y + (rh - sc(20)) / 2, sw, sc(20));
-        let detail_w = sc(260).min(rr.w / 3);
-        let text_w = (sr.x - sc(16) - detail_w - (rr.x + sc(18))).max(sc(80));
-        p.text(Rect::new(rr.x + sc(18), rr.y + sc(12), text_w, sc(20)), id.label(), p.fonts.strong, theme::TEXT);
-        p.text(Rect::new(rr.x + sc(18), rr.y + sc(34), text_w, sc(18)), id.hint(), p.fonts.small, theme::FAINT);
 
         let (detail, color) = match row.phase {
             TweakPhase::Off => (String::new(), theme::MUTED),
@@ -60,6 +56,14 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             TweakPhase::Working => ("Applying\u{2026}".to_string(), theme::WARN),
             TweakPhase::Failed => (if row.detail.is_empty() { "Failed".to_string() } else { format!("Failed: {}", row.detail) }, theme::BAD),
         };
+        // The status is free text (a failure reason can be long):
+        // give it the width it measures, keeping a floor for the
+        // title and hint, instead of clipping its left edge.
+        let room = (sr.x - sc(16) - (rr.x + sc(18)) - sc(240)).max(sc(120));
+        let detail_w = (p.text_width(&detail, p.fonts.small) + sc(4)).min(room);
+        let text_w = (sr.x - sc(16) - detail_w - (rr.x + sc(18))).max(sc(80));
+        p.text(Rect::new(rr.x + sc(18), rr.y + sc(12), text_w, sc(20)), id.label(), p.fonts.strong, theme::TEXT);
+        p.text(Rect::new(rr.x + sc(18), rr.y + sc(34), text_w, sc(18)), id.hint(), p.fonts.small, theme::FAINT);
         p.text_right(Rect::new(sr.x - sc(16) - detail_w, rr.y, detail_w, rh), &detail, p.fonts.small, color);
         if row.phase == TweakPhase::Working {
             // Three dots in place of the switch while Windows works.

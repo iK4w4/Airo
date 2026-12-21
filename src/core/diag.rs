@@ -39,6 +39,7 @@ pub struct Report {
     pub tweaks_on: Vec<String>,
     pub tweaks_failed: Vec<String>,
     pub drift: Vec<String>,
+    pub thread_restarts: u64,
     pub notes: Vec<String>,
 }
 
@@ -70,6 +71,7 @@ impl Report {
             if self.latency_alive { "answering" } else { "no replies" },
             self.latency_ms.round() as i32
         ));
+        o.push_str(&format!("thread_restarts: {}\n", self.thread_restarts));
         o.push_str(&format!("tweaks_on: {}\n", if self.tweaks_on.is_empty() { "none".into() } else { self.tweaks_on.join(", ") }));
         o.push_str(&format!(
             "tweaks_failed: {}\n",

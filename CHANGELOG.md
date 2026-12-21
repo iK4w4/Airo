@@ -1,5 +1,39 @@
 # Changelog
 
+## What's different since 0.3.0
+
+A deep audit of the whole app, then the fixes and the remaster it
+called for. The theme is the same as always: Airo must never take
+the machine offline, never strand a system change, and never show
+a state that is not true.
+
+### Added
+- **Per-app Limit rates** — every app can carry its own rate (detail panel or right-click menu); the toolbar rate stays the shared default.
+- **Keyboard operation** — Tab moves focus through the controls with a visible ring, Enter/Space activates, Ctrl+Tab cycles views.
+- **Usage chart** — 30 days as bars with the busiest day named, share of total per app, row click opens the app, budget set/edit inline.
+- **Whole-row click** opens the app detail; hand and I-beam cursors where they belong.
+- **Draggable scrollbar** with track-click jump, and a search box that shows the tail of a long query.
+
+### Changed
+- **Usage and the budget count wire bytes** — behind a VPN the same bytes no longer count twice; per-app rows still show what the app moved.
+- **Zoom resizes the window** with the layout instead of squeezing it until columns overlap.
+- **Schedule-driven Boost/Limit buttons** wear an outline style and say so; the click no longer pretends to stop a schedule.
+- **Banners wrap to two lines** instead of truncating; faint text is readable again.
+- **Invalid input explains itself** in the prompt instead of silently doing nothing.
+
+### Fixed
+- **An engine fault can no longer blackhole the machine** — the capture is closed and the session restarts; sampler and probe threads are supervised the same way.
+- **Focus/auto-boost with the driver down** no longer oscillates the policy and retries the driver every second.
+- **Usage history stopped eating itself** — the daily fold is idempotent, and a corrupt history file is backed up before anything overwrites it.
+- **Tweak restore points are saved before the first write**, failed rollbacks keep their record, power-plan restore is verified, and a failed adapter restart no longer reads as restored.
+- **Block rules survive transient firewall failures** — kept, marked unenforced, retried until Windows accepts; removal is only believed when proven.
+- **A long Game Boost status no longer clips its left edge**, and right-aligned text ellipsizes instead of eating its first characters.
+- **Dual-stack traffic classification, down-adapter targeting, and recycled-PID attribution** — the wrong adapter and the wrong app are no longer shaped.
+- **Config paths with capitals** match their rows again; stale restore-point copies no longer win over newer ones.
+- **Hover and tooltips stay off controls buried under dialogs**; Focus and auto-boost toggles read live state; latency LOSS dashes when the probe is dead.
+- **A settings save that fails says so in the window** instead of silently forgetting rules at next launch; diagnostics report thread restarts.
+- **Second full debugging pass** — profile applies no longer resurrect stale Block retries, the engine never runs a policy published while it was opening, dropped packets no longer charge the pacer, Focus shares sum to the budget exactly, upgrade day keeps its counted bytes, control and engine threads are supervised, diagnostics drift compares against the policy the session actually runs, session totals stop double-counting VPN traffic, profiles capture per-app rates, duplicate power plans and second-adapter tweaks keep their restore points, keyboard focus follows its control and never replays into a prompt it just opened, and the detail panel and schedule editor swallow their own clicks.
+
 ## What's different since 0.2.0
 
 A major step: the engine's honesty and the config's safety were

@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Airo/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Airo" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~0.9_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~1.6_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
 </p>
 
@@ -51,7 +51,7 @@ file — drop it in any folder. Everything it needs lives next to the exe.
 |---|---|
 | **Live app list** | Every app using the network, with download / upload speeds, session totals and a 24-second activity graph |
 | **Boost** | A boosted app's traffic goes first |
-| **Limit** | Cap any app, each way, from a single field (50 KB/s to 10 MB/s) |
+| **Limit** | Cap any app, each way — one shared rate, or a rate of its own per app |
 | **Block** | Firewall block that also cuts the app's open connections; blocked apps stay listed so you can always unblock them |
 | **Focus** | While it is on, background apps share one capped budget — fairly, with room to grow — so the app you are using stays fast |
 | **Schedules** | Limit or Boost an app only during set hours and days; a window may run past midnight |
@@ -60,13 +60,13 @@ file — drop it in any folder. Everything it needs lives next to the exe.
 | **Latency** | Ping with a grade and a plain verdict, jitter, loss, router ping and a two-minute graph |
 | **Latency Guard** | Trims background traffic when it raises your ping |
 | **Game Boost** | Five reversible Windows tweaks — adapter power saving, interrupt moderation, Game DVR, power plan, app priority |
-| **Usage** | Bytes per day and per app for 30 days, a monthly budget bar, and a one-click CSV export |
+| **Usage** | Bytes per day and per app for 30 days as a chart, share of total per app, a monthly budget bar counted on the wire, and a one-click CSV export |
 | **App details** | Six minutes of history for one app, its numbers, its rules and its schedule |
 | **Diagnostics** | A plain-text report of exactly what Airo thinks is true, a drift check between your rules and the engine, and one-click copy or save |
 | **Auto-boost a game** | Opt-in and off by default: boosts a known game while it is in front, without ever touching a rule you set |
 | **Rows hold still** | The list never reorders under your pointer, so a click can't land on an app that just slid into place |
-| **Search & keys** | Type anywhere to search; Ctrl+1…6 switch views; Ctrl+wheel zooms |
-| **Rules are kept** | If the rate driver can't load, your saved Boost and Limit rules stay saved and the rows say so |
+| **Search & keys** | Type anywhere to search; Tab moves through controls, Enter activates; Ctrl+1…6 switch views; Ctrl+wheel zooms |
+| **Rules are kept** | If the rate driver can't load, your saved Boost and Limit rules stay saved and the rows say so; a Block Windows refuses is kept and retried until it lands |
 | **Tray** | Lives in the tray; the ⋯ menu covers tray mode, zoom reset, removing all rules and quit |
 
 ## Where your data lives

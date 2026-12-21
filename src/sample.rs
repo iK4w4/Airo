@@ -139,6 +139,13 @@ pub fn sampler(app: Arc<App>) {
         for (pid, (wi, wo, ti, to)) in counts {
             st.session_wire.0 += wi;
             st.session_wire.1 += wo;
+            // Wire bytes are charged to the day even when the pid
+            // is unknown: the budget counts what crossed the
+            // adapter, attributed or not.
+            {
+                let day = usage::local_day(unix_now(), tz_offset_min);
+                crate::sys::lock(&app.usage).add_wire(day, wi, wo);
+            }
             let known = st.pid_paths.get(&pid).cloned();
             let (path, name) = match st.proc_cache.get(pid) {
                 Some(id) => {
@@ -152,13 +159,16 @@ pub fn sampler(app: Arc<App>) {
             };
             let agg = st.paths.entry(path.clone()).or_insert_with(|| PathAgg::new(name.clone()));
             agg.name = name.clone();
-            agg.session_down += wi + ti;
-            agg.session_up += wo + to;
+            agg.session_down += wi.max(ti);
+            agg.session_up += wo.max(to);
             agg.last_active = now;
-            // Daily history: one row per day per app, saved slowly.
+            // Daily history: one row per day per app, saved
+            // slowly. max(wire, tunnel), not the sum: behind a
+            // VPN the same bytes cross both legs, and summing
+            // charged them twice.
             let day = usage::local_day(unix_now(), tz_offset_min);
             let mut u = crate::sys::lock(&app.usage);
-            u.add(day, &path, &name, wi + ti, wo + to);
+            u.add(day, &path, &name, wi.max(ti), wo.max(to));
         }
         let total_down = st.wire_down.feed(now, st.session_wire.0);
         let total_up = st.wire_up.feed(now, st.session_wire.1);
@@ -325,8 +335,10 @@ pub fn sampler(app: Arc<App>) {
         // so it can never replace or delete one the user set,
         // and turning it off (or quitting) leaves nothing behind.
         // A manual or schedule rule for the game always wins.
-        if rules.settings.autoboost && engine_ok {
-            let fg = foreground_path(&mut st.proc_cache, &mut st.last_fg);
+        if rules.settings.autoboost {
+            let fg = foreground_path(&mut st.proc_cache, &mut st.last_fg, &|p| {
+                st.paths.get(p).is_some_and(|a| !a.pids.is_empty())
+            });
             if let Some(g) = fg.as_deref().filter(|p| game::is_game(p)) {
                 if !rules.blocked.contains_key(g) {
                     eff_modes.entry(g.to_string()).or_insert(Mode::Boost);
@@ -334,6 +346,7 @@ pub fn sampler(app: Arc<App>) {
             }
         }
 
+        let unenforced = crate::sys::lock(&app.unenforced_blocks).clone();
         let mut apps: Vec<AppRow> = Vec::with_capacity(st.paths.len());
         for (path, agg) in &st.paths {
             apps.push(AppRow {
@@ -346,6 +359,9 @@ pub fn sampler(app: Arc<App>) {
                 links: st.links.get(path).copied().unwrap_or(0),
                 mode: eff_modes.get(path).copied().unwrap_or(Mode::Free),
                 blocked: rules.blocked.contains_key(path),
+                block_live: !unenforced.contains(path),
+                manual_mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
+                limit_kb: rules.limits.get(path).copied().unwrap_or(rules.settings.limit_kb),
                 running: !agg.pids.is_empty(),
                 focus_share: None,
                 hist: agg.hist.iter().copied().collect(),
@@ -363,6 +379,7 @@ pub fn sampler(app: Arc<App>) {
             .keys()
             .chain(rules.blocked.keys())
             .chain(rules.schedules.iter().map(|s| &s.path))
+            .chain(rules.limits.keys())
             .collect();
         for path in ruled {
             if !st.paths.contains_key(path) {
@@ -376,6 +393,9 @@ pub fn sampler(app: Arc<App>) {
                     links: 0,
                     mode: eff_modes.get(path).copied().unwrap_or(Mode::Free),
                     blocked: rules.blocked.contains_key(path),
+                block_live: !unenforced.contains(path),
+                manual_mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
+                limit_kb: rules.limits.get(path).copied().unwrap_or(rules.settings.limit_kb),
                     running: false,
                     focus_share: None,
                     hist: Vec::new(),
@@ -391,12 +411,21 @@ pub fn sampler(app: Arc<App>) {
         let lat = crate::sys::lock(&app.latency).clone();
         let budget = (rules.settings.limit_kb as f64 * 1000.0 * lat.guard_mult as f64) as u64;
         let mut protected_path: Option<String> = None;
-        if rules.settings.focus && engine_ok {
+        // The policy is built the same whether or not the driver
+        // loaded: gating it on engine state oscillated (caps
+        // dropped, engine idled, caps returned, driver retried
+        // every second). The engine retries with backoff on its
+        // own; the UI says "paused" while it cannot run.
+        if rules.settings.focus {
             let boosted: Vec<String> = apps.iter().filter(|a| a.mode == Mode::Boost).map(|a| a.path.clone()).collect();
             let protected: Vec<String> = if !boosted.is_empty() {
                 boosted
             } else {
-                foreground_path(&mut st.proc_cache, &mut st.last_fg).into_iter().collect()
+                foreground_path(&mut st.proc_cache, &mut st.last_fg, &|p| {
+                    st.paths.get(p).is_some_and(|a| !a.pids.is_empty())
+                })
+                .into_iter()
+                .collect()
             };
             if protected.len() == 1 {
                 protected_path = protected.first().cloned();
@@ -413,7 +442,30 @@ pub fn sampler(app: Arc<App>) {
                 .collect();
             bg.sort_by(|a, b| a.path.cmp(&b.path));
             let demands: Vec<u64> = bg.iter().map(|a| (a.down + a.up) as u64).collect();
-            let shares = shape::split_budget(&demands, budget);
+            // Quantized to 5% steps: raw shares move every tick,
+            // and every move republishes the policy and rebuilds
+            // the engine's rule map for a difference nobody can
+            // feel.
+            let step = (budget / 20).max(1000);
+            // Quantize in whole steps with the sum kept exact:
+            // rounding each share up on its own handed every
+            // background app at least 5%, so 30 apps shared
+            // 150% of the budget. Largest remainder keeps the
+            // total at the budget while staying in steps.
+            let raw = shape::split_budget(&demands, budget);
+            let units_total = (budget / step).max(1);
+            let mut units: Vec<u64> = raw.iter().map(|v| v / step).collect();
+            let mut rem: Vec<(u64, usize)> = raw.iter().enumerate().map(|(i, v)| (v % step, i)).collect();
+            rem.sort_by_key(|r| std::cmp::Reverse(r.0));
+            let mut left = units_total.saturating_sub(units.iter().sum::<u64>());
+            for &(_, i) in &rem {
+                if left == 0 {
+                    break;
+                }
+                units[i] += 1;
+                left -= 1;
+            }
+            let shares: Vec<u64> = units.into_iter().map(|u| u * step).collect();
             for (a, share) in bg.iter().zip(shares) {
                 caps_extra.push((a.path.clone(), share));
             }
@@ -429,18 +481,22 @@ pub fn sampler(app: Arc<App>) {
             *crate::sys::lock(&app.guard_input) = GuardInput::default();
         }
         let blocked_all: Vec<String> = rules.blocked.keys().cloned().collect();
-        let policy = crate::core::policy::build_modes(&eff_modes, &rules.settings, &caps_extra, &blocked_all);
+        let policy = crate::core::policy::build_modes(&eff_modes, &rules, &caps_extra, &blocked_all);
         let cur = crate::sys::lock(&app.engine.policy).clone();
         if policy != cur {
             app.engine.publish(policy.clone());
         }
         // Drift check, every few seconds: the saved rules against
-        // the policy the engine now holds (the one just published,
-        // not the one it replaced, or every change would read as
-        // drift for one tick).
+        // the policy the running session actually built its rules
+        // from — comparing against the desired policy would be a
+        // tautology that can never catch a stale session.
         if st.last_drift.elapsed() >= Duration::from_secs(3) {
             st.last_drift = Instant::now();
-            st.drift = diag::drift(&eff_modes, &blocked_all, &caps_extra, &policy, engine_ok && matches!(engine_state, EngineState::Running));
+            let applied = crate::sys::lock(&app.engine.applied).clone();
+            st.drift = match &applied {
+                Some(live) => diag::drift(&eff_modes, &blocked_all, &caps_extra, live, engine_ok && matches!(engine_state, EngineState::Running)),
+                None => Vec::new(),
+            };
         }
 
         // 6. App priority tweak follows the boosted set. Never
@@ -595,7 +651,15 @@ fn tcp_state(s: u32) -> &'static str {
 /// The app the user is in. Airo itself never counts: while you
 /// look at Airo, Focus keeps protecting the app you came from
 /// (it used to protect Airo and cap the game behind it).
-fn foreground_path(cache: &mut proc::ProcCache, last: &mut Option<String>) -> Option<String> {
+fn foreground_path(cache: &mut proc::ProcCache, last: &mut Option<String>, alive: &dyn Fn(&str) -> bool) -> Option<String> {
+    // A remembered foreground app that has exited must not keep
+    // auto-boost (or Focus protection) alive from beyond the
+    // grave, holding the capture open for nothing.
+    if let Some(p) = last.as_deref() {
+        if !alive(p) {
+            *last = None;
+        }
+    }
     let pid = unsafe {
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {

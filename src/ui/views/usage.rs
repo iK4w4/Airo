@@ -49,7 +49,39 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         y += bh + sc(10);
     }
 
-    // Header row: title, export button, and the app filter chip.
+    // 30-day chart: one bar per day, wire bytes, today lit.
+    // The shape of the month at a glance — a spike day should
+    // not need a spreadsheet to notice.
+    if usage.days.len() > 1 {
+        let ch = sc(86);
+        let card = Rect::new(inner.x, y, inner.w, ch);
+        p.round(card, sc(10), theme::SURFACE, Some(theme::BORDER));
+        let max = usage.days.iter().map(|d| d.total()).max().unwrap_or(0).max(1);
+        let (mv, mu) = fmt::bytes(max);
+        p.text(Rect::new(card.x + sc(16), card.y + sc(8), sc(240), sc(16)), "PER DAY", p.fonts.small, theme::FAINT);
+        p.text_right(
+            Rect::new(card.right() - sc(16) - sc(240), card.y + sc(8), sc(240), sc(16)),
+            &format!("busiest {mv} {mu}"),
+            p.fonts.small,
+            theme::FAINT,
+        );
+        let plot = Rect::new(card.x + sc(16), card.y + sc(30), card.w - sc(32), ch - sc(42));
+        let n = usage.days.len() as i32;
+        let slot = (plot.w / n.max(1)).max(1);
+        let bw2 = (slot - sc(3)).max(sc(2));
+        let last_day = usage.days.iter().map(|d| d.day).max().unwrap_or(0);
+        for (i, d) in usage.days.iter().enumerate() {
+            let frac = d.total() as f64 / max as f64;
+            let bh2 = ((plot.h as f64 * frac) as i32).max(sc(2));
+            let bx = plot.x + i as i32 * slot;
+            let by = plot.bottom() - bh2;
+            let color = if d.day == last_day { theme::ACCENT } else { theme::ACCENT_BG };
+            p.round(Rect::new(bx, by, bw2, bh2), sc(2), color, None);
+        }
+        y += ch + sc(10);
+    }
+
+    // Header row: title, budget, export.
     let hh = sc(30);
     let (tv, tu) = fmt::bytes(snap.today_bytes);
     p.text(Rect::new(inner.x, y, sc(300), hh), &format!("LAST 30 DAYS \u{b7} today {tv} {tu}"), p.fonts.small, theme::FAINT);
@@ -57,11 +89,17 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     let br = Rect::new(inner.right() - bw, y, bw, sc(26));
     chrome::button(p, ui, br, "Export CSV", Act::ExportUsage, chrome::BtnStyle::Ghost);
     ui.tip("Write airo-usage.csv beside the exe: one row per app per day");
+    let budget_label = if snap.budget_mb > 0 { "Budget\u{2026}" } else { "Set a budget\u{2026}" };
+    let gw = p.text_width(budget_label, p.fonts.small) + sc(24);
+    chrome::button(p, ui, Rect::new(br.x - sc(8) - gw, y, gw, sc(26)), budget_label, Act::BudgetEdit, chrome::BtnStyle::Ghost);
+    ui.tip("Monthly budget bar, counted on the wire (a VPN does not double it)");
     let list_top = y + hh;
 
     // Per-app totals over the window, biggest first.
     let q = ui.search().to_lowercase();
     let mut top = usage.top_apps(200);
+    // Share is of all usage, not of the search subset.
+    let grand_all: u64 = top.iter().map(|(_, _, d, u)| d + u).sum();
     if !q.is_empty() {
         top.retain(|(path, name, _, _)| name.to_lowercase().contains(&q) || path.to_lowercase().contains(&q));
     }
@@ -93,21 +131,38 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     let saved = p.save();
     p.clip(rows);
     ui.clip = Some(rows);
+    let grand = grand_all;
     for vi in 0..count {
         let i = first + vi;
-        let (_path, name, down, up) = &top[i];
+        let (path, name, down, up) = &top[i];
         let rr = Rect::new(rows.x, rows.y + vi as i32 * rh - (scroll % rh), rows.w, rh);
         if rr.bottom() <= rows.y || rr.y >= rows.bottom() {
             continue;
         }
         let idx = ui.next();
         let hov = ui.hovered(idx);
-        ui.push(rr, Act::None);
+        if path.is_empty() {
+            ui.push(rr, Act::None);
+        } else {
+            ui.push(rr, Act::AppDetail(path.clone()));
+            ui.tip(format!("{path} — click for detail and rules"));
+        }
         if hov {
             p.round(Rect::new(rr.x, rr.y + sc(2), rr.w, rr.h - sc(4)), sc(7), theme::SURFACE, None);
         }
-        let display = name.strip_suffix(".exe").unwrap_or(name);
-        p.text(Rect::new(cols.app.x, rr.y, cols.app.w, rh), display, p.fonts.text, theme::TEXT);
+        // Boundary-safe: a name from the history file may end
+        // in a multi-byte character where len-4 would split it.
+        let display = name
+            .get(..name.len().saturating_sub(4))
+            .filter(|_| name.len() > 4 && name.to_lowercase().ends_with(".exe"))
+            .unwrap_or(name.as_str());
+        let share = if grand > 0 { (down + up) as f64 / grand as f64 * 100.0 } else { 0.0 };
+        p.text(
+            Rect::new(cols.app.x, rr.y, cols.app.w, rh),
+            &format!("{display}  \u{b7}  {share:.0}%"),
+            p.fonts.text,
+            theme::TEXT,
+        );
         let (dv, du) = fmt::bytes(*down);
         let (uv, uu) = fmt::bytes(*up);
         let (tv, tu) = fmt::bytes(down + up);

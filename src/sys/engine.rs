@@ -74,6 +74,10 @@ fn rules_of(pol: &Policy) -> HashMap<String, Rule> {
 pub struct EngineShared {
     pub policy: Mutex<Policy>,
     pub policy_version: AtomicU64,
+    /// Policy the running session built its rules from; None
+    /// when no session is up. Diagnostics compares saved rules
+    /// against this, not against the desired policy.
+    pub applied: Mutex<Option<Policy>>,
     pub state: Mutex<EngineState>,
     /// Fallback attribution from the OS tables, versioned.
     pub ports: Mutex<(u64, PortMap)>,
@@ -91,6 +95,7 @@ impl EngineShared {
         Arc::new(Self {
             policy: Mutex::new(Policy::default()),
             policy_version: AtomicU64::new(0),
+            applied: Mutex::new(None),
             state: Mutex::new(EngineState::Idle),
             ports: Mutex::new((0, Arc::new(HashMap::new()))),
             flows: Mutex::new(HashMap::new()),
@@ -252,7 +257,9 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         let ft = if flow_handle != -1 && flow_handle != 0 {
             let fs = shared.clone();
             let stop = flow_stop.clone();
-            Some(std::thread::spawn(move || flow_loop(a, flow_handle, fs, stop)))
+            Some(std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flow_loop(a, flow_handle, fs, stop)));
+            }))
         } else {
             None
         };
@@ -260,7 +267,15 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // actually draining the capture: a session that dies
         // between the open and the first receive must not read
         // as "running" for even one tick.
-        let err = shaper(a, handle, &shared, &pol);
+        // A fault inside the session must never strand the
+        // capture open with nobody draining it — that is the
+        // whole machine offline. Catch, close below, reopen
+        // after backoff like any other session error.
+        let err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaper(a, handle, &shared, &pol))) {
+            Ok(e) => e,
+            Err(_) => Some("The traffic engine hit a fault and restarted. Rules were paused for a moment; your connection stayed up.".to_string()),
+        };
+        *lock(&shared.applied) = None;
         // Session over: closing the capture hands every packet
         // back to the machine, whatever state the queues are in.
         unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
@@ -351,10 +366,23 @@ fn reader_loop(
 }
 
 /// Returns Some(error) if the loop died unexpectedly.
-fn shaper(a: Api, handle: isize, shared: &EngineShared, initial: &Policy) -> Option<String> {
+fn shaper(a: Api, handle: isize, shared: &EngineShared, _initial: &Policy) -> Option<String> {
     let mut shapes: HashMap<AppKey, AppShape> = HashMap::new();
-    let mut rules = rules_of(initial);
-    let mut pol_ver = shared.policy_version.load(Ordering::Acquire);
+    // Re-read policy and version together: driver load + capture
+    // open took time, and a policy published in that window must
+    // not be counted as already applied.
+    let (mut pol_ver, pol) = loop {
+        let v = shared.policy_version.load(Ordering::Acquire);
+        let pol = lock(&shared.policy).clone();
+        if shared.policy_version.load(Ordering::Acquire) == v {
+            break (v, pol);
+        }
+    };
+    if !pol.any {
+        return None;
+    }
+    let mut rules = rules_of(&pol);
+    *lock(&shared.applied) = Some(pol);
     let mut ports_cache: PortMap = Arc::new(HashMap::new());
     let mut ports_ver = u64::MAX;
     let mut flows_cache: HashMap<SockKey, AppKey> = HashMap::new();
@@ -385,6 +413,7 @@ fn shaper(a: Api, handle: isize, shared: &EngineShared, initial: &Policy) -> Opt
                 break None;
             }
             rules = rules_of(&pol);
+            *lock(&shared.applied) = Some(pol);
             // Forget shapers of apps no longer capped once their
             // queues have drained.
             shapes.retain(|p, s| s.q_bytes > 0 || matches!(rules.get(&**p), Some(Rule::Cap(_))));
@@ -567,8 +596,8 @@ fn handle_pkt(
             return;
         }
     }
-    let delay = pacer.delay(now, wire);
-    if delay == 0 {
+    if pacer.wait(now) == 0 {
+        let _ = pacer.delay(now, wire);
         health.send(a, handle, data, addr);
         return;
     }
@@ -585,8 +614,11 @@ fn handle_pkt(
         }
     }
     if s.q_bytes + data.len() > limit || *global_q + data.len() > GLOBAL_Q_MAX {
-        return; // still no room: drop
+        return; // still no room: drop, uncharged
     }
+    // Charge only on admit: a dropped packet must not push
+    // the pacer clock for the packets behind it.
+    let delay = pacer.delay(now, wire);
     s.q_bytes += data.len();
     *global_q += data.len();
     q.push_back(Held { data: data.to_vec(), addr: *addr, due: now + delay, queued: now });

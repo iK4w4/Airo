@@ -104,6 +104,7 @@ fn lookup_gateway() -> Option<String> {
     unsafe {
         GetIpForwardTable(std::ptr::null_mut(), &mut size, 0);
         let mut buf = super::AlignedBuf::new(size as usize + 4096);
+        size = buf.len() as u32;
         if GetIpForwardTable(buf.as_mut_ptr() as *mut _, &mut size, 0) != 0 {
             return None;
         }
@@ -112,7 +113,8 @@ fn lookup_gateway() -> Option<String> {
         // The default route on the adapter traffic actually uses
         // wins; any default route is the fallback.
         let mut best: Option<(bool, u32, u32)> = None;
-        for i in 0..n.min(8192) {
+        let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_IPFORWARDROW>();
+        for i in 0..n.min(fit) {
             let r = &*rows.add(i);
             if r.dwForwardDest == 0 && r.dwForwardMask == 0 && r.dwForwardNextHop != 0 {
                 let on_def = r.dwForwardIfIndex == def.if_index;

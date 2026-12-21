@@ -19,6 +19,9 @@ pub enum Cmd {
     Guard(bool),
     Tray(bool),
     LimitRate(u32),
+    /// One app's own Limit rate in KB/s; 0 clears it back to
+    /// the shared toolbar rate.
+    AppLimit(String, u32),
     Zoom(u32),
     Tweak(TweakId, bool),
     RemoveAll,
@@ -78,6 +81,11 @@ pub struct App {
     /// Total wire rate (down + up), bytes/sec, as f64 bits: the
     /// latency probe marks samples taken under load with it.
     pub load_bps: std::sync::atomic::AtomicU64,
+    /// Sampler/latency thread restarts after a fault. Shown in
+    /// diagnostics: a silent restart is still a fault worth
+    /// seeing, even though the app recovered by itself.
+    pub thread_restarts: std::sync::atomic::AtomicU64,
+    pub save_failing: std::sync::atomic::AtomicBool,
     /// The physical adapter's GUID, resolved once and cached:
     /// it cannot change mid-session, and re-resolving after an
     /// adapter restart races the adapter coming back.
@@ -85,6 +93,13 @@ pub struct App {
     /// Why the firewall filter engine is not available, when it
     /// is not: saved blocks are on disk but not enforced.
     pub filter_error: Mutex<Option<String>>,
+    /// Saved Block rules Windows has not accepted yet. The rule
+    /// is kept (a transient failure must not erase it) and the
+    /// control thread retries until it lands.
+    pub unenforced_blocks: Mutex<std::collections::HashSet<String>>,
+    /// Filters whose removal has not been proven yet; retried
+    /// the same way, so "allowed" never lies either.
+    pub pending_unblocks: Mutex<std::collections::HashSet<String>>,
     /// Daily usage history, owned by the sampler and saved on a
     /// slow cadence.
     pub usage: Mutex<crate::core::usage::Usage>,
@@ -103,10 +118,19 @@ impl App {
     pub fn new() -> Arc<Self> {
         let store = Arc::new(persist::Store::new());
         let (state, note) = persist::load_config(&store);
-        let usage = store
-            .read("airo-usage.txt")
-            .map(|t| crate::core::usage::parse(&t))
-            .unwrap_or_default();
+        let usage = match store.read("airo-usage.txt") {
+            Some(t) => {
+                let u = crate::core::usage::parse(&t);
+                if u.days.is_empty() && t.lines().count() > 1 {
+                    // A history file that parses to nothing is
+                    // corrupt, not empty: keep a copy before the
+                    // next save overwrites it, like the config.
+                    let _ = store.write("airo-usage.txt.bak", &t);
+                }
+                u
+            }
+            None => Default::default(),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let tw = tweaks::Tweaks::new(store.clone());
         let tweak_rows = tw.shared_rows.clone();
@@ -126,8 +150,12 @@ impl App {
             tweaks,
             tweak_rows,
             load_bps: std::sync::atomic::AtomicU64::new(0),
+            thread_restarts: std::sync::atomic::AtomicU64::new(0),
+            save_failing: std::sync::atomic::AtomicBool::new(false),
             adapter_guid: Mutex::new(None),
             filter_error: Mutex::new(None),
+            unenforced_blocks: Mutex::new(Default::default()),
+            pending_unblocks: Mutex::new(Default::default()),
             usage: Mutex::new(usage),
             tz_offset_min: Mutex::new(local_offset_minutes()),
             notice: Mutex::new(note),
@@ -166,23 +194,69 @@ impl App {
     }
 }
 
+/// Slow-cadence retry for Block rules Windows refused earlier,
+/// and for the filter engine itself when it would not open.
+fn retry_blocks(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>) {
+    if wfp.is_none() {
+        *wfp = wfp::Wfp::open().ok();
+        if wfp.is_some() {
+            *crate::sys::lock(&app.filter_error) = None;
+            app.store.log_line("filter engine opened on retry");
+            let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
+            if let Some(w) = wfp.as_ref() {
+                w.sweep_except(&blocked);
+            }
+            crate::sys::lock(&app.unenforced_blocks).extend(blocked);
+        } else {
+            return;
+        }
+    }
+    let Some(w) = wfp.as_ref() else { return };
+    // Reconcile against the saved rules first: a profile apply
+    // or an unblock may have made a queued entry stale, and
+    // acting on it would re-block an allowed app (or unblock a
+    // blocked one) half a minute later.
+    {
+        let blocked = crate::sys::lock(&app.state).blocked.clone();
+        crate::sys::lock(&app.unenforced_blocks).retain(|p| blocked.contains_key(p));
+        crate::sys::lock(&app.pending_unblocks).retain(|p| !blocked.contains_key(p));
+    }
+    let want: Vec<String> = crate::sys::lock(&app.unenforced_blocks).iter().cloned().collect();
+    for path in want {
+        if w.block(&path).is_ok() {
+            crate::sys::lock(&app.unenforced_blocks).remove(&path);
+            app.store.log_line(&format!("block enforced on retry: {path}"));
+        }
+    }
+    let pending: Vec<String> = crate::sys::lock(&app.pending_unblocks).iter().cloned().collect();
+    for path in pending {
+        if w.unblock(&path).is_ok() {
+            crate::sys::lock(&app.pending_unblocks).remove(&path);
+            app.store.log_line(&format!("filter removed on retry: {path}"));
+        }
+    }
+}
+
 /// The control thread: every system mutation happens here, one
 /// at a time, verified, then persisted.
 pub fn control_loop(app: Arc<App>) {
-    let rx = crate::sys::lock(&app.rx).take();
-    let rx = match rx {
-        Some(r) => r,
-        None => return,
-    };
-    let wfp = wfp::Wfp::open().ok();
+    // The receiver stays in App: if this thread faults, the
+    // supervisor restarts it and commands keep flowing.
+    let mut wfp = wfp::Wfp::open().ok();
     if wfp.is_none() {
-        // The rows will still show Blocked from the saved
-        // state; the log and the banner are where the truth lives.
+        // Saved Block rules stay saved and read as unenforced;
+        // the engine open is retried on the slow cadence below,
+        // because a transient failure must not disable Block
+        // for the whole session.
         let why = "Windows would not open the firewall filter engine, so saved Block rules are not being enforced right now.";
         *crate::sys::lock(&app.filter_error) = Some(why.to_string());
         app.store.log_line("filter engine unavailable at startup; saved blocks not re-asserted");
+        let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
+        crate::sys::lock(&app.unenforced_blocks).extend(blocked);
     }
     // Re-assert persisted blocks; sweep anything orphaned first.
+    // A rule Windows refuses is kept and retried, never deleted:
+    // honesty about enforcement must not cost the user's rule.
     if let Some(w) = &wfp {
         let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
         w.sweep_except(&blocked);
@@ -190,18 +264,31 @@ pub fn control_loop(app: Arc<App>) {
         for path in blocked {
             if let Err(e) = w.block(&path) {
                 app.store.log_line(&format!("block restore failed for {path}: {e}"));
-                crate::sys::lock(&app.state).blocked.remove(&path);
+                crate::sys::lock(&app.unenforced_blocks).insert(path);
                 failed += 1;
             }
         }
         if failed > 0 {
             *crate::sys::lock(&app.notice) = Some(format!(
-                "{failed} saved Block rule(s) could not be re-applied and were removed; the rest are in force."
+                "{failed} saved Block rule(s) could not be enforced yet. They are kept and Airo keeps retrying."
             ));
         }
-        persist_state(&app);
     }
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match crate::sys::lock(&app.rx).as_ref().map(|r| r.recv_timeout(std::time::Duration::from_secs(30))) {
+            None => break,
+            Some(r) => match r {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if app.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                retry_blocks(&app, &mut wfp);
+                continue;
+            }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
         if app.stop.load(Ordering::Relaxed) {
             break;
         }
@@ -221,35 +308,60 @@ pub fn control_loop(app: Arc<App>) {
                 persist_state(&app);
             }
             Cmd::Block(path, on) => {
+                if wfp.is_none() {
+                    wfp = wfp::Wfp::open().ok();
+                    if wfp.is_some() {
+                        *crate::sys::lock(&app.filter_error) = None;
+                    }
+                }
                 let ok = match &wfp {
                     Some(w) => {
                         if on { w.block(&path) } else { w.unblock(&path) }
                     }
                     None => Err("filter engine unavailable".into()),
                 };
+                // The user's intent is recorded either way; a
+                // refusal marks the rule unenforced (or the
+                // removal pending) and the retry cadence keeps
+                // pushing until Windows agrees.
+                {
+                    let mut st = crate::sys::lock(&app.state);
+                    if on {
+                        st.blocked.insert(path.clone(), ());
+                    } else {
+                        st.blocked.remove(&path);
+                    }
+                    st.settings.profile.clear();
+                }
                 match ok {
                     Ok(()) => {
+                        crate::sys::lock(&app.unenforced_blocks).remove(&path);
+                        crate::sys::lock(&app.pending_unblocks).remove(&path);
                         if on {
                             let n = tables::reset_tcp_of(&path);
                             if n > 0 {
                                 app.store.log_line(&format!("reset {n} open connection(s) of {path}"));
                             }
                         }
-                        let mut st = crate::sys::lock(&app.state);
-                        if on {
-                            st.blocked.insert(path, ());
-                        } else {
-                            st.blocked.remove(&path);
-                        }
-                        st.settings.profile.clear();
-                        drop(st);
-                        persist_state(&app);
                     }
                     Err(e) => {
                         app.store.log_line(&format!("block change failed: {e}"));
-                        *crate::sys::lock(&app.notice) = Some(format!("Block could not be applied: {e}"));
+                        if on {
+                            crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
+                            crate::sys::lock(&app.pending_unblocks).remove(&path);
+                            *crate::sys::lock(&app.notice) = Some(format!(
+                                "Block saved but not enforced yet ({e}). Airo keeps retrying."
+                            ));
+                        } else {
+                            crate::sys::lock(&app.pending_unblocks).insert(path.clone());
+                            crate::sys::lock(&app.unenforced_blocks).remove(&path);
+                            *crate::sys::lock(&app.notice) = Some(format!(
+                                "Allow saved but the filter is not removed yet ({e}). Airo keeps retrying."
+                            ));
+                        }
                     }
                 }
+                persist_state(&app);
             }
             Cmd::Kill(path) => {
                 let n = proc::kill_tree(&path, proc::self_pid());
@@ -271,6 +383,16 @@ pub fn control_loop(app: Arc<App>) {
                 crate::sys::lock(&app.state).settings.limit_kb = kb.clamp(10, 100_000);
                 persist_state(&app);
             }
+            Cmd::AppLimit(path, kb) => {
+                let mut st = crate::sys::lock(&app.state);
+                if kb == 0 {
+                    st.limits.remove(&path);
+                } else {
+                    st.limits.insert(path, kb.clamp(10, 100_000));
+                }
+                drop(st);
+                persist_state(&app);
+            }
             Cmd::Zoom(pct) => {
                 crate::sys::lock(&app.state).settings.zoom = pct.clamp(80, 200);
                 persist_state(&app);
@@ -288,9 +410,12 @@ pub fn control_loop(app: Arc<App>) {
                 if let Some(w) = &wfp {
                     w.sweep();
                 }
+                crate::sys::lock(&app.unenforced_blocks).clear();
+                crate::sys::lock(&app.pending_unblocks).clear();
                 let mut st = crate::sys::lock(&app.state);
                 st.modes.clear();
                 st.blocked.clear();
+                st.limits.clear();
                 st.schedules.clear();
                 st.settings.focus = false;
                 st.settings.profile.clear();
@@ -336,15 +461,22 @@ pub fn control_loop(app: Arc<App>) {
                     match &wfp {
                         Some(w) => {
                             w.sweep_except(&want);
+                            crate::sys::lock(&app.pending_unblocks).clear();
+                            crate::sys::lock(&app.unenforced_blocks).retain(|p| want.contains(p));
                             for path in &want {
                                 if let Err(e) = w.block(path) {
                                     app.store.log_line(&format!("profile block failed for {path}: {e}"));
-                                    crate::sys::lock(&app.state).blocked.remove(path);
+                                    crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
                                     failed += 1;
+                                } else {
+                                    crate::sys::lock(&app.unenforced_blocks).remove(path);
                                 }
                             }
                         }
                         None => {
+                            crate::sys::lock(&app.unenforced_blocks).retain(|p| want.contains(p));
+                            crate::sys::lock(&app.unenforced_blocks).extend(want.iter().cloned());
+                            crate::sys::lock(&app.pending_unblocks).retain(|p| !want.contains(p));
                             if !want.is_empty() {
                                 *crate::sys::lock(&app.notice) = Some(
                                     "Profile applied, but the filter engine is unavailable: its Block rules are saved, not enforced.".into(),
@@ -354,7 +486,7 @@ pub fn control_loop(app: Arc<App>) {
                     }
                     if failed > 0 {
                         *crate::sys::lock(&app.notice) = Some(format!(
-                            "Profile applied, but {failed} Block rule(s) could not be enforced and were removed."
+                            "Profile applied, but {failed} Block rule(s) could not be enforced yet. They are kept and Airo keeps retrying."
                         ));
                     }
                     persist_state(&app);
@@ -421,8 +553,21 @@ pub fn persist_state(app: &App) {
     // Clone under the lock, write after dropping it: the atomic
     // write + fsync must not stall the sampler and UI.
     let st = crate::sys::lock(&app.state).clone();
-    if let Err(e) = persist::save_config(&app.store, &st) {
-        app.store.log_line(&format!("settings save failed: {e}"));
+    match persist::save_config(&app.store, &st) {
+        Ok(()) => {
+            app.save_failing.store(false, Ordering::Relaxed);
+        }
+        Err(e) => {
+            app.store.log_line(&format!("settings save failed: {e}"));
+            // Say it in the window, once per failure streak: a
+            // settings change that silently never reaches disk
+            // reads as "Airo forgot my rules" next launch.
+            if !app.save_failing.swap(true, Ordering::Relaxed) {
+                *crate::sys::lock(&app.notice) = Some(format!(
+                    "Settings could not be saved ({e}). Changes apply now but will not survive a restart."
+                ));
+            }
+        }
     }
 }
 

@@ -11,15 +11,18 @@ use crate::model::Policy;
 /// rules with any firing schedule laid over them).
 pub fn build_modes(
     modes: &HashMap<String, Mode>,
-    settings: &crate::core::settings::Settings,
+    state: &crate::core::settings::State,
     extra_caps: &[(String, u64)],
     blocked: &[String],
 ) -> Policy {
-    let limit = settings.limit_kb as u64 * 1000;
+    let shared = state.settings.limit_kb as u64 * 1000;
     let mut caps: Vec<(String, u64)> = modes
         .iter()
         .filter(|(_, m)| **m == Mode::Limit)
-        .map(|(p, _)| (p.clone(), limit))
+        .map(|(p, _)| {
+            let cap = state.limits.get(p).map(|kb| *kb as u64 * 1000).unwrap_or(shared);
+            (p.clone(), cap)
+        })
         .collect();
     for (p, c) in extra_caps {
         // A zero share would mean "no cap" to the engine, so it is
@@ -51,7 +54,7 @@ mod tests {
     use crate::core::settings::State;
 
     fn build(st: &State, extra_caps: &[(String, u64)], blocked: &[String]) -> Policy {
-        build_modes(&st.modes, &st.settings, extra_caps, blocked)
+        build_modes(&st.modes, st, extra_caps, blocked)
     }
 
     #[test]
@@ -98,7 +101,7 @@ mod tests {
         modes.insert("c:\\steam.exe".to_string(), Mode::Boost);
         modes.insert("c:\\steam.exe".to_string(), Mode::Limit);
         let st = State::default();
-        let p = build_modes(&modes, &st.settings, &[], &[]);
+        let p = build_modes(&modes, &st, &[], &[]);
         assert!(p.caps.iter().any(|(p, _)| p == "c:\\steam.exe"));
         assert!(!p.boosted.contains(&"c:\\steam.exe".to_string()));
     }

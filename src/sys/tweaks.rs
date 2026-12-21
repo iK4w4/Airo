@@ -107,7 +107,7 @@ impl Tweaks {
                 }
             } else if let Some(rest) = line.strip_prefix("plan ") {
                 let mut it = rest.split(' ');
-                self.plan_orig = it.next().and_then(crate::core::codec::dehex_bytes);
+                self.plan_orig = it.next().filter(|v| *v != "-").and_then(crate::core::codec::dehex_bytes);
                 self.plan_dup = it.next().and_then(crate::core::codec::dehex_bytes);
                 any = true;
             } else if let Some(rest) = line.strip_prefix("prio ") {
@@ -136,12 +136,26 @@ impl Tweaks {
                     }
                 }
             }
+            // Keep copies: if an adapter restart fails, the
+            // registry is healed but the running driver holds
+            // the tweak — the restore points must stay on disk
+            // for the next launch, not be erased here.
+            let saved_snaps = self.snaps.clone();
             for id in TWEAK_IDS {
                 let _ = self.restore(id, None);
             }
+            let mut restart_failed = false;
             for g in &guids {
                 if let Err(e) = super::nic::restart(g) {
+                    restart_failed = true;
                     self.store.log_line(&format!("adapter restart after heal failed: {e}"));
+                }
+            }
+            if restart_failed {
+                for id in [TweakId::NicPower, TweakId::IntMod] {
+                    if let Some(snaps) = saved_snaps.get(&id) {
+                        self.snaps.entry(id).or_insert_with(|| snaps.clone());
+                    }
                 }
             }
             self.persist();
@@ -156,10 +170,13 @@ impl Tweaks {
                 out.push_str(&s.serialize());
             }
         }
-        if let Some(o) = &self.plan_orig {
+        if self.plan_orig.is_some() || self.plan_dup.is_some() {
+            // The duplicate is recorded even after the original
+            // is restored: a delete that failed must survive to
+            // the next launch's heal, not vanish from the file.
             out.push_str(&format!(
                 "plan {} {}\n",
-                crate::core::codec::hex_bytes(o),
+                self.plan_orig.as_ref().map(|o| crate::core::codec::hex_bytes(o)).unwrap_or_else(|| "-".into()),
                 self.plan_dup.as_ref().map(|d| crate::core::codec::hex_bytes(d)).unwrap_or_default()
             ));
         }
@@ -204,15 +221,22 @@ impl Tweaks {
                 for (k, n) in targets {
                     snaps.push(reg::snapshot(HKEY_CURRENT_USER, k, n)?);
                 }
+                // Restore points hit disk BEFORE the first write:
+                // a crash between write and persist used to strand
+                // the tweak with no way back. Originals captured by
+                // an earlier apply stay the originals.
+                let fresh = !self.snaps.contains_key(&id);
+                self.snaps.entry(id).or_insert_with(|| snaps.clone());
+                self.persist();
                 for (k, n) in targets {
                     if let Err(e) = reg::write_verified(HKEY_CURRENT_USER, k, n, &Val::dword(0)) {
-                        rollback(&snaps);
+                        if rollback(&snaps) && fresh {
+                            self.snaps.remove(&id);
+                            self.persist();
+                        }
                         return Err(e);
                     }
                 }
-                // Originals captured by an earlier apply (whose
-                // restore failed) stay the originals.
-                self.snaps.entry(id).or_insert(snaps);
                 Ok("Recording off".into())
             }
             TweakId::PowerPlan => self.apply_plan(),
@@ -255,15 +279,37 @@ impl Tweaks {
         if id == TweakId::IntMod && writes.is_empty() {
             return Err("this adapter does not offer interrupt moderation".into());
         }
+        // Restore points on disk before the first write (see
+        // GameDvr): the adapter restart takes seconds, and a
+        // power cut inside it must still heal next launch.
+        let fresh = !self.snaps.contains_key(&id);
+        // Merge, never replace: a re-apply on a second adapter
+        // must snapshot it too, or its values get written with
+        // no restore point while the first adapter's record
+        // covers the file.
+        {
+            let entry = self.snaps.entry(id).or_default();
+            for s in &snaps {
+                if !entry.iter().any(|e| e.key == s.key && e.name == s.name) {
+                    entry.push(s.clone());
+                }
+            }
+        }
+        self.persist();
+        let fail = |t: &mut Self, e: String| -> String {
+            if rollback(&snaps) && fresh {
+                t.snaps.remove(&id);
+                t.persist();
+            }
+            e
+        };
         for (k, n, v) in &writes {
             if let Err(e) = super::nic::write(k, n, v) {
-                rollback(&snaps);
-                return Err(e);
+                return Err(fail(self, e));
             }
         }
         if let Err(e) = super::nic::restart(guid) {
-            rollback(&snaps);
-            return Err(e);
+            return Err(fail(self, e));
         }
         // Drivers can rewrite properties at init: settle, verify,
         // rewrite once if needed, verify again.
@@ -276,7 +322,6 @@ impl Tweaks {
                 }
             }
             if bad.is_empty() {
-                self.snaps.entry(id).or_insert(snaps);
                 return Ok(if id == TweakId::NicPower { "Adapter never sleeps".into() } else { "Interrupts reported at once".into() });
             }
             for (k, n, v) in &bad {
@@ -284,8 +329,12 @@ impl Tweaks {
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        rollback(&snaps);
+        let clean = rollback(&snaps);
         let _ = super::nic::restart(guid);
+        if clean && fresh {
+            self.snaps.remove(&id);
+            self.persist();
+        }
         Err("the driver rewrote the setting".into())
     }
 
@@ -300,26 +349,53 @@ impl Tweaks {
             // original with the plan Airo itself set — the
             // restore would strand the PC on High Performance
             // while reporting success.
-            if self.plan_orig.is_none() {
-                self.plan_orig = Some(guid_bytes(&*cur));
+            let captured_now = self.plan_orig.is_none();
+            // Re-apply while already on (double click): the
+            // active plan is already ours; switching to the
+            // stock scheme and verifying against the duplicate
+            // used to tear the working tweak down.
+            let cur_bytes = guid_bytes(&*cur);
+            if !captured_now
+                && (Some(&cur_bytes) == self.plan_dup.as_ref() || cur_bytes == guid_bytes(&HIGH_PERF))
+            {
+                windows_sys::Win32::Foundation::LocalFree(cur as *mut _);
+                return Ok("High performance plan".into());
+            }
+            if captured_now {
+                self.plan_orig = Some(cur_bytes);
             }
             windows_sys::Win32::Foundation::LocalFree(cur as *mut _);
+            // The restore point is on disk before the switch, so
+            // a crash mid-apply still heals next launch.
+            self.persist();
             let mut rc = PowerSetActiveScheme(std::ptr::null_mut(), &HIGH_PERF);
             if rc != 0 {
                 let mut dup: *mut GUID = std::ptr::null_mut();
                 rc = PowerDuplicateScheme(std::ptr::null_mut(), &HIGH_PERF, &mut dup);
                 if rc != 0 || dup.is_null() {
-                    self.plan_orig = None;
+                    if captured_now {
+                        self.plan_orig = None;
+                        self.persist();
+                    }
                     return Err(format!("high performance plan unavailable ({rc})"));
                 }
                 self.plan_dup = Some(guid_bytes(&*dup));
+                self.persist();
                 rc = PowerSetActiveScheme(std::ptr::null_mut(), dup);
-                windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
                 if rc != 0 {
-                    self.plan_orig = None;
+                    // Delete the duplicate we just made; never
+                    // leak a scheme into Windows, and never drop
+                    // a true original captured by an earlier apply.
+                    PowerDeleteScheme(std::ptr::null_mut(), dup);
                     self.plan_dup = None;
+                    if captured_now {
+                        self.plan_orig = None;
+                    }
+                    self.persist();
+                    windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
                     return Err(format!("cannot switch plan ({rc})"));
                 }
+                windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
             }
             // Verify what Windows actually has.
             let mut now: *mut GUID = std::ptr::null_mut();
@@ -330,32 +406,57 @@ impl Tweaks {
             }
             let want = self.plan_dup.clone().unwrap_or_else(|| guid_bytes(&HIGH_PERF));
             if active != want {
-                self.restore_plan();
+                let _ = self.restore_plan();
                 return Err("plan read-back differs".into());
             }
             Ok("High performance plan".into())
         }
     }
 
-    fn restore_plan(&mut self) {
+    /// Put the original plan back and prove it. The record is
+    /// only dropped after Windows confirms the switch — an
+    /// unchecked failure used to strand the PC on High
+    /// Performance while the row read Off and the restore point
+    /// was erased.
+    fn restore_plan(&mut self) -> Result<(), String> {
         unsafe {
-            if let Some(o) = self.plan_orig.take() {
-                if let Some(g) = guid_from(&o) {
-                    PowerSetActiveScheme(std::ptr::null_mut(), &g);
+            if let Some(o) = self.plan_orig.clone() {
+                let g = guid_from(&o).ok_or("saved power plan is unreadable")?;
+                let rc = PowerSetActiveScheme(std::ptr::null_mut(), &g);
+                if rc != 0 {
+                    return Err(format!("cannot restore the original power plan ({rc})"));
                 }
+                let mut now: *mut GUID = std::ptr::null_mut();
+                let ok = PowerGetActiveScheme(std::ptr::null_mut(), &mut now) == 0 && !now.is_null();
+                let active = if ok { guid_bytes(&*now) } else { Vec::new() };
+                if ok {
+                    windows_sys::Win32::Foundation::LocalFree(now as *mut _);
+                }
+                if active != o {
+                    return Err("original power plan did not read back".into());
+                }
+                self.plan_orig = None;
             }
-            if let Some(d) = self.plan_dup.take() {
+            if let Some(d) = self.plan_dup.clone() {
                 if let Some(g) = guid_from(&d) {
-                    PowerDeleteScheme(std::ptr::null_mut(), &g);
+                    if PowerDeleteScheme(std::ptr::null_mut(), &g) == 0 {
+                        self.plan_dup = None;
+                    }
+                    // A duplicate that will not delete stays on
+                    // record; heal retries it next launch.
+                } else {
+                    self.plan_dup = None;
                 }
             }
+            self.persist();
+            Ok(())
         }
     }
 
     fn restore(&mut self, id: TweakId, adapter_guid: Option<&str>) -> Result<String, String> {
         match id {
             TweakId::PowerPlan => {
-                self.restore_plan();
+                self.restore_plan()?;
                 Ok("Original plan".into())
             }
             TweakId::AppPriority => {
@@ -370,8 +471,37 @@ impl Tweaks {
                         first_err = first_err.or(Some(e));
                     }
                 }
+                // Restart the adapters the snapshots belong to,
+                // not just the currently-default one: after an
+                // adapter switch the passed GUID is the wrong
+                // device and the original keeps the tweak in its
+                // running driver.
+                let mut guids: Vec<String> = Vec::new();
                 if let Some(g) = adapter_guid {
-                    let _ = super::nic::restart(g);
+                    guids.push(g.to_string());
+                }
+                for s in &snaps {
+                    if let Some(g) = super::nic::read(&s.key, "NetCfgInstanceId").and_then(|v| v.as_sz()) {
+                        if !guids.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                            guids.push(g);
+                        }
+                    }
+                }
+                let mut restart_err = None;
+                for g in &guids {
+                    if let Err(e) = super::nic::restart(g) {
+                        restart_err = restart_err.or(Some(e));
+                    }
+                }
+                if let Some(e) = restart_err {
+                    // Registry is restored but the running driver
+                    // still holds the tweak: that is not "Windows
+                    // default", and the restore point stays for
+                    // the next attempt.
+                    self.snaps.insert(id, snaps);
+                    return Err(format!("adapter restart failed: {e}"));
+                }
+                if !guids.is_empty() {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
                 // Verify the originals are back.
@@ -471,7 +601,7 @@ impl Tweaks {
             // too, or quitting would leave it applied forever.
             let pending = self.snaps.contains_key(&id)
                 || self.phase(id) == TweakPhase::On
-                || (id == TweakId::PowerPlan && self.plan_orig.is_some());
+                || (id == TweakId::PowerPlan && (self.plan_orig.is_some() || self.plan_dup.is_some()));
             if pending {
                 let _ = self.restore(id, adapter_guid);
             }
@@ -488,10 +618,24 @@ impl Tweaks {
     }
 }
 
-fn rollback(snaps: &[Snapshot]) {
+/// Restore snapshots and verify each original read back.
+/// Returns true only when every value is provably back — the
+/// caller keeps the restore points otherwise, so a failed
+/// rollback is retried on quit and on next launch instead of
+/// stranding the tweak with its record erased.
+fn rollback(snaps: &[Snapshot]) -> bool {
+    let mut clean = true;
     for s in snaps.iter().rev() {
-        let _ = s.restore();
+        if s.restore().is_err() {
+            clean = false;
+        }
     }
+    for s in snaps {
+        if reg::read(s.root as _, &s.key, &s.name).ok().flatten() != s.orig {
+            clean = false;
+        }
+    }
+    clean
 }
 
 fn id_for_snap(s: &Snapshot) -> Option<TweakId> {

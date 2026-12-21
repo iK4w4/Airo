@@ -76,7 +76,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
             continue;
         }
         let protected = snap.focus && snap.protected.as_deref() == Some(rows[i].path.as_str());
-        row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.limit_kb, snap.filter_error.is_none());
+        row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.filter_error.is_none());
     }
     ui.clip = None;
     p.restore(saved);
@@ -93,7 +93,6 @@ fn row(
     icons: &dyn Fn(&str) -> HICON,
     rate: bool,
     protected: bool,
-    limit_kb: u32,
     filter_ok: bool,
 ) {
     let s = ui.scale;
@@ -103,7 +102,13 @@ fn row(
     // after it win the hit test; its index gives the hover.
     let idx = ui.next();
     let row_hover = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
-    ui.push_ctx(rr, Act::None, Act::AppMenu(a.path.clone()));
+    // Whole row opens detail; buttons pushed later win the hit
+    // test, right-click still gets the menu everywhere.
+    if a.is_file() {
+        ui.push_ctx(rr, Act::AppDetail(a.path.clone()), Act::AppMenu(a.path.clone()));
+    } else {
+        ui.push_ctx(rr, Act::None, Act::AppMenu(a.path.clone()));
+    }
     ui.tip(a.path.clone());
     if row_hover {
         p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad, rr.h - sc(4)), sc(8), theme::SURFACE, None);
@@ -124,7 +129,7 @@ fn row(
     // Name, plus one short state line only when there is a state.
     // The name area opens the detail panel; the row's own region
     // still answers right-click everywhere.
-    let (state, state_color) = state_line(a, protected, limit_kb, rate, filter_ok);
+    let (state, state_color) = state_line(a, protected, rate, filter_ok);
     let name_color = if a.blocked || !a.running { theme::MUTED } else { theme::TEXT };
     let display = display_name(&a.name);
     if state.is_empty() {
@@ -163,16 +168,39 @@ fn row(
         return;
     }
     if rate {
-        let on = a.mode == Mode::Boost;
-        button(p, ui, at(cols.boost), "Boost", Act::Mode(a.path.clone(), Mode::Boost), if on { BtnStyle::On } else { BtnStyle::Ghost });
-        ui.tip(if on { "Boosted: its traffic goes first and is never slowed. Click to stop." } else { "Send this app's traffic first and keep Focus from slowing it" });
-        let on = a.mode == Mode::Limit;
-        let (v, u) = fmt::rate(limit_kb as f64 * 1000.0);
-        button(p, ui, at(cols.limit), "Limit", Act::Mode(a.path.clone(), Mode::Limit), if on { BtnStyle::On } else { BtnStyle::Ghost });
-        ui.tip(if on { format!("Limited to {v} {u} each way. Click to remove.") } else { format!("Cap this app at {v} {u} each way (set the rate at the top)") });
+        // A schedule-driven state gets the outline style and an
+        // honest tip: the click toggles the manual rule, it does
+        // not stop the schedule.
+        let sched_boost = a.scheduled == Some(Mode::Boost) && a.manual_mode != Mode::Boost;
+        let on = a.mode == Mode::Boost && !a.blocked;
+        button(p, ui, at(cols.boost), "Boost", Act::Mode(a.path.clone(), Mode::Boost), if sched_boost && !a.blocked { BtnStyle::OnSched } else if on { BtnStyle::On } else { BtnStyle::Ghost });
+        ui.tip(if sched_boost {
+            "Boosted by a schedule. Click to also set a manual Boost rule; edit the schedule to stop it.".to_string()
+        } else if on {
+            "Boosted: its traffic goes first and is never slowed. Click to stop.".to_string()
+        } else {
+            "Send this app's traffic first and keep Focus from slowing it".to_string()
+        });
+        let sched_limit = a.scheduled == Some(Mode::Limit) && a.manual_mode != Mode::Limit;
+        let on = a.mode == Mode::Limit && !a.blocked;
+        let (v, u) = fmt::rate(a.limit_kb as f64 * 1000.0);
+        button(p, ui, at(cols.limit), "Limit", Act::Mode(a.path.clone(), Mode::Limit), if sched_limit && !a.blocked { BtnStyle::OnSched } else if on { BtnStyle::On } else { BtnStyle::Ghost });
+        ui.tip(if sched_limit {
+            format!("Limited to {v} {u} each way by a schedule. Click to also set a manual Limit; edit the schedule to stop it.")
+        } else if on {
+            format!("Limited to {v} {u} each way. Click to remove.")
+        } else {
+            format!("Cap this app at {v} {u} each way. Its own rate lives in the app detail (click the name).")
+        });
     }
     button(p, ui, at(cols.block), if a.blocked { "Blocked" } else { "Block" }, Act::Block(a.path.clone()), if a.blocked { BtnStyle::OnBad } else { BtnStyle::Ghost });
-    ui.tip(if a.blocked { "Blocked by the Windows firewall, even after a restart. Click to allow." } else { "Cut this app off the network with the Windows firewall" });
+    ui.tip(if a.blocked && !a.block_live {
+        "Block is saved but Windows has not accepted the filter yet. Airo keeps retrying. Click to cancel the rule."
+    } else if a.blocked {
+        "Blocked by the Windows firewall, even after a restart. Click to allow."
+    } else {
+        "Cut this app off the network with the Windows firewall"
+    });
     button(p, ui, at(cols.more), "\u{22ef}", Act::AppMenu(a.path.clone()), BtnStyle::Ghost);
     ui.tip("More: connections, file location, copy path, end process");
 }
@@ -185,15 +213,15 @@ fn display_name(name: &str) -> String {
     }
 }
 
-fn state_line(a: &AppRow, protected: bool, limit_kb: u32, rate: bool, filter_ok: bool) -> (String, windows_sys::Win32::Foundation::COLORREF) {
+fn state_line(a: &AppRow, protected: bool, rate: bool, filter_ok: bool) -> (String, windows_sys::Win32::Foundation::COLORREF) {
     if !a.is_file() {
         return ("Windows kernel traffic".into(), theme::FAINT);
     }
     if a.blocked {
         // Never claim a block that is not being enforced: the
         // rule is saved, the firewall is not applying it.
-        if !filter_ok {
-            return ("Block saved \u{b7} firewall unavailable, not enforced".into(), theme::WARN);
+        if !filter_ok || !a.block_live {
+            return ("Block saved \u{b7} not enforced yet, retrying".into(), theme::WARN);
         }
         return ("Blocked from the network".into(), theme::BAD);
     }
@@ -210,7 +238,7 @@ fn state_line(a: &AppRow, protected: bool, limit_kb: u32, rate: bool, filter_ok:
             }
         }
         Mode::Limit => {
-            let (v, u) = fmt::rate(limit_kb as f64 * 1000.0);
+            let (v, u) = fmt::rate(a.limit_kb as f64 * 1000.0);
             if a.scheduled == Some(Mode::Limit) {
                 (format!("Limited to {v} {u} each way by a schedule"), theme::ACCENT_SOFT)
             } else {

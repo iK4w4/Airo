@@ -193,12 +193,21 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     if q.is_empty() {
         p.text(text_r, hint, p.fonts.text, theme::FAINT);
     } else {
-        p.text(text_r, &q, p.fonts.text, theme::TEXT);
+        // Long query: show its tail so the caret end stays
+        // visible instead of typing blind past the box edge.
+        let mut shown = q.as_str();
+        while p.text_width(shown, p.fonts.text) > text_r.w && !shown.is_empty() {
+            shown = &shown[shown.char_indices().nth(1).map(|(i, _)| i).unwrap_or(shown.len())..];
+        }
+        p.text(text_r, shown, p.fonts.text, theme::TEXT);
+        if focused {
+            let w = p.text_width(shown, p.fonts.text);
+            let cx = (text_r.x + w + 1).min(text_r.right());
+            p.line(cx, br.y + sc(ui, 8), cx, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+        }
     }
-    if focused {
-        let w = p.text_width(&q, p.fonts.text);
-        let cx = (text_r.x + w + 1).min(text_r.right());
-        p.line(cx, br.y + sc(ui, 8), cx, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+    if focused && q.is_empty() {
+        p.line(text_r.x + 1, br.y + sc(ui, 8), text_r.x + 1, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
     }
     ui.push(br, Act::SearchFocus);
     ui.tip("Type anywhere to search (Ctrl+F). Esc clears.");
@@ -313,13 +322,30 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     }
 }
 
-/// One-line banner (read-only folder, engine trouble, lost
-/// events): a tinted strip with the message.
-pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF) {
+/// Banner (read-only folder, engine trouble, lost events): a
+/// tinted strip whose message wraps to two lines instead of
+/// ellipsizing into unreadability at narrow widths. The caller
+/// sizes the strip with banner_height and reserves dismiss
+/// space through right_pad.
+pub fn banner_height(p: &Paint, ui: &UiState, w: i32, msg: &str, right_pad: i32) -> i32 {
+    let text_w = w - sc(ui, 40) - sc(ui, 36) - right_pad;
+    if p.text_width(msg, p.fonts.small) <= text_w {
+        p.fonts.s(44)
+    } else {
+        p.fonts.s(64)
+    }
+}
+
+pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF, right_pad: i32) {
     let inner = Rect::new(r.x + sc(ui, 20), r.y + sc(ui, 6), r.w - sc(ui, 40), r.h - sc(ui, 12));
     p.round(inner, sc(ui, 7), theme::SURFACE, Some(theme::BORDER));
     p.dot(inner.x + sc(ui, 14), inner.y + inner.h / 2, sc(ui, 3), color);
-    p.text(Rect::new(inner.x + sc(ui, 26), inner.y, inner.w - sc(ui, 36), inner.h), msg, p.fonts.small, theme::TEXT);
+    p.text_wrap_mid(
+        Rect::new(inner.x + sc(ui, 26), inner.y, inner.w - sc(ui, 36) - right_pad, inner.h),
+        msg,
+        p.fonts.small,
+        theme::TEXT,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -330,6 +356,10 @@ pub enum BtnStyle {
     On,
     /// A blocking state is on (Block).
     OnBad,
+    /// On, but a schedule is driving it, not the user's hand:
+    /// accent outline, no fill, so it never reads as a manual
+    /// rule the click can simply stop.
+    OnSched,
 }
 
 pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style: BtnStyle) {
@@ -346,6 +376,7 @@ pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style
     let (fill, border, text) = match style {
         BtnStyle::On => (theme::ACCENT_BG, if hov { theme::ACCENT_SOFT } else { theme::ACCENT }, theme::ACCENT_SOFT),
         BtnStyle::OnBad => (theme::BAD_BG, theme::BAD, if hov { theme::TEXT } else { theme::BAD }),
+        BtnStyle::OnSched => (theme::SURFACE, theme::ACCENT, theme::ACCENT_SOFT),
         BtnStyle::Ghost => {
             if hov {
                 (theme::SURFACE_HI, theme::BORDER_HI, theme::TEXT)
@@ -383,15 +414,19 @@ pub fn draw_switch(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool) {
 
 /// Scrollbar thumb for a virtual list; drawn only when the
 /// content is taller than the viewport.
-pub fn scrollbar(p: &Paint, ui: &UiState, list: Rect, total_h: i32, scroll: i32) {
+pub fn scrollbar(p: &Paint, ui: &mut UiState, list: Rect, total_h: i32, scroll: i32) {
     if total_h <= list.h || list.h <= 0 {
+        ui.scrollbar = None;
         return;
     }
     let track = Rect::new(list.right() - sc(ui, 7), list.y + sc(ui, 2), sc(ui, 4), list.h - sc(ui, 4));
     let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32).max(sc(ui, 28) as f32).min(track.h as f32) as i32;
     let max_s = (total_h - list.h).max(1);
     let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32) as i32;
-    p.round(Rect::new(track.x, ty, track.w, thumb_h), track.w / 2, theme::BORDER_HI, None);
+    let thumb = Rect::new(track.x, ty, track.w, thumb_h);
+    let hot = ui.drag_scroll.is_some() || ui.mouse_in(Rect::new(track.x - sc(ui, 6), track.y, track.w + sc(ui, 12), track.h));
+    p.round(thumb, track.w / 2, if hot { theme::MUTED } else { theme::BORDER_HI }, None);
+    ui.scrollbar = Some((track, thumb, total_h, list.h, ui.tab_index()));
 }
 
 /// A centered empty-state message with an optional hint below.

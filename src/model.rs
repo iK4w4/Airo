@@ -24,6 +24,19 @@ pub struct AppRow {
     pub links: usize,
     pub mode: Mode,
     pub blocked: bool,
+    /// The firewall filter is actually in force. False means
+    /// the Block rule is saved but Windows refused it for now;
+    /// Airo retries on its own and the row must not read as
+    /// plain Blocked.
+    pub block_live: bool,
+    /// The rule the user set by hand, before schedules and
+    /// auto-boost lay over it. Buttons toggle this; `mode` is
+    /// what is effective. Confusing the two made a schedule's
+    /// Boost button claim "click to stop" and stop nothing.
+    pub manual_mode: Mode,
+    /// This app's Limit rate in KB/s (its own, or the shared
+    /// toolbar rate when it has none).
+    pub limit_kb: u32,
     /// At least one of the app's processes is alive.
     pub running: bool,
     /// Auto cap from Focus, bytes/sec, when one applies.
@@ -346,6 +359,9 @@ mod tests {
             links,
             mode: Mode::Free,
             blocked: false,
+            block_live: true,
+            manual_mode: Mode::Free,
+            limit_kb: 100,
             running: true,
             focus_share: None,
             hist: Vec::new(),

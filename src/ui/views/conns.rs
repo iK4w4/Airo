@@ -78,8 +78,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         // App: click to show only this app.
         let ar = Rect::new(cols.app.x, rr.y, cols.app.w, rh);
         let aidx = ui.next();
-        let app_hov = ui.hovered(aidx);
-        let name = c.app.strip_suffix(".exe").unwrap_or(&c.app);
+        let app_hov = ui.conn_filter.is_none() && ui.hovered(aidx);
+        let name = c.app.get(..c.app.len().saturating_sub(4)).filter(|_| c.app.to_lowercase().ends_with(".exe")).unwrap_or(&c.app);
         p.text(ar, name, p.fonts.text, if app_hov { theme::ACCENT_SOFT } else { theme::TEXT });
         if ui.conn_filter.is_none() {
             ui.push_ctx(ar, Act::ConnFilter(c.path.clone()), Act::ConnMenu(i));

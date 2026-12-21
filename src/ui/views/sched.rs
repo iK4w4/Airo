@@ -19,6 +19,10 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
     let y = body.y + (body.h - h) / 2;
     let panel = Rect::new(x, y, w, h);
     p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
+    // Swallow clicks on the panel itself (controls pushed
+    // after win): a click on padding must not discard the
+    // draft by falling through to a buried control.
+    ui.push(panel, Act::None);
 
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
     p.text(Rect::new(panel.x + sc(20), panel.y + sc(16), panel.w - sc(40), sc(24)), &format!("Schedule for {name}"), p.fonts.title, theme::TEXT);
@@ -64,7 +68,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
         let on = draft.days & (1 << i) != 0;
         let dr = Rect::new(dx, cy, sc(34), sc(28));
         chrome::button(p, ui, dr, label, Act::SchedDay(1 << i), if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
-        ui.tip("Click to include or exclude this day");
+        ui.tip(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i]);
         dx += sc(38);
     }
     cy += sc(48);
@@ -78,14 +82,31 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
         min_label(draft.end_min),
         draft.days_label().to_lowercase()
     );
-    p.text(Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)), &summary, p.fonts.small, theme::ACCENT_SOFT);
+    let invalid = draft.days == 0 || draft.start_min == draft.end_min;
+    if draft.days == 0 {
+        p.text(
+            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
+            "No days picked: this schedule would never run.",
+            p.fonts.small,
+            theme::WARN,
+        );
+    } else if draft.start_min == draft.end_min {
+        p.text(
+            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
+            "Start and end are the same: pick a real window.",
+            p.fonts.small,
+            theme::WARN,
+        );
+    } else {
+        p.text(Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)), &summary, p.fonts.small, theme::ACCENT_SOFT);
+    }
 
     // Buttons.
     let by = panel.bottom() - sc(52);
     let bw = p.text_width("Save schedule", p.fonts.small) + sc(28);
     let sr = Rect::new(panel.right() - sc(20) - bw, by, bw, sc(32));
-    chrome::button(p, ui, sr, "Save schedule", Act::ConfirmAccept, chrome::BtnStyle::On);
-    ui.tip("Save this schedule");
+    chrome::button(p, ui, sr, "Save schedule", Act::ConfirmAccept, if invalid { chrome::BtnStyle::Ghost } else { chrome::BtnStyle::On });
+    ui.tip(if invalid { "Pick days and a real window first" } else { "Save this schedule" });
     let cw = p.text_width("Cancel", p.fonts.small) + sc(28);
     chrome::button(p, ui, Rect::new(sr.x - sc(8) - cw, by, cw, sc(32)), "Cancel", Act::ConfirmCancel, chrome::BtnStyle::Ghost);
     ui.tip("Close without saving");

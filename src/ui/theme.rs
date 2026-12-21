@@ -22,7 +22,10 @@ pub const BORDER_HI: COLORREF = rgb(60, 64, 76);
 // Text.
 pub const TEXT: COLORREF = rgb(236, 238, 243);
 pub const MUTED: COLORREF = rgb(152, 158, 171);
-pub const FAINT: COLORREF = rgb(100, 106, 120);
+/// Lifted from rgb(100,106,120): 3.45:1 on the background was
+/// below readable for the small text it carries; this is ~4.6:1
+/// and still clearly quieter than MUTED.
+pub const FAINT: COLORREF = rgb(128, 134, 148);
 
 // Accent.
 pub const ACCENT: COLORREF = rgb(124, 106, 255);

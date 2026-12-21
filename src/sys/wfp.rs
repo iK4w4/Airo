@@ -148,37 +148,63 @@ impl Wfp {
                     FwpmTransactionAbort0(self.engine);
                     return Err(format!("filter add failed ({rc})"));
                 }
-                added.push(key);
+                // Only filters this call created may be removed
+                // on a later failure: deleting pre-existing ones
+                // would unblock a working block on a transient
+                // read-back error.
+                if rc == 0 {
+                    added.push(key);
+                }
             }
             let rc = FwpmTransactionCommit0(self.engine);
             if rc != 0 {
                 FwpmTransactionAbort0(self.engine);
                 return Err(format!("txn commit failed ({rc})"));
             }
-            // Verify what Windows actually has.
-            for key in &added {
+            // Verify what Windows actually has: existence is not
+            // enough — a same-key filter with a different action
+            // (ALREADY_EXISTS above) must not read as our block.
+            for (i, _) in LAYERS.iter().enumerate() {
+                let key = &filter_key(path, i);
                 let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
                 let rc = FwpmFilterGetByKey0(self.engine, key, &mut got);
                 if rc != 0 || got.is_null() {
                     self.remove_keys(&added);
                     return Err(format!("read-back failed ({rc})"));
                 }
+                let sub = (*got).subLayerKey;
+                let ours = (*got).action.r#type == FWP_ACTION_BLOCK
+                    && sub.data1 == SUBLAYER.data1
+                    && sub.data2 == SUBLAYER.data2
+                    && sub.data3 == SUBLAYER.data3
+                    && sub.data4 == SUBLAYER.data4;
                 FwpmFreeMemory0(&mut got as *mut _ as *mut _);
+                if !ours {
+                    self.remove_keys(&added);
+                    return Err("a different filter already uses this key".into());
+                }
             }
             Ok(())
         }
     }
 
     pub fn unblock(&self, path: &str) -> Result<(), String> {
+        // FWP_E_FILTER_NOT_FOUND: the only answer that proves
+        // absence. Any other error (engine dead, RPC failure)
+        // proves nothing, and treating it as "gone" left apps
+        // blocked while Airo said they were allowed.
+        const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
         let keys: Vec<GUID> = (0..4).map(|i| filter_key(path, i)).collect();
         self.remove_keys(&keys);
-        // Verify absence.
         for key in &keys {
             let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
             let rc = unsafe { FwpmFilterGetByKey0(self.engine, key, &mut got) };
             if rc == 0 && !got.is_null() {
                 unsafe { FwpmFreeMemory0(&mut got as *mut _ as *mut _) };
                 return Err("filter still present after removal".into());
+            }
+            if rc != FWP_E_FILTER_NOT_FOUND {
+                return Err(format!("could not verify filter removal ({rc})"));
             }
         }
         Ok(())

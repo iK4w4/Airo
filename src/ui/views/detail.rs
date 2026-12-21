@@ -73,20 +73,35 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
         for (mode, label) in [(Mode::Boost, "Boost"), (Mode::Limit, "Limit")] {
             let bw = p.text_width(label, p.fonts.small) + sc(28);
             let br = Rect::new(bx, y, bw, bh);
-            let on = row.mode == mode;
-            chrome::button(p, ui, br, label, Act::Mode(row.path.clone(), mode), if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
-            ui.tip(if on { "Click to remove this rule" } else { "Apply to this app" });
+            let on = row.mode == mode && !row.blocked;
+            let sched = row.scheduled == Some(mode) && row.manual_mode != mode && !row.blocked;
+            chrome::button(p, ui, br, label, Act::Mode(row.path.clone(), mode), if sched { chrome::BtnStyle::OnSched } else if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
+            ui.tip(if sched { "Driven by a schedule. Click sets a manual rule too." } else if on { "Click to remove this rule" } else { "Apply to this app" });
             bx += bw + sc(8);
         }
     }
     let bw = p.text_width("Block", p.fonts.small) + sc(28);
     let br = Rect::new(bx, y, bw, bh);
     chrome::button(p, ui, br, if row.blocked { "Blocked" } else { "Block" }, Act::Block(row.path.clone()), if row.blocked { chrome::BtnStyle::OnBad } else { chrome::BtnStyle::Ghost });
-    ui.tip(if row.blocked { "Blocked by the Windows firewall. Click to allow." } else { "Cut this app off the network" });
+    ui.tip(if row.blocked && !row.block_live {
+        "Block saved, not enforced yet — Airo keeps retrying. Click to allow."
+    } else if row.blocked {
+        "Blocked by the Windows firewall. Click to allow."
+    } else {
+        "Cut this app off the network"
+    });
     bx += bw + sc(8);
     let sw = p.text_width("Schedule\u{2026}", p.fonts.small) + sc(28);
     chrome::button(p, ui, Rect::new(bx, y, sw, bh), "Schedule\u{2026}", Act::ScheduleEdit(row.path.clone()), chrome::BtnStyle::Ghost);
     ui.tip("Limit or Boost this app only during set hours");
+    bx += sw + sc(8);
+    if rate {
+        let (v, u) = crate::core::fmt::rate(row.limit_kb as f64 * 1000.0);
+        let label = format!("Rate {v} {u}\u{2026}");
+        let rw = p.text_width(&label, p.fonts.small) + sc(28);
+        chrome::button(p, ui, Rect::new(bx, y, rw, bh), &label, Act::AppLimitEdit(row.path.clone()), chrome::BtnStyle::Ghost);
+        ui.tip("This app's own Limit rate. 0 goes back to the shared toolbar rate.");
+    }
     y += bh + sc(14);
 
     // Schedule summary, when one exists.

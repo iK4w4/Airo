@@ -78,7 +78,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         ("IDLE", if l.idle_ms > 0.0 { fmt::ms(l.idle_ms as f64) } else { dash() }, "ms", theme::TEXT),
         ("ADDED BY LOAD", if alive { fmt::ms(l.extra_ms as f64) } else { dash() }, "ms", if alive { grade_color(l.grade) } else { theme::TEXT }),
         ("JITTER", if alive { fmt::ms(l.jitter_ms as f64) } else { dash() }, "ms", theme::TEXT),
-        ("LOSS", format!("{:.1}", l.loss_pct), "%", if l.loss_pct >= 2.0 { theme::BAD } else { theme::TEXT }),
+        ("LOSS", if alive { format!("{:.1}", l.loss_pct) } else { dash() }, "%", if alive && l.loss_pct >= 2.0 { theme::BAD } else { theme::TEXT }),
         ("ROUTER", l.gateway_ms.map(|g| fmt::ms(g as f64)).unwrap_or_else(dash), "ms", theme::TEXT),
     ];
     let n = stats.len() as i32;

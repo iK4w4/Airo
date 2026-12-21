@@ -87,6 +87,8 @@ pub struct Profile {
     /// path -> Boost or Limit (Free entries are not stored)
     pub modes: Vec<(String, Mode)>,
     pub blocked: Vec<String>,
+    /// Per-app limit rates captured with the profile.
+    pub limits: Vec<(String, u32)>,
 }
 
 /// A rule that only applies during a window of the week.
@@ -162,6 +164,9 @@ pub struct State {
     pub settings: Settings,
     /// path -> mode (Free entries are not stored)
     pub modes: HashMap<String, Mode>,
+    /// path -> its own Limit rate in KB/s. Absent means the
+    /// shared toolbar rate.
+    pub limits: HashMap<String, u32>,
     pub blocked: HashMap<String, ()>,
     pub profiles: Vec<Profile>,
     pub schedules: Vec<Schedule>,
@@ -179,7 +184,9 @@ impl State {
         modes.sort();
         let mut blocked: Vec<String> = self.blocked.keys().cloned().collect();
         blocked.sort();
-        Profile { name: name.to_string(), modes, blocked }
+        let mut limits: Vec<(String, u32)> = self.limits.iter().map(|(p, kb)| (p.clone(), *kb)).collect();
+        limits.sort();
+        Profile { name: name.to_string(), modes, blocked, limits }
     }
 
     /// Replace the live rules with a profile's, leaving Focus,
@@ -187,6 +194,7 @@ impl State {
     pub fn apply_profile(&mut self, p: &Profile) {
         self.modes = p.modes.iter().filter(|(_, m)| *m != Mode::Free).map(|(path, m)| (path.clone(), *m)).collect();
         self.blocked = p.blocked.iter().map(|b| (b.clone(), ())).collect();
+        self.limits = p.limits.iter().cloned().collect();
         self.settings.profile = p.name.clone();
     }
 }
@@ -220,6 +228,11 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
         }
         out.push_str(&format!("mode {} {}\n", hex(path), mode.word()));
     }
+    let mut limits: Vec<_> = s.limits.iter().collect();
+    limits.sort();
+    for (path, kb) in limits {
+        out.push_str(&format!("limit {} {kb}\n", hex(path)));
+    }
     let mut blocked: Vec<_> = s.blocked.keys().collect();
     blocked.sort();
     for path in blocked {
@@ -228,7 +241,7 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     let mut profiles = s.profiles.clone();
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     for p in &profiles {
-        if p.modes.iter().all(|(_, m)| *m == Mode::Free) && p.blocked.is_empty() {
+        if p.modes.iter().all(|(_, m)| *m == Mode::Free) && p.blocked.is_empty() && p.limits.is_empty() {
             // An empty profile is still a profile ("no rules");
             // without a marker line it would vanish on reload
             // while settings.profile still names it.
@@ -242,6 +255,9 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
         }
         for path in &p.blocked {
             out.push_str(&format!("profile {} block {}\n", hex(&p.name), hex(path)));
+        }
+        for (path, kb) in &p.limits {
+            out.push_str(&format!("profile {} limit {} {}\n", hex(&p.name), hex(path), kb));
         }
     }
     let mut scheds = s.schedules.clone();
@@ -330,15 +346,26 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
                 if let (Some(p), Some(m)) = (it.next().and_then(dehex), it.next()) {
                     if let Some(mode) = Mode::from_word(m) {
                         if mode != Mode::Free {
-                            s.modes.insert(p, mode);
+                            s.modes.insert(p.to_lowercase(), mode);
                         }
                         keep = false;
                     }
                 }
             }
+            Some("limit") => {
+                if let (Some(p), Some(kb)) = (
+                    it.next().and_then(dehex),
+                    it.next().and_then(|v| v.parse::<u32>().ok()),
+                ) {
+                    if kb > 0 {
+                        s.limits.insert(p.to_lowercase(), kb.clamp(10, 100_000));
+                    }
+                    keep = false;
+                }
+            }
             Some("block") => {
                 if let Some(p) = it.next().and_then(dehex) {
-                    s.blocked.insert(p, ());
+                    s.blocked.insert(p.to_lowercase(), ());
                     keep = false;
                 }
             }
@@ -349,7 +376,10 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
                             if let (Some(p), Some(m)) = (it.next().and_then(dehex), it.next()) {
                                 if let Some(mode) = Mode::from_word(m) {
                                     if mode != Mode::Free {
-                                        profile_mut(&mut s.profiles, &name).modes.push((p, mode));
+                                        let prof = profile_mut(&mut s.profiles, &name);
+                                        let p = p.to_lowercase();
+                                        prof.modes.retain(|(q, _)| q != &p);
+                                        prof.modes.push((p, mode));
                                         keep = false;
                                     }
                                 }
@@ -357,7 +387,25 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
                         }
                         Some("block") => {
                             if let Some(p) = it.next().and_then(dehex) {
-                                profile_mut(&mut s.profiles, &name).blocked.push(p);
+                                let prof = profile_mut(&mut s.profiles, &name);
+                                let p = p.to_lowercase();
+                                if !prof.blocked.contains(&p) {
+                                    prof.blocked.push(p);
+                                }
+                                keep = false;
+                            }
+                        }
+                        Some("limit") => {
+                            if let (Some(p), Some(kb)) = (
+                                it.next().and_then(dehex),
+                                it.next().and_then(|v| v.parse::<u32>().ok()),
+                            ) {
+                                if kb > 0 {
+                                    let prof = profile_mut(&mut s.profiles, &name);
+                                    let p = p.to_lowercase();
+                                    prof.limits.retain(|(q, _)| q != &p);
+                                    prof.limits.push((p, kb.clamp(10, 100_000)));
+                                }
                                 keep = false;
                             }
                         }
@@ -378,7 +426,7 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
                 let enabled = it.next().map(|v| v == "1").unwrap_or(true);
                 if let (Some(path), Some(mode), Some(start), Some(end), Some(days)) = (path, mode, start, end, days) {
                     if mode != Mode::Free && start < 1440 && end <= 1440 && start != end {
-                        s.schedules.push(Schedule { path, mode, start_min: start, end_min: end, days: days & 0x7f, enabled });
+                        s.schedules.push(Schedule { path: path.to_lowercase(), mode, start_min: start, end_min: end, days: days & 0x7f, enabled });
                         keep = false;
                     }
                 }
@@ -404,7 +452,7 @@ fn profile_mut<'a>(profiles: &'a mut Vec<Profile>, name: &str) -> &'a mut Profil
     if let Some(i) = profiles.iter().position(|p| p.name == name) {
         return &mut profiles[i];
     }
-    profiles.push(Profile { name: name.to_string(), modes: Vec::new(), blocked: Vec::new() });
+    profiles.push(Profile { name: name.to_string(), modes: Vec::new(), blocked: Vec::new(), limits: Vec::new() });
     profiles.last_mut().unwrap()
 }
 
@@ -428,9 +476,12 @@ mod tests {
         assert!(back.settings.focus);
         assert!(back.settings.autoboost);
         assert_eq!(back.settings.budget_mb, 5000);
-        assert_eq!(back.modes["C:\\a b\\x.exe"], Mode::Boost);
-        assert_eq!(back.modes["C:\\y.exe"], Mode::Limit);
-        assert!(back.blocked.contains_key("C:\\z.exe"));
+        // Paths normalize to lowercase on parse: runtime paths
+        // are lowercase, and a capital in the file used to make
+        // a rule that never matched its row.
+        assert_eq!(back.modes["c:\\a b\\x.exe"], Mode::Boost);
+        assert_eq!(back.modes["c:\\y.exe"], Mode::Limit);
+        assert!(back.blocked.contains_key("c:\\z.exe"));
     }
 
     #[test]
@@ -509,6 +560,7 @@ mod tests {
             name: "Gaming".into(),
             modes: vec![("c:\\game.exe".into(), Mode::Boost)],
             blocked: vec!["c:\\ads.exe".into()],
+            limits: vec![("c:\\game.exe".into(), 250)],
         };
         s.apply_profile(&p);
         assert_eq!(s.settings.limit_kb, 777);
@@ -589,7 +641,7 @@ mod tests {
     #[test]
     fn empty_profile_round_trips() {
         let mut s = State::default();
-        s.profiles.push(Profile { name: "clean".into(), modes: Vec::new(), blocked: Vec::new() });
+        s.profiles.push(Profile { name: "clean".into(), modes: Vec::new(), blocked: Vec::new(), limits: Vec::new() });
         s.settings.profile = "clean".into();
         let back = parse(&serialize_with(&s, &[]));
         assert_eq!(back.profiles.len(), 1);

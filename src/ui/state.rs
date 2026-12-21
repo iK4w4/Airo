@@ -72,6 +72,8 @@ pub enum Act {
     ScheduleClear(String),
     /// Edit the monthly budget.
     BudgetEdit,
+    /// Edit one app's own Limit rate (path).
+    AppLimitEdit(String),
     /// Export the usage history to CSV.
     ExportUsage,
     /// Copy the diagnostics report.
@@ -102,7 +104,15 @@ pub enum Prompt {
     /// Type CONFIRM to run a destructive action.
     Confirm(Confirm),
     /// A one-line text field (profile name, budget).
-    Text { title: String, hint: String, value: String, act: TextAct },
+    Text {
+        title: String,
+        hint: String,
+        value: String,
+        act: TextAct,
+        /// Why the last Save did nothing, shown in red under the
+        /// field instead of failing silently.
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +121,8 @@ pub enum TextAct {
     Budget,
     ScheduleStart,
     ScheduleEnd,
+    /// One app's own Limit rate (path).
+    AppLimit(String),
 }
 
 pub struct UiState {
@@ -155,6 +167,30 @@ pub struct UiState {
     pub sched_edit: Option<String>,
     /// The schedule editor's draft.
     pub sched_draft: Option<crate::core::settings::Schedule>,
+    /// First region index belonging to an overlay (detail,
+    /// schedule editor, prompt) in the last paint. While an
+    /// overlay is up, only regions from here may hover.
+    pub overlay_from: usize,
+    /// End of the overlay's regions (status bar paints after
+    /// and is not part of the overlay).
+    pub overlay_to: usize,
+    /// Keyboard focus: index into regions, Tab moves it,
+    /// Enter/Space activates. None until the first Tab. The
+    /// act is the identity: regions rebuild every paint and
+    /// rows reorder, so the index is re-anchored to the same
+    /// control each paint or cleared.
+    pub focus: Option<usize>,
+    pub focus_act: Option<Act>,
+    /// Swallow the WM_CHAR that follows a handled Enter/Space/
+    /// Tab keydown, or it replays into whatever just opened.
+    pub eat_char: bool,
+    /// Last painted scrollbar: (track, thumb, total_h, list_h,
+    /// scroll slot). The thumb is draggable; clicks on the
+    /// track page toward the pointer.
+    pub scrollbar: Option<(Rect, Rect, i32, i32, usize)>,
+    /// Active thumb drag: (scroll slot, grab offset in thumb,
+    /// track, total_h, list_h).
+    pub drag_scroll: Option<(usize, i32, Rect, i32, i32)>,
 }
 
 impl UiState {
@@ -183,6 +219,13 @@ impl UiState {
             prompt: None,
             sched_edit: None,
             sched_draft: None,
+            overlay_from: usize::MAX,
+            overlay_to: usize::MAX,
+            focus: None,
+            focus_act: None,
+            eat_char: false,
+            scrollbar: None,
+            drag_scroll: None,
         }
     }
 
@@ -219,6 +262,8 @@ impl UiState {
         if self.tab != t {
             self.tab = t;
             self.hover = None;
+            self.focus = None;
+            self.focus_act = None;
             self.search_focus = false;
             // A rate edit belongs to the Apps view. Leaving it
             // open across a switch hid it: nav keys died and
@@ -242,6 +287,9 @@ impl UiState {
     pub fn begin_paint(&mut self) {
         self.regions.clear();
         self.clip = None;
+        // The view repaints its scrollbar if it has one; a
+        // stale track from another view must not answer clicks.
+        self.scrollbar = None;
     }
 
     /// While a scrolled list is being drawn, every region is

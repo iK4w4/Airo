@@ -127,23 +127,61 @@ fn main() {
     // Workers.
     let control_thread = {
         let a = app.clone();
-        std::thread::spawn(move || app::control_loop(a))
+        std::thread::spawn(move || loop {
+            let a2 = a.clone();
+            let t = std::thread::spawn(move || app::control_loop(a2));
+            let faulted = t.join().is_err();
+            if a.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if faulted {
+                a.thread_restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })
     };
-    {
+    // Supervised: a fault in the sampler or the probe restarts
+    // that thread instead of freezing the last picture (and the
+    // last policy) forever. The restart is counted for
+    // diagnostics; the crash log keeps the details.
+    fn supervise(app: &std::sync::Arc<app::App>, f: fn(std::sync::Arc<app::App>)) {
         let a = app.clone();
-        std::thread::spawn(move || sample::sampler(a));
+        std::thread::spawn(move || loop {
+            let a2 = a.clone();
+            let t = std::thread::spawn(move || f(a2));
+            let faulted = t.join().is_err();
+            if a.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if faulted {
+                a.thread_restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
     }
-    {
-        let a = app.clone();
-        std::thread::spawn(move || sample::latency_loop(a));
-    }
+    supervise(&app, sample::sampler);
+    supervise(&app, sample::latency_loop);
     {
         let a = app.clone();
         let dir = app.store.path("");
         let writable = app.store.writable;
-        std::thread::spawn(move || {
+        std::thread::spawn(move || loop {
             let eng = a.engine.clone();
-            sys::engine::run(eng, dir, writable);
+            let dir2 = dir.clone();
+            let t = std::thread::spawn(move || sys::engine::run(eng, dir2, writable));
+            let faulted = t.join().is_err();
+            if a.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if faulted {
+                a.thread_restarts.fetch_add(1, Ordering::Relaxed);
+                // A fault between capture open and session start
+                // must not leave the state reading Running.
+                a.engine.set_state(model::EngineState::Unavailable(
+                    "The traffic engine hit a fault and restarted.".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
         });
     }
 

@@ -97,7 +97,15 @@ impl Store {
 
     pub fn write_anywhere(&self, name: &str, data: &str) -> Result<(), String> {
         match self.write(name, data) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // The exe-folder copy is now the truth; a stale
+                // fallback must not resurrect ancient restore
+                // points if the exe copy is later deleted.
+                if let Some(d) = self.fallback_dir() {
+                    let _ = fs::remove_file(d.join(name));
+                }
+                Ok(())
+            }
             Err(e) => {
                 let d = self.fallback_dir().ok_or(e)?;
                 let tmp = d.join(format!("{name}.tmp"));
@@ -112,10 +120,17 @@ impl Store {
     }
 
     pub fn read_anywhere(&self, name: &str) -> Option<String> {
-        self.read(name).or_else(|| {
-            let d = self.fallback_dir()?;
-            fs::read_to_string(d.join(name)).ok()
-        })
+        // Newest copy wins: the exe folder may have been writable
+        // once (old snapshots there) and read-only later (new
+        // snapshots in the fallback). Preferring the exe folder
+        // unconditionally healed from stale restore points.
+        let here = self.path(name);
+        let there = self.fallback_dir().map(|d| d.join(name));
+        let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        match (&there, mtime(&here), there.as_deref().and_then(mtime)) {
+            (Some(t), Some(h), Some(f)) if f > h => fs::read_to_string(t).ok().or_else(|| self.read(name)),
+            _ => self.read(name).or_else(|| there.and_then(|t| fs::read_to_string(t).ok())),
+        }
     }
 
     pub fn remove_anywhere(&self, name: &str) {

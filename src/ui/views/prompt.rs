@@ -49,7 +49,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
             chrome::button(p, ui, Rect::new(br.x - sc(8) - cw, by, cw, sc(32)), "Cancel", Act::ConfirmCancel, chrome::BtnStyle::Ghost);
             ui.tip("Close without doing anything");
         }
-        Prompt::Text { title, hint, value, act } => {
+        Prompt::Text { title, hint, value, act, error } => {
             let w = sc(460).min(body.w - sc(40));
             let h = sc(200);
             let panel = Rect::new(body.x + (body.w - w) / 2, body.y + (body.h - h) / 2, w, h);
@@ -58,9 +58,15 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
             p.text(Rect::new(panel.x + sc(22), panel.y + sc(50), panel.w - sc(44), sc(20)), hint, p.fonts.small, theme::FAINT);
             let fr = Rect::new(panel.x + sc(22), panel.y + sc(80), panel.w - sc(44), sc(34));
             p.round(fr, sc(7), theme::BG, Some(theme::ACCENT));
-            p.text(Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h), value, p.fonts.num, theme::TEXT);
-            let cx = fr.x + sc(12) + p.text_width(value, p.fonts.num) + 1;
+            // Caret clamped inside the field; long values show
+            // their tail so typing never goes blind.
+            let shown = tail_that_fits(p, value, fr.w - sc(24));
+            p.text(Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h), &shown, p.fonts.num, theme::TEXT);
+            let cx = (fr.x + sc(12) + p.text_width(&shown, p.fonts.num) + 1).min(fr.right() - sc(6));
             p.line(cx, fr.y + sc(8), cx, fr.bottom() - sc(8), theme::ACCENT_SOFT);
+            if let Some(e) = error {
+                p.text(Rect::new(panel.x + sc(22), fr.bottom() + sc(8), panel.w - sc(44), sc(20)), e, p.fonts.small, theme::BAD);
+            }
             let by = panel.bottom() - sc(52);
             let bw = p.text_width("Save", p.fonts.small) + sc(28);
             let br = Rect::new(panel.right() - sc(22) - bw, by, bw, sc(32));
@@ -73,4 +79,20 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
             ui.tip("Close without saving");
         }
     }
+}
+
+/// The tail of `value` that fits `w` pixels, so the caret end
+/// of a long entry stays visible while typing.
+fn tail_that_fits(p: &Paint, value: &str, w: i32) -> String {
+    if p.text_width(value, p.fonts.num) <= w {
+        return value.to_string();
+    }
+    let mut start = value.len();
+    for (i, _) in value.char_indices().rev() {
+        if p.text_width(&value[i..], p.fonts.num) > w {
+            break;
+        }
+        start = i;
+    }
+    value[start..].to_string()
 }

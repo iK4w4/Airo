@@ -93,6 +93,32 @@ impl<'a> Paint<'a> {
         }
     }
 
+    /// Stroke-only rounded rect (keyboard focus ring): the
+    /// control underneath stays visible.
+    pub fn outline(&self, r: Rect, radius: i32, c: COLORREF) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        unsafe {
+            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+                return;
+            }
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+            let path = round_path(r.x as f32 + 0.5, r.y as f32 + 0.5, r.w as f32 - 1.0, r.h as f32 - 1.0, (radius as f32 - 0.5).max(0.0));
+            if !path.is_null() {
+                let mut pen: *mut GpPen = std::ptr::null_mut();
+                if GdipCreatePen1(argb(c, 255), 1.5, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                    GdipDrawPath(graphics, pen, path);
+                    GdipDeletePen(pen);
+                }
+                GdipDeletePath(path);
+            }
+            GdipDeleteGraphics(graphics);
+        }
+    }
+
     /// A filled polygon at the given alpha (graph areas).
     pub fn area_aa(&self, pts: &[(i32, i32)], c: COLORREF, alpha: u8) {
         if pts.len() < 3 {
@@ -167,8 +193,15 @@ impl<'a> Paint<'a> {
     }
 
     /// Right-aligned text in a fixed slot: digits never move.
+    /// Overflow ellipsizes instead of clipping the left edge —
+    /// a long failure reason once read "iled: this adapter…".
     pub fn text_right(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        self.text_align(r, s, f, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    /// Wrapped text, vertically centered in its rect (banner).
+    pub fn text_wrap_mid(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
+        self.text_align(r, s, f, c, DT_LEFT | DT_WORDBREAK | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 
     pub fn text_center(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {

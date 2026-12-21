@@ -13,7 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -284,6 +284,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 0
             }
+            WM_SETCURSOR => {
+                // Hand over anything clickable, I-beam over text
+                // fields, arrow elsewhere. The class cursor alone
+                // gave no affordance at all.
+                if (lparam & 0xffff) as u32 == HTCLIENT {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    let cur = match ctx.ui.hit(pt.x, pt.y).and_then(|i| ctx.ui.regions.get(i)) {
+                        Some(r) => match r.act {
+                            Act::SearchFocus | Act::RateEdit => IDC_IBEAM,
+                            Act::None => IDC_ARROW,
+                            _ => IDC_HAND,
+                        },
+                        None => IDC_ARROW,
+                    };
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = xy(lparam);
                 if !ctx.tracking_leave {
@@ -298,7 +319,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let moved = ctx.ui.mouse != Some((x, y));
                 ctx.ui.mouse = Some((x, y));
-                let h = ctx.ui.hit(x, y);
+                if ctx.ui.drag_scroll.is_some() {
+                    drag_to(ctx, y);
+                    invalidate(hwnd);
+                    return 0;
+                }
+                // No hover or tooltips for controls buried under
+                // a modal, the schedule editor or the detail
+                // panel: only their own regions (painted last)
+                // may light up.
+                let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
+                let h = ctx
+                    .ui
+                    .hit(x, y)
+                    .filter(|&i| !covered || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to));
                 if ctx.ui.set_hover(h) {
                     invalidate(hwnd);
                     SetTimer(hwnd, TIMER_TIP, (super::state::TIP_DELAY.as_millis() + 50) as u32, None);
@@ -317,14 +351,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lparam);
+                // Scrollbar first: thumb drag, track click jumps.
+                if !ctx.ui.modal() && ctx.ui.sched_edit.is_none() && ctx.ui.detail.is_none() {
+                    if let Some((track, thumb, total_h, list_h, slot)) = ctx.ui.scrollbar {
+                        let grab = Rect::new(track.x - ctx.fonts.s(8), track.y, track.w + ctx.fonts.s(16), track.h);
+                        if grab.contains(x, y) {
+                            let grab_dy = if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2 };
+                            ctx.ui.drag_scroll = Some((slot, grab_dy, track, total_h, list_h));
+                            drag_to(ctx, y);
+                            SetCapture(hwnd);
+                            invalidate(hwnd);
+                            return 0;
+                        }
+                    }
+                }
                 click(ctx, hwnd, x, y);
+                0
+            }
+            WM_LBUTTONUP => {
+                if ctx.ui.drag_scroll.take().is_some() {
+                    ReleaseCapture();
+                    invalidate(hwnd);
+                }
+                0
+            }
+            // Capture lost mid-drag (Alt+Tab, tray hide): the
+            // drag ends here, or the next plain mousemove would
+            // scroll with no button held.
+            WM_CAPTURECHANGED => {
+                ctx.ui.drag_scroll = None;
                 0
             }
             WM_RBUTTONUP => {
                 // A modal prompt or the schedule editor owns the
                 // mouse; a right-click must not open a context
                 // menu behind it (or replace the pending confirm).
-                if ctx.ui.modal() || ctx.ui.sched_edit.is_some() {
+                if ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some() {
                     return 0;
                 }
                 let (x, y) = xy(lparam);
@@ -337,7 +399,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_MOUSEWHEEL => {
-                if ctx.ui.modal() {
+                if ctx.ui.modal() || ctx.ui.detail.is_some() {
                     return 0;
                 }
                 let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
@@ -476,6 +538,15 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
             0xBB | 0x6B => apply_zoom(ctx, hwnd, ctx.ui.zoom + 0.1), // Ctrl+plus
             0xBD | 0x6D => apply_zoom(ctx, hwnd, ctx.ui.zoom - 0.1), // Ctrl+minus
             0x30 | 0x60 => apply_zoom(ctx, hwnd, 1.0),               // Ctrl+0
+            0x09 => {
+                // Ctrl+Tab cycles views (plain Tab moves focus).
+                let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
+                let cur = tabs.iter().position(|t| *t == ctx.ui.tab).unwrap_or(0);
+                let back = unsafe { GetKeyState(0x10) } < 0;
+                let next = if back { (cur + tabs.len() - 1) % tabs.len() } else { (cur + 1) % tabs.len() };
+                ctx.ui.set_tab(tabs[next]);
+                invalidate(hwnd);
+            }
             0x31..=0x36 => {
                 // Ctrl+1..6 jump to a view.
                 let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
@@ -508,13 +579,62 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
     let page = (ctx.h - layout::row_height(ctx.ui.scale) * 4).max(rh);
     match vk {
         0x09 => {
-            // Tab / Shift+Tab cycle the views.
-            let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
-            let cur = tabs.iter().position(|t| *t == ctx.ui.tab).unwrap_or(0);
+            // Tab / Shift+Tab move keyboard focus through the
+            // controls on screen (standard Windows behavior;
+            // Ctrl+Tab cycles views). Only real actions focus.
             let back = unsafe { GetKeyState(0x10) } < 0;
-            let next = if back { (cur + tabs.len() - 1) % tabs.len() } else { (cur + 1) % tabs.len() };
-            ctx.ui.set_tab(tabs[next]);
-            invalidate(hwnd);
+            ctx.ui.eat_char = true;
+            // With an overlay up, only its controls focus; the
+            // buried list is not reachable by keyboard either.
+            let from = if ctx.ui.detail.is_some() { ctx.ui.overlay_from } else { 0 };
+            let mut seen: Vec<Act> = Vec::new();
+            let focusable: Vec<usize> = ctx
+                .ui
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| *i >= from && (from == 0 || *i < ctx.ui.overlay_to) && r.act != Act::None && r.rect.w > 0 && r.rect.h > 0)
+                .filter(|(_, r)| {
+                    // One Tab stop per control: row and name
+                    // regions share an act.
+                    if seen.contains(&r.act) {
+                        false
+                    } else {
+                        seen.push(r.act.clone());
+                        true
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !focusable.is_empty() {
+                let cur = ctx.ui.focus.and_then(|f| focusable.iter().position(|&i| i == f));
+                let next = match cur {
+                    Some(c) if back => focusable[(c + focusable.len() - 1) % focusable.len()],
+                    Some(c) => focusable[(c + 1) % focusable.len()],
+                    None if back => *focusable.last().unwrap(),
+                    None => focusable[0],
+                };
+                ctx.ui.focus = Some(next);
+                ctx.ui.focus_act = Some(ctx.ui.regions[next].act.clone());
+                invalidate(hwnd);
+            }
+        }
+        0x0D | 0x20 => {
+            // Enter / Space activates the focused control,
+            // resolved by identity against the current regions
+            // (rows reorder; a bare index could act on the
+            // wrong app).
+            ctx.ui.eat_char = true;
+            let act = ctx.ui.focus_act.clone().filter(|a| {
+                *a != Act::None
+                    && ctx.ui.regions.iter().enumerate().any(|(i, r)| {
+                        r.act == *a && (ctx.ui.detail.is_none() || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to))
+                    })
+            });
+            if let Some(act) = act {
+                dispatch(ctx, hwnd, act);
+                invalidate(hwnd);
+            }
         }
         0x26 => scroll_by(ctx, hwnd, -rh),   // Up
         0x28 => scroll_by(ctx, hwnd, rh),    // Down
@@ -545,10 +665,26 @@ fn apply_zoom(ctx: &mut Ctx, hwnd: HWND, zoom: f32) {
     if (z - ctx.ui.zoom).abs() < 0.001 {
         return;
     }
+    let ratio = z / ctx.ui.zoom;
     ctx.ui.zoom = z;
     ctx.ui.rescale();
     ctx.fonts = Fonts::new(ctx.ui.scale);
     ctx.app.send(Cmd::Zoom((z * 100.0).round() as u32));
+    // The window grows with the layout: zooming in place used
+    // to halve the logical width until columns overlapped.
+    // Maximized windows keep their size (the layout has the
+    // whole screen already); growth clamps to the work area.
+    unsafe {
+        if IsZoomed(hwnd) == 0 {
+            let mut rc: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let (ww, wh) = work_area();
+                let nw = (((rc.right - rc.left) as f32 * ratio) as i32).clamp(320, ww);
+                let nh = (((rc.bottom - rc.top) as f32 * ratio) as i32).clamp(240, wh);
+                SetWindowPos(hwnd, std::ptr::null_mut(), rc.left, rc.top, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
     invalidate(hwnd);
 }
 
@@ -559,6 +695,7 @@ fn hide(ctx: &mut Ctx, hwnd: HWND) {
     }
     ctx.ui.mouse = None;
     ctx.ui.hover = None;
+    ctx.ui.drag_scroll = None;
     ctx.app.visible.store(false, Ordering::Relaxed);
 }
 
@@ -618,9 +755,11 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             };
             let mut body = f.body;
             if let Some((msg, color)) = banner_msg {
-                let bh = ctx.fonts.s(44);
-                chrome::banner(&p, &ctx.ui, Rect::new(body.x, body.y, body.w, bh), &msg, color);
-                if notice.is_some() && snap.traffic_error.is_none() && snap.filter_error.is_none() && snap.folder_writable && !matches!(snap.engine, EngineState::Unavailable(_)) {
+                let dismissible = notice.is_some() && snap.traffic_error.is_none() && snap.filter_error.is_none() && snap.folder_writable && !matches!(snap.engine, EngineState::Unavailable(_));
+                let right_pad = if dismissible { ctx.fonts.s(36) } else { 0 };
+                let bh = chrome::banner_height(&p, &ctx.ui, body.w, &msg, right_pad);
+                chrome::banner(&p, &ctx.ui, Rect::new(body.x, body.y, body.w, bh), &msg, color, right_pad);
+                if dismissible {
                     // The notice has a dismiss button.
                     let xr = Rect::new(body.right() - ctx.fonts.s(40), body.y + ctx.fonts.s(14), ctx.fonts.s(24), ctx.fonts.s(24));
                     let xi = ctx.ui.next();
@@ -648,6 +787,7 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                     views::diag::draw(&p, &mut ctx.ui, &snap, body, &ctx.report);
                 }
             }
+            ctx.ui.overlay_from = ctx.ui.regions.len();
             // The app detail panel sits over the list it came from.
             if let Some(path) = ctx.ui.detail.clone() {
                 if let Some(row) = snap.apps.iter().find(|a| a.path == path) {
@@ -665,7 +805,30 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             if let Some(prompt) = ctx.ui.prompt.clone() {
                 views::prompt::draw(&p, &mut ctx.ui, body, &prompt);
             }
+            ctx.ui.overlay_to = ctx.ui.regions.len();
             chrome::status(&p, &mut ctx.ui, &snap, f.status);
+            // Keyboard focus ring on the exact control,
+            // re-anchored by identity each paint: rows reorder
+            // under a bare index.
+            if let Some(act) = ctx.ui.focus_act.clone() {
+                let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
+                let found = ctx.ui.regions.iter().enumerate().find(|(i, r)| {
+                    r.act == act && r.rect.w > 0 && (!covered || (*i >= ctx.ui.overlay_from && *i < ctx.ui.overlay_to))
+                });
+                match found {
+                    Some((i, r)) => {
+                        ctx.ui.focus = Some(i);
+                        let r = r.rect;
+                        p.outline(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ctx.fonts.s(8), theme::ACCENT);
+                    }
+                    None => {
+                        ctx.ui.focus = None;
+                        if !covered {
+                            ctx.ui.focus_act = None;
+                        }
+                    }
+                }
+            }
             chrome::tooltip(&p, &ctx.ui, Rect::new(0, 0, rc.right, rc.bottom));
         }
         ctx.painted_seq = snap.seq;
@@ -675,7 +838,12 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
     }
     // Regions moved (rows reorder, values change width): refresh
     // the hover so it always names what is under the pointer.
-    let h = ctx.ui.mouse.and_then(|(x, y)| ctx.ui.hit(x, y));
+    let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
+    let h = ctx
+        .ui
+        .mouse
+        .and_then(|(x, y)| ctx.ui.hit(x, y))
+        .filter(|&i| !covered || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to));
     if ctx.ui.set_hover(h) {
         invalidate(hwnd);
     }
@@ -729,6 +897,7 @@ fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
         tweaks_on,
         tweaks_failed,
         drift: snap.drift.clone(),
+        thread_restarts: app.thread_restarts.load(Ordering::Relaxed),
         notes,
     }
 }
@@ -767,6 +936,18 @@ fn os_label() -> String {
     }
 }
 
+/// Scrollbar drag: thumb top follows the pointer minus the
+/// grab offset, mapped onto the scroll range.
+fn drag_to(ctx: &mut Ctx, y: i32) {
+    if let Some((slot, grab_dy, track, total_h, list_h)) = ctx.ui.drag_scroll {
+        let thumb_h = ctx.ui.scrollbar.map(|(_, t, _, _, _)| t.h).unwrap_or(28);
+        let travel = (track.h - thumb_h).max(1);
+        let max_s = (total_h - list_h).max(0);
+        let frac = ((y - grab_dy - track.y) as f32 / travel as f32).clamp(0.0, 1.0);
+        ctx.ui.scroll[slot] = (frac * max_s as f32) as i32;
+    }
+}
+
 fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     // A click dismisses the tooltip until the pointer rests again.
     ctx.ui.hover_since = std::time::Instant::now();
@@ -792,17 +973,26 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
                 | Act::SchedTime(_)
                 | Act::ScheduleClear(_)
         );
+        let in_panel = hit.map(|i| i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to).unwrap_or(false);
         if editor_act {
             dispatch(ctx, hwnd, act);
-        } else {
+        } else if !in_panel {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
         }
         invalidate(hwnd);
         return;
     }
-    if ctx.ui.detail.is_some() && matches!(act, Act::None) {
-        ctx.ui.detail = None;
+    if ctx.ui.detail.is_some() {
+        // Only the panel's own controls answer. Its interior
+        // swallows the click; anything outside closes it —
+        // buried list buttons never dispatch under the panel.
+        let in_panel = hit.map(|i| i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to).unwrap_or(false);
+        if in_panel && !matches!(act, Act::None) {
+            dispatch(ctx, hwnd, act);
+        } else if !in_panel {
+            ctx.ui.detail = None;
+        }
         invalidate(hwnd);
         return;
     }
@@ -834,14 +1024,22 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         }
         Act::AppMenu(path) => app_menu(ctx, hwnd, &path, &snap),
         Act::ConnMenu(i) => conn_menu(ctx, hwnd, i),
-        Act::Focus => ctx.app.send(Cmd::Focus(!snap.focus)),
+        Act::Focus => {
+            // Live state, not the snapshot: two clicks inside
+            // one tick used to send the same value and swallow
+            // the second click.
+            let on = crate::sys::lock(&ctx.app.state).settings.focus;
+            ctx.app.send(Cmd::Focus(!on));
+        }
         Act::Guard => {
             let on = crate::sys::lock(&ctx.app.state).settings.guard;
             ctx.app.send(Cmd::Guard(!on));
         }
         Act::RateEdit => {
             if ctx.ui.rate_edit.is_none() {
-                ctx.ui.rate_edit = Some(String::new());
+                // Prefilled with the current rate: opening blank
+                // read as "the value was cleared".
+                ctx.ui.rate_edit = Some(snap.limit_kb.to_string());
             }
             ctx.ui.search_focus = false;
         }
@@ -900,6 +1098,7 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 hint: "A name for this set of rules. Saving replaces a profile with the same name.".into(),
                 value: String::new(),
                 act: TextAct::SaveProfile,
+                error: None,
             });
         }
         Act::ProfileDelete(name) => {
@@ -940,6 +1139,7 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 hint: "24-hour time, HH:MM. A window that ends before it starts runs past midnight.".into(),
                 value: views::sched::min_label(cur),
                 act: if start { TextAct::ScheduleStart } else { TextAct::ScheduleEnd },
+                error: None,
             });
         }
 
@@ -950,6 +1150,17 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 hint: "In MB. 0 turns the budget bar off.".into(),
                 value: snap.budget_mb.to_string(),
                 act: TextAct::Budget,
+                error: None,
+            });
+        }
+        Act::AppLimitEdit(path) => {
+            let cur = crate::sys::lock(&ctx.app.state).limits.get(&path).copied().unwrap_or(0);
+            ctx.ui.prompt = Some(Prompt::Text {
+                title: "This app's Limit rate".into(),
+                hint: "In KB/s, each way. 0 uses the shared toolbar rate.".into(),
+                value: cur.to_string(),
+                act: TextAct::AppLimit(path),
+                error: None,
             });
         }
         Act::ExportUsage => {
@@ -979,6 +1190,11 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             let Some(prompt) = ctx.ui.prompt.clone() else {
                 // Not a prompt: this is the schedule editor's Save.
                 if let (Some(path), Some(draft)) = (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone()) {
+                    // Never save a schedule that cannot run or
+                    // that config reload would reject.
+                    if draft.days == 0 || draft.start_min == draft.end_min {
+                        return;
+                    }
                     ctx.app.send(Cmd::SetSchedule(draft));
                     ctx.ui.sched_edit = None;
                     ctx.ui.sched_draft = None;
@@ -999,19 +1215,36 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                     }
                 }
                 Prompt::Text { value, act, .. } => {
+                    // Invalid input says why, in place; it never
+                    // just does nothing.
+                    let fail = |ctx: &mut Ctx, msg: &str| {
+                        if let Some(Prompt::Text { error, .. }) = &mut ctx.ui.prompt {
+                            *error = Some(msg.to_string());
+                        }
+                    };
                     match act {
                         TextAct::SaveProfile => {
-                            if !value.trim().is_empty() {
+                            if value.trim().is_empty() {
+                                fail(ctx, "Give the profile a name first.");
+                            } else {
                                 ctx.app.send(Cmd::SaveProfile(value.trim().to_string()));
                                 ctx.ui.prompt = None;
                             }
                         }
-                        TextAct::Budget => {
-                            if let Ok(v) = value.trim().parse::<u32>() {
+                        TextAct::Budget => match value.trim().parse::<u32>() {
+                            Ok(v) => {
                                 ctx.app.send(Cmd::BudgetMb(v));
                                 ctx.ui.prompt = None;
                             }
-                        }
+                            Err(_) => fail(ctx, "Numbers only, in MB. 0 turns the budget off."),
+                        },
+                        TextAct::AppLimit(path) => match value.trim().parse::<u32>() {
+                            Ok(v) => {
+                                ctx.app.send(Cmd::AppLimit(path, v));
+                                ctx.ui.prompt = None;
+                            }
+                            Err(_) => fail(ctx, "Numbers only, in KB/s. 0 uses the shared rate."),
+                        },
                         TextAct::ScheduleStart | TextAct::ScheduleEnd => {
                             if let Some(m) = views::sched::parse_min(&value) {
                                 if let Some(d) = &mut ctx.ui.sched_draft {
@@ -1022,6 +1255,8 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                                     }
                                 }
                                 ctx.ui.prompt = None;
+                            } else {
+                                fail(ctx, "Use 24-hour HH:MM, like 18:30.");
                             }
                         }
                     }
@@ -1051,6 +1286,15 @@ fn commit_rate(ctx: &mut Ctx) {
 }
 
 fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
+    // The WM_CHAR twin of a handled Enter/Space/Tab keydown:
+    // without this it replays into the prompt/editor the
+    // keydown just opened and instantly confirms it.
+    if ctx.ui.eat_char {
+        ctx.ui.eat_char = false;
+        if matches!(ch, 9 | 13 | 32) {
+            return;
+        }
+    }
     let c = char::from_u32(ch);
     let mut changed = true;
     // A modal prompt owns the keyboard.
@@ -1095,7 +1339,7 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     }
     if ctx.ui.rate_edit.is_some() {
         match ch {
-            13 => commit_rate(ctx),
+            13 | 9 => commit_rate(ctx),
             27 => ctx.ui.rate_edit = None,
             8 => {
                 if let Some(t) = &mut ctx.ui.rate_edit {
@@ -1213,6 +1457,7 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
         Some(("Limit", mode == Some(Mode::Limit), engine_ok && file)),
         Some(("Block", blocked, file)),
         Some(("Schedule\u{2026}", has_sched, file)),
+        Some(("Limit rate\u{2026}", crate::sys::lock(&ctx.app.state).limits.contains_key(path), engine_ok && file)),
         None,
         Some(("Show connections", false, true)),
         Some(("Open file location", false, file)),
@@ -1226,10 +1471,11 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
         4 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Limit)),
         5 => dispatch(ctx, hwnd, Act::Block(path.into())),
         6 => dispatch(ctx, hwnd, Act::ScheduleEdit(path.into())),
-        8 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
-        9 => reveal(path),
-        10 => copy_text(path),
-        12 => {
+        7 => dispatch(ctx, hwnd, Act::AppLimitEdit(path.into())),
+        9 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
+        10 => reveal(path),
+        11 => copy_text(path),
+        13 => {
             ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
                 format!("End every {name} process? Anything unsaved in {name} will be lost. Its child processes end too."),
                 ConfirmAction::Kill(path.into()),
@@ -1289,7 +1535,10 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
     ];
     match popup(hwnd, &items) {
         1 => ctx.app.send(Cmd::Tray(!tray_on)),
-        2 => ctx.app.send(Cmd::AutoBoost(!snap.autoboost)),
+        2 => {
+            let on = crate::sys::lock(&ctx.app.state).settings.autoboost;
+            ctx.app.send(Cmd::AutoBoost(!on));
+        }
         3 => dispatch(ctx, hwnd, Act::BudgetEdit),
         4 => apply_zoom(ctx, hwnd, 1.0),
         5 => {
@@ -1342,6 +1591,12 @@ fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot) {
 }
 
 fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
+    if ctx.ui.prompt.is_some() {
+        // A confirm is already waiting (maybe from the tray):
+        // never silently replace the question the user is
+        // about to answer.
+        return;
+    }
     ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
         "Remove every Boost, Limit and Block rule, every schedule, and turn Focus off?",
         ConfirmAction::RemoveAll,

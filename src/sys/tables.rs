@@ -73,7 +73,8 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
         if family == AF_INET as u32 {
             if tcp {
                 let rows = buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID;
-                for i in 0..n.min(8192) {
+                let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                for i in 0..n.min(fit) {
                     let r = &*rows.add(i);
                     out.push(Sock {
                         pid: r.dwOwningPid,
@@ -88,7 +89,8 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
                 }
             } else {
                 let rows = buf.as_ptr().add(4) as *const MIB_UDPROW_OWNER_PID;
-                for i in 0..n.min(8192) {
+                let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+                for i in 0..n.min(fit) {
                     let r = &*rows.add(i);
                     out.push(Sock {
                         pid: r.dwOwningPid,
@@ -104,7 +106,8 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
             }
         } else if tcp {
             let rows = buf.as_ptr().add(4) as *const MIB_TCP6ROW_OWNER_PID;
-            for i in 0..n.min(8192) {
+            let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            for i in 0..n.min(fit) {
                 let r = &*rows.add(i);
                 out.push(Sock {
                     pid: r.dwOwningPid,
@@ -119,7 +122,8 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
             }
         } else {
             let rows = buf.as_ptr().add(4) as *const MIB_UDP6ROW_OWNER_PID;
-            for i in 0..n.min(8192) {
+            let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            for i in 0..n.min(fit) {
                 let r = &*rows.add(i);
                 out.push(Sock {
                     pid: r.dwOwningPid,
@@ -153,6 +157,9 @@ pub struct Adapter {
     pub name: String,
     pub v4: Vec<u32>,
     pub v6: Vec<[u8; 16]>,
+    /// OperStatus == Up. A down adapter's stale addresses must
+    /// not classify traffic or receive Game Boost tweaks.
+    pub up: bool,
 }
 
 fn virtual_adapter(desc: &str) -> bool {
@@ -166,20 +173,24 @@ fn virtual_adapter(desc: &str) -> bool {
 pub fn ip_class(adapters: &[Adapter]) -> IpClass {
     let mut c = IpClass::default();
     for a in adapters {
-        let wire = (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211)
+        let wire = a.up
+            && (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211)
             && !virtual_adapter(&a.name);
         if wire {
             c.v4_wire.extend(a.v4.iter().copied());
+            // Dual-stack sockets report v4 rides as mapped v6
+            // local addresses; without the mapped form those
+            // bytes classify as tunnel and the rows stop summing
+            // to the header.
+            for v4 in &a.v4 {
+                let mut m = [0u8; 16];
+                m[10] = 0xff;
+                m[11] = 0xff;
+                m[12..].copy_from_slice(&v4.to_ne_bytes());
+                c.v6_wire.insert(m);
+            }
             for v6 in &a.v6 {
                 c.v6_wire.insert(*v6);
-                // Dual-stack sockets report v4 rides as mapped v6.
-                if v6[..10] == [0; 10] && v6[10] == 0xff && v6[11] == 0xff {
-                    let mut m = [0u8; 16];
-                    m[10] = 0xff;
-                    m[11] = 0xff;
-                    m[12..].copy_from_slice(&v6[12..]);
-                    c.v6_wire.insert(m);
-                }
             }
         }
     }
@@ -223,10 +234,14 @@ pub fn adapters() -> Vec<Adapter> {
                 }
                 String::from_utf8_lossy(&b).into_owned()
             };
-            let name = super::from_wide(std::slice::from_raw_parts(
-                a.Description as *const u16,
-                wcslen(a.Description as *const u16),
-            ));
+            let name = if a.Description.is_null() {
+                String::new()
+            } else {
+                super::from_wide(std::slice::from_raw_parts(
+                    a.Description as *const u16,
+                    wcslen(a.Description as *const u16),
+                ))
+            };
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut ua = a.FirstUnicastAddress;
@@ -251,6 +266,7 @@ pub fn adapters() -> Vec<Adapter> {
                 name,
                 v4,
                 v6,
+                up: a.OperStatus == 1, // IfOperStatusUp
             });
             cur = a.Next;
         }
@@ -284,7 +300,9 @@ pub fn default_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
             }
         }
     }
-    adapters.iter().find(|a| physical(a) && !a.v4.is_empty())
+    // Up only: a down adapter as tweak target or gateway
+    // source is a wrong answer wearing a right shape.
+    adapters.iter().find(|a| physical(a) && a.up && !a.v4.is_empty())
 }
 
 /// Format an address for display, in the canonical form (RFC
@@ -313,7 +331,19 @@ pub fn reset_tcp_of(path: &str) -> usize {
     unsafe {
         GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
         let mut buf = super::AlignedBuf::new(size as usize + 4096);
-        if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != ERROR_SUCCESS {
+        // Pass the buffer's real length every call and retry
+        // while the table outgrows it: passing the needed size
+        // back used to fail the whole reset silently.
+        let mut rc = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..4 {
+            let mut cap = buf.len() as u32;
+            rc = GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut cap, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            if rc != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+            buf.resize(cap as usize + 4096);
+        }
+        if rc != ERROR_SUCCESS {
             return 0;
         }
         let n = (*(buf.as_ptr() as *const u32) as usize).min(65_536);

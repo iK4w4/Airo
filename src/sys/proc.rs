@@ -2,7 +2,7 @@
 //! handled everywhere by pairing the pid with its create time.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -84,14 +84,13 @@ impl ProcCache {
         if pid == SYSTEM_PID {
             return Some(Identity { name: "System".into(), path: SYSTEM_PATH.into(), created: 0 });
         }
-        if let Some((id, at)) = self.map.get(&pid) {
-            if at.elapsed() < Duration::from_secs(10) {
-                return Some(id.clone());
-            }
+        if let Some((id, _at)) = self.map.get(&pid) {
+            // Verify identity on every hit: a recycled pid inside
+            // a blind-trust window gets the dead app's traffic
+            // shaped, limited or blocked. One OpenProcess is
+            // cheap insurance next to shaping the wrong app.
             if create_time(pid) == Some(id.created) {
-                let id = id.clone();
-                self.map.insert(pid, (id.clone(), Instant::now()));
-                return Some(id);
+                return Some(id.clone());
             }
             self.map.remove(&pid);
         }
@@ -133,6 +132,13 @@ pub fn extract_icon(path: &str) -> HICON {
                 && !list.is_null()
             {
                 let h = ImageList_GetIcon(list as HIMAGELIST, info.iIcon, ILD_TRANSPARENT);
+                // Release the IImageList reference SHGetImageList
+                // handed us (IUnknown vtable slot 2); leaking it
+                // per icon lookup grew COM state all session.
+                let vtbl = *(list as *const *const usize);
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                release(list);
                 if !h.is_null() {
                     return h;
                 }

@@ -35,7 +35,10 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
 
     // Drift card: the honest half of "never fake success".
     let mut y = inner.y + hh + sc(4);
-    let drift_h = sc(54 + snap.drift.len() as i32 * 18);
+    // Capped: a long drift list must not paint over the status
+    // bar or starve the report below it.
+    let drift_shown = snap.drift.len().min(6);
+    let drift_h = sc(54 + drift_shown as i32 * 18 + if snap.drift.len() > drift_shown { 18 } else { 0 });
     let dc = Rect::new(inner.x, y, inner.w, drift_h);
     let ok = snap.drift.is_empty();
     p.round(dc, sc(10), theme::SURFACE, Some(if ok { theme::BORDER } else { theme::WARN }));
@@ -56,10 +59,18 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
         p.fonts.small,
         theme::FAINT,
     );
-    for (i, d) in snap.drift.iter().enumerate() {
+    for (i, d) in snap.drift.iter().take(drift_shown).enumerate() {
         p.text(
             Rect::new(dc.x + sc(32), dc.y + sc(52) + i as i32 * sc(18), dc.w - sc(48), sc(18)),
             &format!("\u{2022} {d}"),
+            p.fonts.small,
+            theme::WARN,
+        );
+    }
+    if snap.drift.len() > drift_shown {
+        p.text(
+            Rect::new(dc.x + sc(32), dc.y + sc(52) + drift_shown as i32 * sc(18), dc.w - sc(48), sc(18)),
+            &format!("\u{2022} and {} more", snap.drift.len() - drift_shown),
             p.fonts.small,
             theme::WARN,
         );
