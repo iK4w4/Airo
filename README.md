@@ -29,6 +29,9 @@
 ![Apps — live speeds, Boost, Limit and Block](screenshots/apps.png)
 *Apps — every app on the network, with live speeds and activity graphs; Discord boosted, Steam limited*
 
+![Usage — 30 days of bytes per app, with a monthly budget](screenshots/usage.png)
+*Usage — bytes per day and per app for 30 days, a monthly budget bar, and a one-click CSV export*
+
 ![Latency — ping, jitter, loss and the two-minute graph](screenshots/latency.png)
 *Latency — ping graded and explained in plain words, with the last two minutes as a graph*
 
