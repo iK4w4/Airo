@@ -15,7 +15,7 @@ not a patch: new views, new config keys, new commands.
 - **Usage export** — one click writes airo-usage.csv, one row per app per day, with paths quoted safely.
 - **Monthly budget** — an optional MB budget with a bar in the Usage view and a warning colour past 80%.
 - **App detail panel** — six minutes of history for one app, its numbers, its rules and its schedule.
-- **Diagnostics view** — a plain-text report of exactly what Airo thinks is true, plus a drift check between the saved rules and the engine.
+- **Diagnostics view** — a plain-text report of exactly what Airo thinks is true, plus a drift check between your rules and the engine.
 - **Copy or save the report** — one click to the clipboard, or airo-diagnostics.txt beside the exe; nothing is sent anywhere.
 - **Auto-boost a foreground game** — opt-in, default off; boosts a known game while it is in front, without ever touching a rule you set.
 - **Type-to-confirm** — removing all rules, ending a process and deleting a profile now require typing CONFIRM.
@@ -34,7 +34,6 @@ not a patch: new views, new config keys, new commands.
 - **Win32 table buffers are 8-byte aligned** (AlignedBuf) instead of casting a Vec<u8> to struct pointers.
 - **The config is read once at startup**, not twice.
 - **The show-event waiter thread exits when the window is gone**, instead of posting to a destroyed handle forever.
-- **A second launch before the first has created the show event** now creates it and signals, instead of failing silently.
 - **The toolbar carries the profile chip** and the header carries six tabs; Ctrl+1…6 and Tab cycle them.
 - **The status bar names an active schedule** before Focus, so the most specific rule is the one you see.
 
