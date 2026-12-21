@@ -1,5 +1,14 @@
 # Changelog
 
+## What's different since 0.3.1
+
+### Fixed
+
+- **Scrollbar no longer paints over values** in Usage and Diagnostics: both views reserve a scrollbar gutter, and the thumb is wider with a visible track and a proper minimum size.
+- **Alignment pass across every view**: usage chart bars reach the card edge exactly, stat tiles sit flush with their cards, the banner dismiss button is centered inside its card, hover bands clear the scrollbar, and empty-state, search and status marks are truly centered.
+- **Panels stay inside the window** on small screens: detail, schedule and prompt panels clamp to the body instead of painting over the header or status bar.
+- **Tooltips stay inside the window** even for a long spaceless path, and the app detail title strips the extension the same way the Apps list does.
+
 ## What's different since 0.3.0
 
 A deep audit of the whole app, then the fixes and the remaster it

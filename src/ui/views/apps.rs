@@ -111,7 +111,7 @@ fn row(
     }
     ui.tip(a.path.clone());
     if row_hover {
-        p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad, rr.h - sc(4)), sc(8), theme::SURFACE, None);
+        p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad - sc(6), rr.h - sc(4)), sc(8), theme::SURFACE, None);
     }
     let mid = rr.y + rr.h / 2;
 

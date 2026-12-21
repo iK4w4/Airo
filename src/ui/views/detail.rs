@@ -18,7 +18,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     let pad = sc(layout::PAD);
     let w = (body.w - pad * 2).min(sc(760));
     let x = body.x + (body.w - w) / 2;
-    let h = (body.h - pad * 2).max(sc(240));
+    let h = (body.h - pad * 2).max(sc(240)).min((body.h - sc(8)).max(sc(80)));
     let panel = Rect::new(x, body.y + pad, w, h);
     p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
     // The panel itself swallows clicks: only a click outside it
@@ -26,9 +26,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     ui.push(panel, Act::None);
 
     // Header: name, state, close.
-    let name = row.name.strip_suffix(".exe").unwrap_or(&row.name);
+    let name = if row.name.len() > 4 && row.name[row.name.len() - 4..].eq_ignore_ascii_case(".exe") { &row.name[..row.name.len() - 4] } else { &row.name };
     p.text(Rect::new(panel.x + sc(20), panel.y + sc(14), panel.w - sc(80), sc(26)), name, p.fonts.title, theme::TEXT);
-    let close = Rect::new(panel.right() - sc(20) - sc(28), panel.y + sc(14), sc(28), sc(28));
+    let close = Rect::new(panel.right() - sc(20) - sc(28), panel.y + sc(13), sc(28), sc(28));
     let ci = ui.next();
     p.text_center(close, "\u{2715}", p.fonts.text, if ui.hovered(ci) { theme::TEXT } else { theme::MUTED });
     ui.push(close, Act::AppDetailClose);
@@ -58,7 +58,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     ];
     let tw = (panel.w - sc(40) - sc(10) * 3) / 4;
     for (i, (label, value)) in stats.iter().enumerate() {
-        let r = Rect::new(panel.x + sc(20) + i as i32 * (tw + sc(10)), y, tw, sc(52));
+        let tx = panel.x + sc(20) + i as i32 * (tw + sc(10));
+        let r = Rect::new(tx, y, if i == 3 { panel.right() - sc(20) - tx } else { tw }, sc(52));
         p.round(r, sc(8), theme::BG, Some(theme::BORDER));
         p.text(Rect::new(r.x + sc(10), r.y + sc(8), r.w - sc(16), sc(16)), label, p.fonts.small, theme::FAINT);
         p.text(Rect::new(r.x + sc(10), r.y + sc(26), r.w - sc(16), sc(20)), value, p.fonts.num, theme::TEXT);

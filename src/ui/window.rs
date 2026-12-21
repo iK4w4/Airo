@@ -761,7 +761,7 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                 chrome::banner(&p, &ctx.ui, Rect::new(body.x, body.y, body.w, bh), &msg, color, right_pad);
                 if dismissible {
                     // The notice has a dismiss button.
-                    let xr = Rect::new(body.right() - ctx.fonts.s(40), body.y + ctx.fonts.s(14), ctx.fonts.s(24), ctx.fonts.s(24));
+                    let xr = Rect::new(body.right() - ctx.fonts.s(48), body.y + ctx.fonts.s(6) + (bh - ctx.fonts.s(12) - ctx.fonts.s(24)) / 2, ctx.fonts.s(24), ctx.fonts.s(24));
                     let xi = ctx.ui.next();
                     p.text_center(xr, "\u{2715}", p.fonts.small, if ctx.ui.hovered(xi) { theme::TEXT } else { theme::MUTED });
                     ctx.ui.push(xr, Act::NoticeDismiss);

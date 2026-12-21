@@ -84,7 +84,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let n = stats.len() as i32;
     let tw = (inner.w - gap * (n - 1)) / n;
     for (i, (label, value, unit, color)) in stats.iter().enumerate() {
-        let r = Rect::new(inner.x + i as i32 * (tw + gap), ty, tw, th);
+        let r = if i as i32 == n - 1 { Rect::new(inner.x + i as i32 * (tw + gap), ty, inner.right() - (inner.x + i as i32 * (tw + gap)), th) } else { Rect::new(inner.x + i as i32 * (tw + gap), ty, tw, th) };
         p.round(r, sc(10), theme::SURFACE, Some(theme::BORDER));
         p.text(Rect::new(r.x + sc(14), r.y + sc(10), r.w - sc(20), sc(16)), label, p.fonts.small, theme::FAINT);
         let vw = p.text_width(value, p.fonts.num_big);

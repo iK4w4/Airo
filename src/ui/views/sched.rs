@@ -14,7 +14,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let w = sc(520).min(body.w - sc(40));
-    let h = sc(300);
+    let h = sc(300).min(body.h - sc(20)).max(sc(120));
     let x = body.x + (body.w - w) / 2;
     let y = body.y + (body.h - h) / 2;
     let panel = Rect::new(x, y, w, h);

@@ -16,7 +16,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let pad = sc(layout::PAD);
-    let inner = Rect::new(body.x + pad, body.y + sc(14), body.w - pad * 2, (body.h - sc(14)).max(0));
+    // Reserve the scrollbar gutter: content ends before it,
+    // the thumb never paints over values.
+    let inner = Rect::new(body.x + pad, body.y + sc(14), body.w - pad * 2 - sc(14), (body.h - sc(14)).max(0));
     if inner.w <= 0 || inner.h <= 0 {
         return;
     }
@@ -67,13 +69,15 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         );
         let plot = Rect::new(card.x + sc(16), card.y + sc(30), card.w - sc(32), ch - sc(42));
         let n = usage.days.len() as i32;
-        let slot = (plot.w / n.max(1)).max(1);
-        let bw2 = (slot - sc(3)).max(sc(2));
         let last_day = usage.days.iter().map(|d| d.day).max().unwrap_or(0);
         for (i, d) in usage.days.iter().enumerate() {
             let frac = d.total() as f64 / max as f64;
             let bh2 = ((plot.h as f64 * frac) as i32).max(sc(2));
-            let bx = plot.x + i as i32 * slot;
+            // Float slot: bars reach the plot's right edge
+            // exactly, no dead space after the last bar.
+            let bx = plot.x + (i as f32 * plot.w as f32 / n.max(1) as f32) as i32;
+            let next = plot.x + ((i as i32 + 1) as f32 * plot.w as f32 / n.max(1) as f32) as i32;
+            let bw2 = (next - bx - sc(3)).max(sc(2));
             let by = plot.bottom() - bh2;
             let color = if d.day == last_day { theme::ACCENT } else { theme::ACCENT_BG };
             p.round(Rect::new(bx, by, bw2, bh2), sc(2), color, None);
@@ -172,7 +176,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     }
     ui.clip = None;
     p.restore(saved);
-    chrome::scrollbar(p, ui, rows, top.len() as i32 * rh, scroll);
+    chrome::scrollbar(p, ui, Rect::new(rows.x, rows.y, rows.w + sc(14), rows.h), top.len() as i32 * rh, scroll);
 }
 
 struct UsageCols {

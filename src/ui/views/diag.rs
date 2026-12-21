@@ -16,7 +16,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let pad = sc(layout::PAD);
-    let inner = Rect::new(body.x + pad, body.y + sc(14), body.w - pad * 2, (body.h - sc(14)).max(0));
+    // Reserve the scrollbar gutter: content ends before it,
+    // the thumb never paints over values.
+    let inner = Rect::new(body.x + pad, body.y + sc(14), body.w - pad * 2 - sc(14), (body.h - sc(14)).max(0));
     if inner.w <= 0 || inner.h <= 0 {
         return;
     }
@@ -42,7 +44,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     let dc = Rect::new(inner.x, y, inner.w, drift_h);
     let ok = snap.drift.is_empty();
     p.round(dc, sc(10), theme::SURFACE, Some(if ok { theme::BORDER } else { theme::WARN }));
-    p.dot(dc.x + sc(18), dc.y + sc(22), sc(4), if ok { theme::GOOD } else { theme::WARN });
+    p.dot(dc.x + sc(18), dc.y + sc(21), sc(4), if ok { theme::GOOD } else { theme::WARN });
     p.text(
         Rect::new(dc.x + sc(32), dc.y + sc(10), dc.w - sc(48), sc(22)),
         if ok { "Rules match what the engine is running" } else { "The engine and your saved rules disagree" },
@@ -103,5 +105,5 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
         }
     }
     p.restore(saved);
-    chrome::scrollbar(p, ui, list, lines.len() as i32 * lh, scroll);
+    chrome::scrollbar(p, ui, Rect::new(list.x, list.y, list.w + sc(14), list.h), lines.len() as i32 * lh, scroll);
 }

@@ -29,7 +29,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let rh = sc(64);
     let gap = sc(8);
     // Scroll when the window is too short for every card.
-    let total = snap.tweaks.len() as i32 * (rh + gap);
+    let total = (snap.tweaks.len() as i32 * (rh + gap) - gap).max(0);
     let view = Rect::new(body.x, y, body.w, (body.bottom() - y).max(0));
     let scroll = ui.scroll[3].clamp(0, (total - view.h).max(0));
     ui.scroll[3] = scroll;

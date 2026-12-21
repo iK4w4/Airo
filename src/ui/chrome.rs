@@ -183,7 +183,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     p.round(br, sc(ui, 7), theme::SURFACE, Some(if focused { theme::ACCENT } else if hov { theme::BORDER_HI } else { theme::BORDER }));
     // Magnifier: a ring and a handle.
     let mx = br.x + sc(ui, 15);
-    let my = br.y + br.h / 2 - sc(ui, 1);
+    let my = br.y + br.h / 2;
     p.dot(mx, my, sc(ui, 5), theme::FAINT);
     p.dot(mx, my, sc(ui, 4), theme::SURFACE);
     p.line(mx + sc(ui, 3), my + sc(ui, 3), mx + sc(ui, 7), my + sc(ui, 7), theme::FAINT);
@@ -419,12 +419,15 @@ pub fn scrollbar(p: &Paint, ui: &mut UiState, list: Rect, total_h: i32, scroll: 
         ui.scrollbar = None;
         return;
     }
-    let track = Rect::new(list.right() - sc(ui, 7), list.y + sc(ui, 2), sc(ui, 4), list.h - sc(ui, 4));
-    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32).max(sc(ui, 28) as f32).min(track.h as f32) as i32;
+    // The track lives in the gutter every view reserves at
+    // its right edge; content never runs under the thumb.
+    let track = Rect::new(list.right() - sc(ui, 10), list.y + sc(ui, 2), sc(ui, 6), list.h - sc(ui, 4));
+    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32).max(sc(ui, 36) as f32).min(track.h as f32) as i32;
     let max_s = (total_h - list.h).max(1);
     let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32) as i32;
     let thumb = Rect::new(track.x, ty, track.w, thumb_h);
     let hot = ui.drag_scroll.is_some() || ui.mouse_in(Rect::new(track.x - sc(ui, 6), track.y, track.w + sc(ui, 12), track.h));
+    p.round(track, track.w / 2, theme::SURFACE, None);
     p.round(thumb, track.w / 2, if hot { theme::MUTED } else { theme::BORDER_HI }, None);
     ui.scrollbar = Some((track, thumb, total_h, list.h, ui.tab_index()));
 }
@@ -432,7 +435,8 @@ pub fn scrollbar(p: &Paint, ui: &mut UiState, list: Rect, total_h: i32, scroll: 
 /// A centered empty-state message with an optional hint below.
 pub fn empty(p: &Paint, ui: &UiState, r: Rect, msg: &str, hint: &str) {
     let lh = sc(ui, 22);
-    let cy = r.y + r.h / 2 - sc(ui, 20);
+    let block_h = if hint.is_empty() { lh } else { lh * 2 + sc(ui, 4) };
+    let cy = r.y + (r.h - block_h) / 2;
     p.text_center(Rect::new(r.x, cy, r.w, lh), msg, p.fonts.title, theme::MUTED);
     if !hint.is_empty() {
         p.text_center(Rect::new(r.x + sc(ui, 20), cy + lh + sc(ui, 4), r.w - sc(ui, 40), lh), hint, p.fonts.small, theme::FAINT);
@@ -484,7 +488,26 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
     if !cur.is_empty() {
         lines.push(cur);
     }
-    let w = lines.iter().map(|l| p.text_width(l, p.fonts.small)).max().unwrap_or(0) + pad * 2 + 2;
+    // A single spaceless word wider than the bubble (a long
+    // path) is hard-broken, and the width never exceeds the
+    // window.
+    let hard_max = (client.w - sc(ui, 8)).max(sc(ui, 80));
+    let mut broken: Vec<String> = Vec::new();
+    for line in lines {
+        let mut rest = line.as_str();
+        while p.text_width(rest, p.fonts.small) > max_w - pad * 2 && !rest.is_empty() {
+            let mut cut = rest.len();
+            while cut > 0 && p.text_width(&rest[..cut], p.fonts.small) > max_w - pad * 2 {
+                cut = rest[..cut].char_indices().last().map(|(i, _)| i).unwrap_or(0);
+            }
+            if cut == 0 { break; }
+            broken.push(rest[..cut].to_string());
+            rest = &rest[cut..];
+        }
+        if !rest.is_empty() { broken.push(rest.to_string()); }
+    }
+    let lines = broken;
+    let w = (lines.iter().map(|l| p.text_width(l, p.fonts.small)).max().unwrap_or(0) + pad * 2 + 2).min(hard_max);
     let h = lines.len() as i32 * lh + pad;
     let mut x = mx + sc(ui, 12);
     let mut y = my + sc(ui, 22);

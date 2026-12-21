@@ -19,7 +19,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
     match prompt {
         Prompt::Confirm(c) => {
             let w = sc(460).min(body.w - sc(40));
-            let h = sc(230);
+            let h = sc(230).min(body.h - sc(20)).max(sc(120));
             let panel = Rect::new(body.x + (body.w - w) / 2, body.y + (body.h - h) / 2, w, h);
             p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
             p.text(Rect::new(panel.x + sc(22), panel.y + sc(18), panel.w - sc(44), sc(24)), "Confirm", p.fonts.title, theme::WARN);
@@ -51,7 +51,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
         }
         Prompt::Text { title, hint, value, act, error } => {
             let w = sc(460).min(body.w - sc(40));
-            let h = sc(200);
+            let h = sc(200).min(body.h - sc(20)).max(sc(120));
             let panel = Rect::new(body.x + (body.w - w) / 2, body.y + (body.h - h) / 2, w, h);
             p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
             p.text(Rect::new(panel.x + sc(22), panel.y + sc(18), panel.w - sc(44), sc(24)), title, p.fonts.title, theme::TEXT);

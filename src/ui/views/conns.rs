@@ -72,7 +72,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let hov = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
         ui.push_ctx(rr, Act::None, Act::ConnMenu(i));
         if hov {
-            p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad, rr.h - sc(4)), sc(7), theme::SURFACE, None);
+            p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad - sc(6), rr.h - sc(4)), sc(7), theme::SURFACE, None);
         }
 
         // App: click to show only this app.
