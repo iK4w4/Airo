@@ -2,15 +2,15 @@
 //! verified disable/enable restart. Nothing else touches NICs.
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Registry::KEY_READ;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows_sys::Win32::System::Registry::KEY_READ;
 
 use super::reg::{self, Val};
 use super::{from_wide, wide};
 
-pub const CLASS_KEY: &str =
-    "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+// Named in core::config, beside the restore-point reader.
+pub const CLASS_KEY: &str = crate::core::config::NIC_CLASS_KEY;
 
 /// Every class instance whose NetCfgInstanceId matches (ghost
 /// duplicates included: they all feed the same driver).
@@ -19,7 +19,10 @@ pub fn class_keys(adapter_guid: &str) -> Vec<String> {
     for sub in reg::subkeys(HKEY_LOCAL_MACHINE, CLASS_KEY) {
         let key = format!("{CLASS_KEY}\\{sub}");
         if let Ok(Some(v)) = reg::read(HKEY_LOCAL_MACHINE, &key, "NetCfgInstanceId") {
-            if v.as_sz().map(|s| s.eq_ignore_ascii_case(adapter_guid)).unwrap_or(false) {
+            if v.as_sz()
+                .map(|s| s.eq_ignore_ascii_case(adapter_guid))
+                .unwrap_or(false)
+            {
                 out.push(key);
             }
         }
@@ -98,7 +101,13 @@ pub fn restart(adapter_guid: &str) -> Result<(), String> {
             params.StateChange = state;
             params.Scope = DICS_FLAG_GLOBAL;
             params.HwProfile = 0;
-            if SetupDiSetClassInstallParamsW(set, &did, &params.ClassInstallHeader, std::mem::size_of::<SP_PROPCHANGE_PARAMS>() as u32) == 0 {
+            if SetupDiSetClassInstallParamsW(
+                set,
+                &did,
+                &params.ClassInstallHeader,
+                std::mem::size_of::<SP_PROPCHANGE_PARAMS>() as u32,
+            ) == 0
+            {
                 return false;
             }
             SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &did) != 0
@@ -115,7 +124,9 @@ pub fn restart(adapter_guid: &str) -> Result<(), String> {
         }
         SetupDiDestroyDeviceInfoList(set);
         if !disabled || !enabled {
-            return Err("adapter restart failed - it may be disabled; restore the tweak to retry".into());
+            return Err(
+                "adapter restart failed - it may be disabled; restore the tweak to retry".into(),
+            );
         }
         Ok(())
     }
@@ -163,7 +174,12 @@ pub fn params(key: &str) -> Vec<Param> {
             .and_then(|v| v.as_sz())
             .unwrap_or_default()
             .to_lowercase();
-        out.push(Param { name, desc, options, ptype });
+        out.push(Param {
+            name,
+            desc,
+            options,
+            ptype,
+        });
     }
     out
 }

@@ -9,41 +9,84 @@ use crate::model::{AppRow, Snapshot};
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{panel_rect, sc as scale_px, Act, UiState};
 use super::super::theme;
 
 pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppRow) {
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let pad = sc(layout::PAD);
-    let w = (body.w - pad * 2).min(sc(760));
-    let x = body.x + (body.w - w) / 2;
-    let h = (body.h - pad * 2).max(sc(240)).min((body.h - sc(8)).max(sc(80)));
-    let panel = Rect::new(x, body.y + pad, w, h);
+    // Clamped inside the body: the old sc(240) floor let the
+    // panel overshoot over the status bar when the work area
+    // capped the window below the scaled minimum. Content
+    // compresses to the panel it gets (see detail_layout).
+    let panel = panel_rect(body, sc(760), (body.h - pad * 2).max(0), pad * 2, pad * 2);
+    let lines_wanted =
+        i32::from(row.scheduled.is_some()) + i32::from(snap.schedule_for(&row.path).is_some());
+    let lay = detail_layout(panel.h, s, lines_wanted);
     p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
     // The panel itself swallows clicks: only a click outside it
     // (on the list behind) closes it.
     ui.push(panel, Act::None);
 
     // Header: name, state, close.
-    let name = if row.name.len() > 4 && row.name[row.name.len() - 4..].eq_ignore_ascii_case(".exe") { &row.name[..row.name.len() - 4] } else { &row.name };
-    p.text(Rect::new(panel.x + sc(20), panel.y + sc(14), panel.w - sc(80), sc(26)), name, p.fonts.title, theme::TEXT);
-    let close = Rect::new(panel.right() - sc(20) - sc(28), panel.y + sc(13), sc(28), sc(28));
+    let name = if row.name.len() > 4 && row.name[row.name.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &row.name[..row.name.len() - 4]
+    } else {
+        &row.name
+    };
+    p.text(
+        Rect::new(panel.x + sc(20), panel.y + sc(14), panel.w - sc(80), sc(26)),
+        name,
+        p.fonts.title,
+        theme::TEXT,
+    );
+    let close = Rect::new(
+        panel.right() - sc(20) - sc(28),
+        panel.y + sc(13),
+        sc(28),
+        sc(28),
+    );
     let ci = ui.next();
-    p.text_center(close, "\u{2715}", p.fonts.text, if ui.hovered(ci) { theme::TEXT } else { theme::MUTED });
+    p.text_center(
+        close,
+        "\u{2715}",
+        p.fonts.text,
+        if ui.hovered(ci) {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        },
+    );
     ui.push(close, Act::AppDetailClose);
     ui.tip("Close");
 
-    let mut y = panel.y + sc(50);
+    let mut y = panel.y + lay.header_h;
 
-    // Six-minute graph.
-    let gh = sc(96);
-    if gh > 0 && panel.h > sc(300) {
+    // Six-minute graph, shrunk or dropped before anything
+    // else when the panel is clamped short.
+    let gh = lay.graph_h;
+    if gh > 0 {
         let gr = Rect::new(panel.x + sc(20), y, panel.w - sc(40), gh);
         p.round(gr, sc(8), theme::BG, Some(theme::BORDER));
-        p.text(Rect::new(gr.x + sc(12), gr.y + sc(8), sc(200), sc(16)), "LAST 6 MINUTES", p.fonts.small, theme::FAINT);
-        graph(p, &row.long_hist, Rect::new(gr.x + sc(12), gr.y + sc(28), gr.w - sc(24), gr.h - sc(40)));
-        y += gh + sc(14);
+        p.text(
+            Rect::new(gr.x + sc(12), gr.y + sc(8), sc(200), sc(16)),
+            "LAST 6 MINUTES",
+            p.fonts.small,
+            theme::FAINT,
+        );
+        graph(
+            p,
+            &row.long_hist,
+            Rect::new(
+                gr.x + sc(12),
+                gr.y + sc(28),
+                gr.w - sc(24),
+                (gr.h - sc(40)).max(0),
+            ),
+        );
+        y += gh + lay.graph_gap;
     }
 
     // Numbers: down, up, session, links.
@@ -51,23 +94,43 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     let (uv, uu) = fmt::rate(row.up);
     let (sv, su) = fmt::bytes(row.session_down + row.session_up);
     let stats = [
-        ("DOWN NOW", format!("{dv} {du}")),
-        ("UP NOW", format!("{uv} {uu}")),
-        ("THIS SESSION", format!("{sv} {su}")),
-        ("OPEN LINKS", row.links.to_string()),
+        (fmt::DETAIL_TILES[0].0, format!("{dv} {du}")),
+        (fmt::DETAIL_TILES[1].0, format!("{uv} {uu}")),
+        (fmt::DETAIL_TILES[2].0, format!("{sv} {su}")),
+        (fmt::DETAIL_TILES[3].0, row.links.to_string()),
     ];
-    let tw = (panel.w - sc(40) - sc(10) * 3) / 4;
+    let tiles = Rect::new(panel.x + sc(20), y, panel.w - sc(40), lay.tile_h);
     for (i, (label, value)) in stats.iter().enumerate() {
-        let tx = panel.x + sc(20) + i as i32 * (tw + sc(10));
-        let r = Rect::new(tx, y, if i == 3 { panel.right() - sc(20) - tx } else { tw }, sc(52));
+        // Equal tiles: leftover pixels spread one per tile
+        // instead of all landing on the last one.
+        let (tx, tw) = layout::bar_slot(tiles, 4, i as i32, sc(10), 0);
+        let r = Rect::new(tx, y, tw, lay.tile_h);
         p.round(r, sc(8), theme::BG, Some(theme::BORDER));
-        p.text(Rect::new(r.x + sc(10), r.y + sc(8), r.w - sc(16), sc(16)), label, p.fonts.small, theme::FAINT);
-        p.text(Rect::new(r.x + sc(10), r.y + sc(26), r.w - sc(16), sc(20)), value, p.fonts.num, theme::TEXT);
+        // Hovering a tile explains it in plain words; the
+        // region takes no clicks and no Tab stop.
+        ui.push(r, Act::None);
+        ui.tip(fmt::DETAIL_TILES[i].1);
+        // Label and value centered as one block in the tile,
+        // not at fixed offsets that sat low at every scale.
+        let (label_y, value_y) = layout::tile_text_tops(lay.tile_h, s);
+        // sc(10) on both sides, not sc(6) at the right.
+        p.text(
+            Rect::new(r.x + sc(10), r.y + label_y, r.w - sc(20), sc(16)),
+            label,
+            p.fonts.small,
+            theme::FAINT,
+        );
+        p.text(
+            Rect::new(r.x + sc(10), r.y + value_y, r.w - sc(20), sc(20)),
+            value,
+            p.fonts.num,
+            theme::TEXT,
+        );
     }
-    y += sc(64);
+    y += lay.tile_h + lay.tile_gap;
 
     // Rules row: Boost / Limit / Block, the same controls as the row.
-    let bh = sc(30);
+    let bh = lay.button_h;
     let rate = chrome::engine_ok(snap);
     let mut bx = panel.x + sc(20);
     if rate {
@@ -76,14 +139,44 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
             let br = Rect::new(bx, y, bw, bh);
             let on = row.mode == mode && !row.blocked;
             let sched = row.scheduled == Some(mode) && row.manual_mode != mode && !row.blocked;
-            chrome::button(p, ui, br, label, Act::Mode(row.path.clone(), mode), if sched { chrome::BtnStyle::OnSched } else if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
-            ui.tip(if sched { "Driven by a schedule. Click sets a manual rule too." } else if on { "Click to remove this rule" } else { "Apply to this app" });
+            chrome::button(
+                p,
+                ui,
+                br,
+                label,
+                Act::Mode(row.path.clone(), mode),
+                if sched {
+                    chrome::BtnStyle::OnSched
+                } else if on {
+                    chrome::BtnStyle::On
+                } else {
+                    chrome::BtnStyle::Ghost
+                },
+            );
+            ui.tip(if sched {
+                "Driven by a schedule. Click sets a manual rule too."
+            } else if on {
+                "Click to remove this rule"
+            } else {
+                "Apply to this app"
+            });
             bx += bw + sc(8);
         }
     }
     let bw = p.text_width("Block", p.fonts.small) + sc(28);
     let br = Rect::new(bx, y, bw, bh);
-    chrome::button(p, ui, br, if row.blocked { "Blocked" } else { "Block" }, Act::Block(row.path.clone()), if row.blocked { chrome::BtnStyle::OnBad } else { chrome::BtnStyle::Ghost });
+    chrome::button(
+        p,
+        ui,
+        br,
+        if row.blocked { "Blocked" } else { "Block" },
+        Act::Block(row.path.clone()),
+        if row.blocked {
+            chrome::BtnStyle::OnBad
+        } else {
+            chrome::BtnStyle::Ghost
+        },
+    );
     ui.tip(if row.blocked && !row.block_live {
         "Block saved, not enforced yet — Airo keeps retrying. Click to allow."
     } else if row.blocked {
@@ -93,52 +186,92 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     });
     bx += bw + sc(8);
     let sw = p.text_width("Schedule\u{2026}", p.fonts.small) + sc(28);
-    chrome::button(p, ui, Rect::new(bx, y, sw, bh), "Schedule\u{2026}", Act::ScheduleEdit(row.path.clone()), chrome::BtnStyle::Ghost);
+    chrome::button(
+        p,
+        ui,
+        Rect::new(bx, y, sw, bh),
+        "Schedule\u{2026}",
+        Act::ScheduleEdit(row.path.clone()),
+        chrome::BtnStyle::Ghost,
+    );
     ui.tip("Limit or Boost this app only during set hours");
     bx += sw + sc(8);
     if rate {
         let (v, u) = crate::core::fmt::rate(row.limit_kb as f64 * 1000.0);
         let label = format!("Rate {v} {u}\u{2026}");
         let rw = p.text_width(&label, p.fonts.small) + sc(28);
-        chrome::button(p, ui, Rect::new(bx, y, rw, bh), &label, Act::AppLimitEdit(row.path.clone()), chrome::BtnStyle::Ghost);
+        chrome::button(
+            p,
+            ui,
+            Rect::new(bx, y, rw, bh),
+            &label,
+            Act::AppLimitEdit(row.path.clone()),
+            chrome::BtnStyle::Ghost,
+        );
         ui.tip("This app's own Limit rate. 0 goes back to the shared toolbar rate.");
     }
-    y += bh + sc(14);
+    y += bh + lay.button_gap;
 
-    // Schedule summary, when one exists.
-    if let Some(sched_mode) = &row.scheduled {
-        let what = if *sched_mode == Mode::Boost { "Boosted" } else { "Limited" };
-        p.text(
-            Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
-            &format!("A schedule is {what} this app right now."),
-            p.fonts.small,
-            theme::ACCENT_SOFT,
-        );
-        y += sc(24);
+    // Schedule summary, when one exists and the clamped
+    // panel still has room for it above the path.
+    let mut lines_left = lay.lines_shown;
+    if lines_left > 0 {
+        if let Some(sched_mode) = &row.scheduled {
+            let what = if *sched_mode == Mode::Boost {
+                "Boosted"
+            } else {
+                "Limited"
+            };
+            p.text(
+                Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
+                &format!("A schedule is {what} this app right now."),
+                p.fonts.small,
+                theme::ACCENT_SOFT,
+            );
+            y += sc(24);
+            lines_left -= 1;
+        }
     }
-    if let Some(sched) = snap.schedule_for(&row.path) {
-        // Schedules run on local time; the countdown must too.
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let (weekday, minute) = crate::core::sched::local_parts(secs, snap.tz_offset_min);
-        let left = crate::core::sched::minutes_left(sched, weekday, minute);
-        let tail = match left {
-            Some(m) if m >= 60 => format!("{}h {}m left", m / 60, m % 60),
-            Some(m) => format!("{m}m left"),
-            None => "not active now".to_string(),
-        };
-        p.text(
-            Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
-            &format!("Schedule: {} {} \u{b7} {}", sched.mode.word(), sched.window_label(), tail),
-            p.fonts.small,
-            theme::MUTED,
-        );
-        y += sc(24);
+    if lines_left > 0 {
+        if let Some(sched) = snap.schedule_for(&row.path) {
+            // Schedules run on local time; the countdown must too.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (weekday, minute) = crate::core::sched::local_parts(secs, snap.tz_offset_min);
+            let left = crate::core::sched::minutes_left(sched, weekday, minute);
+            let tail = match left {
+                Some(m) if m >= 60 => format!("{}h {}m left", m / 60, m % 60),
+                Some(m) => format!("{m}m left"),
+                None => "not active now".to_string(),
+            };
+            p.text(
+                Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
+                &format!(
+                    "Schedule: {} {} \u{b7} {}",
+                    sched.mode.word(),
+                    sched.window_label(),
+                    tail
+                ),
+                p.fonts.small,
+                theme::MUTED,
+            );
+            y += sc(24);
+        }
     }
 
-    // Path, at the bottom, wrapped to the panel.
-    let path_y = panel.bottom() - sc(30);
-    if path_y > y {
-        p.text(Rect::new(panel.x + sc(20), path_y, panel.w - sc(40), sc(20)), &row.path, p.fonts.small, theme::FAINT);
+    // Path, at the bottom, when the layout kept it.
+    if lay.path_shown {
+        let path_y = panel.bottom() - sc(30);
+        if path_y >= y {
+            p.text(
+                Rect::new(panel.x + sc(20), path_y, panel.w - sc(40), sc(20)),
+                &row.path,
+                p.fonts.small,
+                theme::FAINT,
+            );
+        }
     }
 }
 
@@ -169,4 +302,137 @@ fn graph(p: &Paint, hist: &[f32], r: Rect) {
     area.push((pts[0].0, base));
     p.area_aa(&area, theme::DOWN_C, 36);
     p.polyline_aa(&pts, theme::DOWN_C, 1.5);
+}
+
+/// Vertical layout of the detail panel at a given height.
+/// Full size is the old layout; a clamped panel compresses
+/// in order — graph shrinks, then goes, gaps and tiles
+/// shrink, the path and schedule lines yield — so sections
+/// never overlap and the buttons always stay inside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailLayout {
+    header_h: i32,
+    graph_h: i32,
+    graph_gap: i32,
+    tile_h: i32,
+    tile_gap: i32,
+    button_h: i32,
+    button_gap: i32,
+    lines_shown: i32,
+    path_shown: bool,
+}
+
+impl DetailLayout {
+    fn total(&self, s: f32) -> i32 {
+        let graph = if self.graph_h > 0 {
+            self.graph_h + self.graph_gap
+        } else {
+            0
+        };
+        self.header_h
+            + graph
+            + self.tile_h
+            + self.tile_gap
+            + self.button_h
+            + self.button_gap
+            + self.lines_shown * scale_px(24, s)
+            + if self.path_shown { scale_px(30, s) } else { 0 }
+    }
+}
+
+fn detail_layout(panel_h: i32, s: f32, lines_wanted: i32) -> DetailLayout {
+    let sc = |v: i32| scale_px(v, s);
+    let mut lay = DetailLayout {
+        header_h: sc(50),
+        graph_h: if panel_h > sc(300) { sc(96) } else { 0 },
+        graph_gap: sc(14),
+        tile_h: sc(52),
+        tile_gap: sc(12),
+        button_h: sc(30),
+        button_gap: sc(14),
+        lines_shown: lines_wanted.clamp(0, 2),
+        path_shown: true,
+    };
+    // The graph gives first: shrink to sc(48), then drop.
+    if lay.total(s) > panel_h && lay.graph_h > sc(48) {
+        let cut = (lay.total(s) - panel_h).min(lay.graph_h - sc(48));
+        lay.graph_h -= cut;
+    }
+    if lay.total(s) > panel_h {
+        lay.graph_h = 0;
+    }
+    if lay.total(s) > panel_h {
+        lay.tile_gap = sc(6);
+        lay.button_gap = sc(8);
+    }
+    if lay.total(s) > panel_h {
+        lay.tile_h = sc(44);
+    }
+    if lay.total(s) > panel_h {
+        lay.header_h = sc(44);
+    }
+    if lay.total(s) > panel_h {
+        lay.path_shown = false;
+    }
+    while lay.total(s) > panel_h && lay.lines_shown > 0 {
+        lay.lines_shown -= 1;
+    }
+    if lay.total(s) > panel_h {
+        lay.button_h = sc(24);
+        lay.tile_h = sc(38);
+        lay.header_h = sc(42);
+    }
+    // Extreme clamp: tiles, then header and buttons, shrink
+    // to whatever is left rather than painting past the
+    // panel's bottom border.
+    if lay.total(s) > panel_h {
+        let cut = (lay.total(s) - panel_h).min(lay.tile_h);
+        lay.tile_h -= cut;
+        lay.tile_gap = 0;
+    }
+    if lay.total(s) > panel_h {
+        let over = lay.total(s) - panel_h;
+        let cut = over.min(lay.header_h);
+        lay.header_h -= cut;
+        lay.button_h = (lay.button_h - (over - cut)).max(0);
+        lay.button_gap = 0;
+    }
+    lay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_content_fits_every_clamped_panel() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for lines in 0..=2 {
+                for panel_h in (0..=scale_px(640, s)).step_by(7) {
+                    let lay = detail_layout(panel_h, s, lines);
+                    assert!(
+                        lay.total(s) <= panel_h,
+                        "scale {s} lines {lines} panel_h {panel_h}: {lay:?}"
+                    );
+                    assert!(lay.lines_shown <= lines);
+                    assert!(lay.graph_h == 0 || lay.graph_h >= scale_px(48, s));
+                }
+            }
+            // Full size is the old layout exactly.
+            let lay = detail_layout(scale_px(400, s), s, 2);
+            assert_eq!(lay.header_h, scale_px(50, s));
+            assert_eq!(lay.graph_h, scale_px(96, s));
+            assert_eq!(lay.tile_h, scale_px(52, s));
+            assert_eq!(lay.button_h, scale_px(30, s));
+            assert_eq!(lay.lines_shown, 2);
+            assert!(lay.path_shown);
+            // Just over sc(300) with both schedule lines the
+            // graph shrinks instead of the lines painting
+            // over the path, as they used to.
+            let lay = detail_layout(scale_px(310, s), s, 2);
+            assert!(lay.total(s) <= scale_px(310, s), "scale {s}");
+            assert_eq!(lay.lines_shown, 2, "scale {s}");
+            assert!(lay.path_shown, "scale {s}");
+        }
+    }
 }

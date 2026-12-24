@@ -8,17 +8,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::{App, Cmd, GuardInput};
-use crate::core::rate::RateMeter;
+use crate::core::loss::LossWatch;
+use crate::core::rate::{
+    baseline_step, jitter_step, ping_average_step, probe_gap_is_stale, probe_loss_pct, samples_due,
+    RateHist, RateMeter, LOSS_WINDOW_SECS,
+};
 use crate::core::settings::Mode;
-use crate::core::{diag, game, guard, sched, shape, usage};
-use crate::model::{AppRow, ConnRow, EngineState, Grade, Snapshot, TweakId, TweakPhase, LONG_HIST_LEN};
+use crate::core::{attrib, diag, game, guard, sched, shape, usage};
+use crate::model::{
+    AppRow, ConnRow, EngineState, Grade, Snapshot, TweakId, TweakPhase, LONG_HIST_LEN,
+};
 use crate::sys::{icmp, proc, tables};
 
 struct AppState {
-    /// pid -> (path, name) for every pid that has carried
-    /// traffic, kept while the process lives. Traffic that
-    /// arrives after a process exits is still charged to its app.
-    pid_paths: HashMap<u32, (String, String)>,
+    /// pid -> (create time, path, name) for every pid that has
+    /// carried traffic, kept while the process lives. The
+    /// create time is half the identity: traffic that arrives
+    /// after a process exits is still charged to its app, and
+    /// a recycled pid is never charged to its new owner.
+    pid_paths: HashMap<u32, (u64, String, String)>,
     /// path -> rate meters + session totals.
     paths: HashMap<String, PathAgg>,
     proc_cache: proc::ProcCache,
@@ -28,6 +36,16 @@ struct AppState {
     /// republish costs a pointer copy).
     conns: Arc<Vec<ConnRow>>,
     lost_events: bool,
+    loss_watch: LossWatch,
+    /// Same watch for the host-name session's pool; its
+    /// warning half is unused (diagnostics carry the
+    /// dropped counts), only the growth ask matters.
+    names_watch: LossWatch,
+    /// Monotonic second of the last ETW loss poll; the
+    /// cadence is time-based (core::loss::poll_due), so
+    /// hiding to the tray cannot stretch it.
+    last_loss_poll: Option<f64>,
+    started: Instant,
     /// The last foreground app that was not Airo itself.
     last_fg: Option<String>,
     /// Per-path open-link counts from the last scan.
@@ -48,6 +66,12 @@ struct AppState {
     /// Last drift check, refreshed slowly: it takes the state lock.
     drift: Vec<String>,
     last_drift: Instant,
+    /// Last history-sample boundary (500 ms grid).
+    last_hist: Instant,
+    /// When the counters were last drained: a newly seen
+    /// app's meters start here at zero, so the bytes that
+    /// made it appear form its first measured interval.
+    last_drain: Instant,
 }
 
 struct PathAgg {
@@ -61,28 +85,75 @@ struct PathAgg {
     name: String,
     /// Last tick the app had a live process or moved a byte.
     last_active: Instant,
-    /// Recent total-rate samples for the row sparkline, oldest first.
-    hist: VecDeque<f32>,
-    /// Six minutes of the same, for the app detail view.
-    long_hist: VecDeque<f32>,
+    /// Six minutes of total-rate samples, oldest first; the
+    /// sparkline is its tail, so one deque serves both views.
+    long_hist: RateHist,
 }
 
-use crate::model::HIST_LEN;
-
 impl PathAgg {
-    fn new(name: String) -> Self {
+    fn new(name: String, since: Instant) -> Self {
         Self {
-            down: RateMeter::default(),
-            up: RateMeter::default(),
+            down: RateMeter::born(since),
+            up: RateMeter::born(since),
             session_down: 0,
             session_up: 0,
             pids: Vec::new(),
             name,
             last_active: Instant::now(),
-            hist: VecDeque::with_capacity(HIST_LEN),
-            long_hist: VecDeque::with_capacity(LONG_HIST_LEN),
+            long_hist: RateHist::new(LONG_HIST_LEN),
         }
     }
+}
+
+/// Most per-app aggregates kept for a session. Each carries
+/// a 720-sample history, and every app that ever moved a
+/// byte used to keep one until Airo closed: a long session
+/// (or a churn of short-lived processes) grew the list —
+/// and the icon cache that follows it — without bound.
+/// 1024 is far past any real app list; past it, the
+/// least-recently-active unruled, idle apps go first.
+const MAX_PATH_AGGS: usize = 1024;
+
+/// Bound the aggregate table to `cap`, evicting the
+/// least-recently-active apps that have no saved rule, no
+/// live process, no open link and zero current rate. Ruled
+/// and active apps are never evicted, so a table of only
+/// those stays over the cap rather than losing a rule's
+/// row or a running app's totals. An evicted app that moves
+/// bytes again simply starts a fresh aggregate (its daily
+/// usage history is kept separately and is untouched).
+/// Returns how many were evicted.
+fn bound_paths(
+    paths: &mut HashMap<String, PathAgg>,
+    ruled: &HashSet<&String>,
+    links: &HashMap<String, usize>,
+    cap: usize,
+) -> usize {
+    if paths.len() <= cap {
+        return 0;
+    }
+    let excess = paths.len() - cap;
+    let mut idle: Vec<(Instant, String)> = paths
+        .iter()
+        .filter(|(path, agg)| {
+            !ruled.contains(*path)
+                && agg.pids.is_empty()
+                && links.get(*path).copied().unwrap_or(0) == 0
+                && agg.down.value() == 0.0
+                && agg.up.value() == 0.0
+        })
+        .map(|(path, agg)| (agg.last_active, path.clone()))
+        .collect();
+    // Least-recently-active first; path breaks ties so the
+    // choice is deterministic.
+    idle.sort();
+    let mut evicted = 0;
+    for (_, path) in idle.into_iter().take(excess) {
+        if paths.remove(&path).is_some() {
+            evicted += 1;
+        }
+    }
+    evicted
 }
 
 type ConnKey = (u32, u8, [u8; 16], u16, [u8; 16], u16);
@@ -102,6 +173,13 @@ pub fn sampler(app: Arc<App>) {
         conn_seen: HashMap::new(),
         conns: Arc::new(Vec::new()),
         lost_events: false,
+        loss_watch: LossWatch::default(),
+        names_watch: LossWatch::with_pool(
+            crate::core::loss::NAMES_START_BUFFERS,
+            crate::core::loss::NAMES_MAX_BUFFERS,
+        ),
+        last_loss_poll: None,
+        started: Instant::now(),
         last_fg: None,
         links: HashMap::new(),
         socket_pids: HashSet::new(),
@@ -114,6 +192,8 @@ pub fn sampler(app: Arc<App>) {
         last_usage_save: Instant::now(),
         drift: Vec::new(),
         last_drift: Instant::now() - Duration::from_secs(10),
+        last_hist: Instant::now() - Duration::from_millis(500),
+        last_drain: Instant::now(),
     };
     let mut tick = 0u64;
     loop {
@@ -146,19 +226,51 @@ pub fn sampler(app: Arc<App>) {
                 let day = usage::local_day(unix_now(), tz_offset_min);
                 crate::sys::lock(&app.usage).add_wire(day, wi, wo);
             }
-            let known = st.pid_paths.get(&pid).cloned();
-            let (path, name) = match st.proc_cache.get(pid) {
-                Some(id) => {
-                    st.pid_paths.insert(pid, (id.path.clone(), id.name.clone()));
+            // Borrow the record to decide; cloning it up front
+            // copied path and name per pid per tick even when
+            // the live process made the record irrelevant, and
+            // re-inserting it copied them again over themselves.
+            let current = st.proc_cache.get(pid);
+            let verdict = attrib::charge(
+                st.pid_paths.get(&pid).map(|(c, p, _)| (*c, p.as_str())),
+                current.as_ref().map(|id| (id.created, id.path.as_str())),
+            );
+            let (path, name) = match verdict {
+                attrib::Charge::Current => {
+                    let id = current.expect("charge Current implies a process");
+                    attrib::record_pid(&mut st.pid_paths, pid, id.created, &id.path, &id.name);
                     (id.path, id.name)
                 }
-                None => match known {
-                    Some(k) => k, // exited: still its app's bytes
-                    None => continue,
-                },
+                attrib::Charge::Known => {
+                    let (_, path, name) = st
+                        .pid_paths
+                        .get(&pid)
+                        .expect("charge Known implies a record");
+                    (path.clone(), name.clone()) // exited: still its app's bytes
+                }
+                attrib::Charge::Ambiguous => {
+                    // The pid changed hands mid-interval; the
+                    // wire totals above already count these
+                    // bytes, but no app can honestly claim
+                    // them. Track the new owner from here on.
+                    let id = current.expect("charge Ambiguous implies a process");
+                    attrib::record_pid(&mut st.pid_paths, pid, id.created, &id.path, &id.name);
+                    continue;
+                }
+                attrib::Charge::Unknown => continue,
             };
-            let agg = st.paths.entry(path.clone()).or_insert_with(|| PathAgg::new(name.clone()));
-            agg.name = name.clone();
+            // entry(path.clone()) allocated the key on every
+            // drain even when the app was already tracked, and
+            // the name was re-cloned over itself; both happen
+            // per pid per tick, so only pay on a real change.
+            if !st.paths.contains_key(&path) {
+                st.paths
+                    .insert(path.clone(), PathAgg::new(name.clone(), st.last_drain));
+            }
+            let agg = st.paths.get_mut(&path).expect("just ensured present");
+            if agg.name != name {
+                agg.name = name.clone();
+            }
             agg.session_down += wi.max(ti);
             agg.session_up += wo.max(to);
             agg.last_active = now;
@@ -170,9 +282,11 @@ pub fn sampler(app: Arc<App>) {
             let mut u = crate::sys::lock(&app.usage);
             u.add(day, &path, &name, wi.max(ti), wo.max(to));
         }
+        st.last_drain = now;
         let total_down = st.wire_down.feed(now, st.session_wire.0);
         let total_up = st.wire_up.feed(now, st.session_wire.1);
-        app.load_bps.store((total_down + total_up).to_bits(), Ordering::Relaxed);
+        app.load_bps
+            .store((total_down + total_up).to_bits(), Ordering::Relaxed);
 
         // 2. Live processes per app. A pid leaves once the
         // process is gone (the cache re-verifies every 10 s).
@@ -183,9 +297,15 @@ pub fn sampler(app: Arc<App>) {
                     st.pid_paths.remove(&pid);
                 }
                 Some(id) => {
-                    // A reused pid belongs to its new process.
-                    if st.pid_paths.get(&pid).map(|(p, _)| p != &id.path).unwrap_or(false) {
-                        st.pid_paths.insert(pid, (id.path, id.name));
+                    // A reused pid belongs to its new process,
+                    // even when the same app restarted on it.
+                    if st
+                        .pid_paths
+                        .get(&pid)
+                        .map(|(c, p, _)| *c != id.created || p != &id.path)
+                        .unwrap_or(false)
+                    {
+                        st.pid_paths.insert(pid, (id.created, id.path, id.name));
                     }
                 }
             }
@@ -193,7 +313,7 @@ pub fn sampler(app: Arc<App>) {
         for agg in st.paths.values_mut() {
             agg.pids.clear();
         }
-        for (&pid, (path, _)) in &st.pid_paths {
+        for (&pid, (_, path, _)) in &st.pid_paths {
             if let Some(agg) = st.paths.get_mut(path) {
                 agg.pids.push(pid);
             }
@@ -201,6 +321,19 @@ pub fn sampler(app: Arc<App>) {
         // Every meter is fed every tick, so an app that went
         // quiet or exited decays to zero instead of freezing at
         // its last speed.
+        // History is one sample per 500 ms of real time. A
+        // hidden 2 s tick owes four samples, not one, or the
+        // graphs silently stretch. The boundary advances by
+        // whole steps so the remainder is never lost; after a
+        // long sleep the cap ages old samples out instead of
+        // replaying hours.
+        let due = samples_due(now.duration_since(st.last_hist).as_secs_f64()).min(LONG_HIST_LEN);
+        if due > 0 {
+            st.last_hist += Duration::from_millis(500 * due as u64);
+            if now.duration_since(st.last_hist) >= Duration::from_secs(1) {
+                st.last_hist = now;
+            }
+        }
         for agg in st.paths.values_mut() {
             agg.pids.sort_unstable();
             if !agg.pids.is_empty() {
@@ -209,31 +342,31 @@ pub fn sampler(app: Arc<App>) {
             agg.down.feed(now, agg.session_down);
             agg.up.feed(now, agg.session_up);
             let total = (agg.down.value() + agg.up.value()) as f32;
-            agg.hist.push_back(total);
-            while agg.hist.len() > HIST_LEN {
-                agg.hist.pop_front();
-            }
-            agg.long_hist.push_back(total);
-            while agg.long_hist.len() > LONG_HIST_LEN {
-                agg.long_hist.pop_front();
-            }
+            agg.long_hist.push_ramp(total, due);
         }
         // Session totals are cumulative for the whole run: an
         // app that moved bytes keeps its aggregate (and its
         // total) even after it exits. Only silent, zero-byte
-        // entries age out.
-        st.paths.retain(|_, a| a.session_down + a.session_up > 0 || a.last_active.elapsed() < Duration::from_secs(60));
+        // entries age out here; the table as a whole is
+        // bounded below, once the ruled set is known.
+        st.paths.retain(|_, a| {
+            a.session_down + a.session_up > 0 || a.last_active.elapsed() < Duration::from_secs(60)
+        });
         if tick.is_multiple_of(20) {
             let mut live: HashSet<u32> = st.pid_paths.keys().copied().collect();
             live.extend(st.socket_pids.iter().copied());
             st.proc_cache.prune(&live);
         }
 
-        // 3. Adapters every 5 s.
+        // 3. Adapters every 5 s. A failed read keeps the
+        // previous address class: publishing the empty class
+        // a failure used to produce classified every physical
+        // address as tunnel traffic until the next scan.
         if st.last_adapters.elapsed() >= Duration::from_secs(5) {
             st.last_adapters = Instant::now();
-            let adapters = tables::adapters();
-            app.traffic.set_class(tables::ip_class(&adapters));
+            if let Some(adapters) = tables::adapters_checked() {
+                app.traffic.set_class(tables::ip_class(&adapters));
+            }
         }
 
         // 4. Connections + engine port fallback every 2 s.
@@ -244,68 +377,106 @@ pub fn sampler(app: Arc<App>) {
             st.last_conns = Instant::now();
             let mut conns: Vec<ConnRow> = Vec::new();
             let mut links: HashMap<String, usize> = HashMap::new();
-            let socks = tables::sockets();
-            let mut portmap: HashMap<crate::sys::engine::SockKey, crate::sys::engine::AppKey> = HashMap::new();
-            let mut interned: HashMap<String, crate::sys::engine::AppKey> = HashMap::new();
-            let mut seen_now: HashSet<ConnKey> = HashSet::new();
-            let mut socket_pids: HashSet<u32> = HashSet::new();
-            for s in &socks {
-                let id = match st.proc_cache.get(s.pid) {
-                    Some(i) => i,
-                    None => continue,
-                };
-                socket_pids.insert(s.pid);
-                *links.entry(id.path.clone()).or_insert(0) += 1;
-                let key = (s.proto, s.v6, s.local, s.lport);
-                let app_key = interned.entry(id.path.clone()).or_insert_with(|| Arc::from(id.path.as_str())).clone();
-                portmap.entry(key).or_insert(app_key);
-                if s.proto == 17 && s.rport == 0 {
-                    // Unconnected UDP sockets have no remote end;
-                    // they are not conversations. (They still
-                    // count as a link and attribute engine traffic.)
-                    continue;
+            // A failed socket-table read keeps the previous
+            // scan whole — port map, connections, links.
+            // Publishing the empty map a failure used to
+            // produce wiped engine attribution for a cycle:
+            // capped and blocked apps passed unshaped until
+            // the next scan landed.
+            if let Some(socks) = tables::sockets_checked() {
+                let mut portmap: HashMap<
+                    crate::sys::engine::SockKey,
+                    Option<crate::sys::engine::AppKey>,
+                > = HashMap::new();
+                let mut interned: HashMap<String, crate::sys::engine::AppKey> = HashMap::new();
+                let mut seen_now: HashSet<ConnKey> = HashSet::new();
+                let mut socket_pids: HashSet<u32> = HashSet::new();
+                for s in &socks {
+                    // A TIME_WAIT row is kernel state left after
+                    // the socket closed, reported with pid 0
+                    // because it belongs to nobody. Treating it
+                    // as an unidentified live socket poisoned its
+                    // exact address:port for the minutes it
+                    // lingers, so a live connection reusing that
+                    // local port (or a wildcard claim on it)
+                    // attributed to neither app. It claims
+                    // nothing; a live endpoint whose owner is
+                    // merely unavailable still poisons below.
+                    if attrib::socket_claim(s.proto, s.state, s.pid)
+                        == attrib::SocketClaim::Ownerless
+                    {
+                        continue;
+                    }
+                    let id = match st.proc_cache.get(s.pid) {
+                        Some(i) => i,
+                        None => {
+                            // The socket is real even when its owner
+                            // cannot be named. Skipping it left the
+                            // exact key absent, so lookup fell through
+                            // to another app's wildcard claim on the
+                            // same port and shaped this app's packets
+                            // by that app's rule.
+                            attrib::claim_unresolved_port(
+                                &mut portmap,
+                                (s.proto, s.v6, s.local, s.lport),
+                            );
+                            continue;
+                        }
+                    };
+                    socket_pids.insert(s.pid);
+                    *links.entry(id.path.clone()).or_insert(0) += 1;
+                    let key = (s.proto, s.v6, s.local, s.lport);
+                    let app_key = interned
+                        .entry(id.path.clone())
+                        .or_insert_with(|| Arc::from(id.path.as_str()))
+                        .clone();
+                    // Two apps can share one local address:port
+                    // (SO_REUSEADDR); first-listed must not win
+                    // the whole port.
+                    attrib::claim_port(&mut portmap, key, app_key);
+                    if s.proto == 17 && s.rport == 0 {
+                        // Unconnected UDP sockets have no remote end;
+                        // they are not conversations. (They still
+                        // count as a link and attribute engine traffic.)
+                        continue;
+                    }
+                    if s.proto == 6 && (s.state == 2 || s.rport == 0) {
+                        continue; // listeners are not conversations
+                    }
+                    let ck: ConnKey = (s.pid, s.proto, s.local, s.lport, s.remote, s.rport);
+                    seen_now.insert(ck);
+                    let first = *st.conn_seen.entry(ck).or_insert(now);
+                    let ip = tables::ip_str(s.v6, &s.remote);
+                    conns.push(ConnRow {
+                        path: id.path.clone(),
+                        app: id.name.clone(),
+                        proto: if s.proto == 6 { "TCP" } else { "UDP" },
+                        state: if s.proto == 6 { tcp_state(s.state) } else { "" },
+                        remote_name: app.names.lookup(&id.path, &ip),
+                        remote_ip: ip,
+                        remote_port: s.rport,
+                        age_secs: first.elapsed().as_secs(),
+                    });
                 }
-                if s.proto == 6 && (s.state == 2 || s.rport == 0) {
-                    continue; // listeners are not conversations
-                }
-                let ck: ConnKey = (s.pid, s.proto, s.local, s.lport, s.remote, s.rport);
-                seen_now.insert(ck);
-                let first = *st.conn_seen.entry(ck).or_insert(now);
-                let ip = tables::ip_str(s.v6, &s.remote);
-                conns.push(ConnRow {
-                    path: id.path.clone(),
-                    app: id.name.clone(),
-                    proto: if s.proto == 6 { "TCP" } else { "UDP" },
-                    state: if s.proto == 6 { tcp_state(s.state) } else { "" },
-                    remote_name: app.names.lookup(&id.path, &ip),
-                    remote_ip: ip,
-                    remote_port: s.rport,
-                    age_secs: first.elapsed().as_secs(),
+                st.conn_seen.retain(|k, _| seen_now.contains(k));
+                conns.sort_by(|a, b| {
+                    crate::core::fmt::cmp_lower(&a.app, &b.app)
+                        .then(b.age_secs.cmp(&a.age_secs))
+                        .then(a.remote_ip.cmp(&b.remote_ip))
+                        .then(a.remote_port.cmp(&b.remote_port))
                 });
+                let conns = crate::model::cap_fair(conns, 1000, |c| &c.path);
+                app.engine.publish_ports(Arc::new(portmap));
+                st.conns = Arc::new(conns);
+                st.links = links;
+                st.socket_pids = socket_pids;
             }
-            st.conn_seen.retain(|k, _| seen_now.contains(k));
-            conns.sort_by(|a, b| {
-                a.app
-                    .to_lowercase()
-                    .cmp(&b.app.to_lowercase())
-                    .then(b.age_secs.cmp(&a.age_secs))
-                    .then(a.remote_ip.cmp(&b.remote_ip))
-                    .then(a.remote_port.cmp(&b.remote_port))
-            });
-            conns.truncate(1000);
-            let mut p = crate::sys::lock(&app.engine.ports);
-            p.0 += 1;
-            p.1 = Arc::new(portmap);
-            drop(p);
-            st.conns = Arc::new(conns);
-            st.links = links;
-            st.socket_pids = socket_pids;
         }
 
         // 5. Rules and focus. Schedules lay over the manual rules
         // for this local minute, so what the rows show and what
         // the engine runs are the same effective set.
-        let rules = crate::sys::lock(&app.state).clone();
+        let rules = crate::sys::lock(&app.state).tick_rules();
         let engine_state = crate::sys::lock(&app.engine.state).clone();
         let engine_ok = !matches!(engine_state, EngineState::Unavailable(_));
         if !engine_ok && !st.engine_down_sent {
@@ -324,7 +495,13 @@ pub fn sampler(app: Arc<App>) {
                     .paths
                     .get(&sc.path)
                     .map(|a| a.name.clone())
-                    .unwrap_or_else(|| sc.path.rsplit(['\\', '/']).next().unwrap_or(&sc.path).to_string());
+                    .unwrap_or_else(|| {
+                        sc.path
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or(&sc.path)
+                            .to_string()
+                    });
                 sched_active.push((name, sc.mode));
             }
         }
@@ -346,9 +523,23 @@ pub fn sampler(app: Arc<App>) {
             }
         }
 
+        // Apps with a saved rule stay listed even while they
+        // are not running, so a blocked app can always be
+        // unblocked (it used to vanish a minute after it went
+        // quiet, and only "Remove all rules" could free it).
+        // The set is built before the rows so the aggregate
+        // bound can spare every ruled app.
+        let ruled: HashSet<&String> = rules
+            .modes
+            .keys()
+            .chain(rules.blocked.keys())
+            .chain(rules.schedules.iter().map(|s| &s.path))
+            .chain(rules.limits.keys())
+            .collect();
+        bound_paths(&mut st.paths, &ruled, &st.links, MAX_PATH_AGGS);
         let unenforced = crate::sys::lock(&app.unenforced_blocks).clone();
         let mut apps: Vec<AppRow> = Vec::with_capacity(st.paths.len());
-        for (path, agg) in &st.paths {
+        for (path, agg) in &mut st.paths {
             apps.push(AppRow {
                 path: path.clone(),
                 name: agg.name.clone(),
@@ -361,46 +552,42 @@ pub fn sampler(app: Arc<App>) {
                 blocked: rules.blocked.contains_key(path),
                 block_live: !unenforced.contains(path),
                 manual_mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
-                limit_kb: rules.limits.get(path).copied().unwrap_or(rules.settings.limit_kb),
+                limit_kb: rules
+                    .limits
+                    .get(path)
+                    .copied()
+                    .unwrap_or(rules.settings.limit_kb),
                 running: !agg.pids.is_empty(),
                 focus_share: None,
-                hist: agg.hist.iter().copied().collect(),
-                long_hist: agg.long_hist.iter().copied().collect(),
+                long_hist: agg.long_hist.snapshot(),
                 scheduled: sched::firing(&rules.schedules, path, weekday, minute).map(|s| s.mode),
             });
         }
 
-        // Apps with a saved rule stay listed even while they are
-        // not running, so a blocked app can always be unblocked
-        // (it used to vanish a minute after it went quiet, and
-        // only "Remove all rules" could free it).
-        let ruled: HashSet<&String> = rules
-            .modes
-            .keys()
-            .chain(rules.blocked.keys())
-            .chain(rules.schedules.iter().map(|s| &s.path))
-            .chain(rules.limits.keys())
-            .collect();
-        for path in ruled {
-            if !st.paths.contains_key(path) {
+        for path in &ruled {
+            if !st.paths.contains_key(*path) {
                 apps.push(AppRow {
-                    path: path.clone(),
+                    path: (*path).clone(),
                     name: path.rsplit(['\\', '/']).next().unwrap_or(path).to_string(),
                     down: 0.0,
                     up: 0.0,
                     session_down: 0,
                     session_up: 0,
                     links: 0,
-                    mode: eff_modes.get(path).copied().unwrap_or(Mode::Free),
-                    blocked: rules.blocked.contains_key(path),
-                block_live: !unenforced.contains(path),
-                manual_mode: rules.modes.get(path).copied().unwrap_or(Mode::Free),
-                limit_kb: rules.limits.get(path).copied().unwrap_or(rules.settings.limit_kb),
+                    mode: eff_modes.get(*path).copied().unwrap_or(Mode::Free),
+                    blocked: rules.blocked.contains_key(*path),
+                    block_live: !unenforced.contains(*path),
+                    manual_mode: rules.modes.get(*path).copied().unwrap_or(Mode::Free),
+                    limit_kb: rules
+                        .limits
+                        .get(*path)
+                        .copied()
+                        .unwrap_or(rules.settings.limit_kb),
                     running: false,
                     focus_share: None,
-                    hist: Vec::new(),
-                    long_hist: Vec::new(),
-                    scheduled: sched::firing(&rules.schedules, path, weekday, minute).map(|s| s.mode),
+                    long_hist: Arc::default(),
+                    scheduled: sched::firing(&rules.schedules, path, weekday, minute)
+                        .map(|s| s.mode),
                 });
             }
         }
@@ -417,7 +604,11 @@ pub fn sampler(app: Arc<App>) {
         // every second). The engine retries with backoff on its
         // own; the UI says "paused" while it cannot run.
         if rules.settings.focus {
-            let boosted: Vec<String> = apps.iter().filter(|a| a.mode == Mode::Boost).map(|a| a.path.clone()).collect();
+            let boosted: Vec<String> = apps
+                .iter()
+                .filter(|a| a.mode == Mode::Boost)
+                .map(|a| a.path.clone())
+                .collect();
             let protected: Vec<String> = if !boosted.is_empty() {
                 boosted
             } else {
@@ -445,33 +636,21 @@ pub fn sampler(app: Arc<App>) {
             // Quantized to 5% steps: raw shares move every tick,
             // and every move republishes the policy and rebuilds
             // the engine's rule map for a difference nobody can
-            // feel.
-            let step = (budget / 20).max(1000);
-            // Quantize in whole steps with the sum kept exact:
-            // rounding each share up on its own handed every
-            // background app at least 5%, so 30 apps shared
-            // 150% of the budget. Largest remainder keeps the
-            // total at the budget while staying in steps.
+            // feel. The step shrinks when there are more apps
+            // than steps, so no background app quantizes to a
+            // zero share and slips out of Focus uncapped.
             let raw = shape::split_budget(&demands, budget);
-            let units_total = (budget / step).max(1);
-            let mut units: Vec<u64> = raw.iter().map(|v| v / step).collect();
-            let mut rem: Vec<(u64, usize)> = raw.iter().enumerate().map(|(i, v)| (v % step, i)).collect();
-            rem.sort_by_key(|r| std::cmp::Reverse(r.0));
-            let mut left = units_total.saturating_sub(units.iter().sum::<u64>());
-            for &(_, i) in &rem {
-                if left == 0 {
-                    break;
-                }
-                units[i] += 1;
-                left -= 1;
-            }
-            let shares: Vec<u64> = units.into_iter().map(|u| u * step).collect();
+            let shares = shape::quantize_shares(&raw, budget);
             for (a, share) in bg.iter().zip(shares) {
                 caps_extra.push((a.path.clone(), share));
             }
             // Publish for the Guard.
             let load: f64 = bg.iter().map(|a| a.down + a.up).sum();
-            *crate::sys::lock(&app.guard_input) = GuardInput { focus_on: true, budget_bps: budget, load_bps: load };
+            *crate::sys::lock(&app.guard_input) = GuardInput {
+                focus_on: true,
+                budget_bps: budget,
+                load_bps: load,
+            };
             for a in &mut apps {
                 if let Some((_, c)) = caps_extra.iter().find(|(p, _)| *p == a.path) {
                     a.focus_share = Some(*c);
@@ -481,7 +660,13 @@ pub fn sampler(app: Arc<App>) {
             *crate::sys::lock(&app.guard_input) = GuardInput::default();
         }
         let blocked_all: Vec<String> = rules.blocked.keys().cloned().collect();
-        let policy = crate::core::policy::build_modes(&eff_modes, &rules, &caps_extra, &blocked_all);
+        let policy = crate::core::policy::build_modes(
+            &eff_modes,
+            &rules.limits,
+            rules.settings.limit_kb,
+            &caps_extra,
+            &blocked_all,
+        );
         let cur = crate::sys::lock(&app.engine.policy).clone();
         if policy != cur {
             app.engine.publish(policy.clone());
@@ -494,7 +679,16 @@ pub fn sampler(app: Arc<App>) {
             st.last_drift = Instant::now();
             let applied = crate::sys::lock(&app.engine.applied).clone();
             st.drift = match &applied {
-                Some(live) => diag::drift(&eff_modes, &blocked_all, &caps_extra, live, engine_ok && matches!(engine_state, EngineState::Running)),
+                Some(live) => diag::drift(
+                    &eff_modes,
+                    &blocked_all,
+                    // The desired caps as built for the engine,
+                    // amounts included: Focus shares alone would
+                    // leave a stale manual Limit rate unchecked.
+                    &policy.caps,
+                    live,
+                    engine_ok && matches!(engine_state, EngineState::Running),
+                ),
                 None => Vec::new(),
             };
         }
@@ -504,7 +698,9 @@ pub fn sampler(app: Arc<App>) {
         // for seconds.
         if tick.is_multiple_of(4) {
             let tweak_rows = crate::sys::lock(&app.tweak_rows).clone();
-            let on = tweak_rows.iter().any(|r| r.id == TweakId::AppPriority && r.phase == TweakPhase::On);
+            let on = tweak_rows
+                .iter()
+                .any(|r| r.id == TweakId::AppPriority && r.phase == TweakPhase::On);
             let mut boosted: Vec<(u32, u64)> = Vec::new();
             for a in &apps {
                 if a.mode == Mode::Boost {
@@ -529,12 +725,18 @@ pub fn sampler(app: Arc<App>) {
         {
             let missing: Vec<String> = {
                 let cache = crate::sys::lock(&app.icons);
-                apps.iter().filter(|a| !cache.contains_key(&a.path)).map(|a| a.path.clone()).collect()
+                apps.iter()
+                    .filter(|a| !cache.contains_key(&a.path))
+                    .map(|a| a.path.clone())
+                    .collect()
             };
-            let fresh: Vec<(String, usize)> = missing.into_iter().map(|p| {
-                let h = proc::extract_icon(&p) as usize;
-                (p, h)
-            }).collect();
+            let fresh: Vec<(String, usize)> = missing
+                .into_iter()
+                .map(|p| {
+                    let h = proc::extract_icon(&p) as usize;
+                    (p, h)
+                })
+                .collect();
             let mut cache = crate::sys::lock(&app.icons);
             for (p, h) in fresh {
                 if let Some(old) = cache.insert(p, h) {
@@ -563,20 +765,51 @@ pub fn sampler(app: Arc<App>) {
             u.trim(today);
             let text = usage::serialize(&u);
             drop(u);
-            if let Err(e) = app.store.write("airo-usage.txt", &text) {
+            if let Err(e) = crate::sys::persist::save_usage(&app.store, &text) {
                 app.store.log_line(&format!("usage save failed: {e}"));
             }
         }
 
         // 8. Publish the snapshot: built off-lock, then swapped in
         // as one Arc, so readers clone a pointer, not the data.
-        if tick.is_multiple_of(10) || tick == 1 {
-            st.lost_events = app.traffic.events_lost() > 0;
+        let loss_now = st.started.elapsed().as_secs_f64();
+        if crate::core::loss::poll_due(st.last_loss_poll, loss_now) {
+            st.last_loss_poll = Some(loss_now);
+            // The ETW loss counters are cumulative for the
+            // session; warn on recent increases only, or one
+            // bad moment banners the window forever.
+            let now = loss_now;
+            let (warn, grow) = st.loss_watch.observe(now, app.traffic.loss());
+            st.lost_events = warn;
+            // Loss still climbing: raise the pool ceiling so
+            // the next burst has somewhere to go, instead of
+            // only warning about the last one.
+            if let Some(max) = grow {
+                if !app.traffic.grow_pool(max) {
+                    st.loss_watch.grow_failed();
+                }
+            }
+            // The host-name session drops lookups the same
+            // way under a burst; grow its pool too instead
+            // of only reporting the loss in diagnostics.
+            let (_, grow) = st.names_watch.observe(now, app.names.reading());
+            if let Some(max) = grow {
+                if !app.names.grow_pool(max) {
+                    st.names_watch.grow_failed();
+                }
+            }
         }
         let (today_bytes, month_bytes) = {
             let u = crate::sys::lock(&app.usage);
             let today = usage::local_day(unix_now(), tz_offset_min);
-            (u.days.iter().find(|d| d.day == today).map(|d| d.total()).unwrap_or(0), u.month_total(today))
+            (
+                u.days
+                    .iter()
+                    .find(|d| d.day == today)
+                    .map(|d| d.total())
+                    .unwrap_or(0),
+                u.month_total(today),
+            )
         };
         let snap = Snapshot {
             seq: tick,
@@ -599,10 +832,10 @@ pub fn sampler(app: Arc<App>) {
             drift: st.drift.clone(),
             today_bytes,
             month_bytes,
-            profiles: rules.profiles.iter().map(|p| p.name.clone()).collect(),
+            profiles: rules.profile_names,
             active_profile: rules.settings.profile.clone(),
             schedules_active: sched_active,
-            schedules: rules.schedules.clone(),
+            schedules: rules.schedules,
             autoboost: rules.settings.autoboost,
             tz_offset_min,
             budget_mb: rules.settings.budget_mb,
@@ -610,7 +843,11 @@ pub fn sampler(app: Arc<App>) {
         *crate::sys::lock(&app.snap) = Arc::new(snap);
 
         let elapsed = t0.elapsed();
-        let period = if visible { Duration::from_millis(500) } else { Duration::from_secs(2) };
+        let period = if visible {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
         if elapsed < period {
             std::thread::sleep(period - elapsed);
         }
@@ -651,7 +888,11 @@ fn tcp_state(s: u32) -> &'static str {
 /// The app the user is in. Airo itself never counts: while you
 /// look at Airo, Focus keeps protecting the app you came from
 /// (it used to protect Airo and cap the game behind it).
-fn foreground_path(cache: &mut proc::ProcCache, last: &mut Option<String>, alive: &dyn Fn(&str) -> bool) -> Option<String> {
+fn foreground_path(
+    cache: &mut proc::ProcCache,
+    last: &mut Option<String>,
+    alive: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     // A remembered foreground app that has exited must not keep
     // auto-boost (or Focus protection) alive from beyond the
     // grave, holding the capture open for nothing.
@@ -701,15 +942,22 @@ pub fn latency_loop(app: Arc<App>) {
     let mut samples = [0u32; N];
     let mut misses = [0u32; N];
     let mut last_rtt: [Option<f32>; N] = [None; N];
-    let mut jitter = [0.0f32; N];
-    let mut ring: VecDeque<(Option<f32>, bool)> = VecDeque::with_capacity(RING_LEN);
-    // Recent probe outcomes for loss (true = answered).
-    let mut outcomes: VecDeque<bool> = VecDeque::with_capacity(LOSS_WINDOW);
+    // When each reflector last answered, so its ping average
+    // can weight by real elapsed time, not per answer.
+    let mut last_answer: [Option<Instant>; N] = [None; N];
+    let mut jitter: [Option<f32>; N] = [None; N];
+    let mut ring: VecDeque<(f64, Option<f32>, bool)> = VecDeque::with_capacity(RING_LEN);
+    // Recent probe outcomes for loss: (monotonic second,
+    // answered). Stamped, because a timeout stretches the
+    // probe cycle and a plain count stretched the minute
+    // with it.
+    let mut outcomes: VecDeque<(f64, bool)> = VecDeque::new();
     let mut guard = guard::Guard::new();
     let epoch = Instant::now();
     let mut last_guard = Instant::now();
     let mut gateway: Option<f32> = None;
     let mut last_ok = Instant::now();
+    let mut last_probe: Option<Instant> = None;
 
     loop {
         if app.stop.load(Ordering::Relaxed) {
@@ -722,6 +970,31 @@ pub fn latency_loop(app: Arc<App>) {
             continue;
         }
         tick += 1;
+        // Probing pauses while hidden with the engine off (and
+        // across sleep). Statistics from before the pause
+        // describe a different network by the time it ends:
+        // start fresh instead of mixing the two — jitter would
+        // compare against a pre-pause sample, loss would report
+        // the old minute, and the graph would show hours-old
+        // samples as the last two minutes.
+        if last_probe
+            .map(|t| probe_gap_is_stale(t.elapsed().as_secs_f64()))
+            .unwrap_or(false)
+        {
+            active = [0, 1, 2];
+            rr = 0;
+            ewma = [0.0; N];
+            baseline = [0.0; N];
+            samples = [0; N];
+            misses = [0; N];
+            last_rtt = [None; N];
+            last_answer = [None; N];
+            jitter = [None; N];
+            ring.clear();
+            outcomes.clear();
+            gateway = None;
+        }
+        last_probe = Some(Instant::now());
         let gi = crate::sys::lock(&app.guard_input).clone();
         let load = f64::from_bits(app.load_bps.load(Ordering::Relaxed));
         let loaded = load > LOADED_BPS || gi.load_bps > 5000.0;
@@ -729,8 +1002,12 @@ pub fn latency_loop(app: Arc<App>) {
         let idx = active[rr % active.len()];
         rr += 1;
         let rtt = echo.ping(icmp::REFLECTORS[idx]);
-        outcomes.push_back(rtt.is_some());
-        while outcomes.len() > LOSS_WINDOW {
+        let now_secs = epoch.elapsed().as_secs_f64();
+        outcomes.push_back((now_secs, rtt.is_some()));
+        while outcomes
+            .front()
+            .is_some_and(|(at, _)| *at <= now_secs - LOSS_WINDOW_SECS)
+        {
             outcomes.pop_front();
         }
         match rtt {
@@ -738,23 +1015,25 @@ pub fn latency_loop(app: Arc<App>) {
                 last_ok = Instant::now();
                 misses[idx] = 0;
                 samples[idx] += 1;
-                ewma[idx] = if samples[idx] == 1 { ms } else { ewma[idx] + 0.25 * (ms - ewma[idx]) };
-                if samples[idx] <= 5 {
-                    baseline[idx] = if samples[idx] == 1 { ms } else { baseline[idx].min(ms) };
-                } else if ms < baseline[idx] {
-                    // Fast fall, slow rise.
-                    baseline[idx] += 0.9 * (ms - baseline[idx]);
-                } else {
-                    // 1% per probe: a route change to a slower
-                    // path re-baselines in about a minute. The
-                    // old 0.1% took a quarter of an hour and
-                    // read as permanent "added by load".
-                    baseline[idx] += 0.01 * (ms - baseline[idx]);
-                }
+                // Weighted by the real gap since this
+                // reflector's last answer: probes block for
+                // their round trip, so answers space out
+                // exactly when the line slows, and a fixed
+                // per-answer weight kept the stale average
+                // alive longest then.
+                let gap = last_answer[idx]
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                ewma[idx] = ping_average_step((samples[idx] > 1).then_some(ewma[idx]), ms, gap);
+                last_answer[idx] = Some(Instant::now());
+                // Fast fall, slow rise — and no rise at all
+                // under load, or the baseline absorbs the
+                // queueing delay "added by load" reports.
+                baseline[idx] = baseline_step(samples[idx], baseline[idx], ms, loaded);
                 if let Some(prev) = last_rtt[idx] {
                     // RFC 3550 style: smoothed |D| between
                     // consecutive samples of the same path.
-                    jitter[idx] += ((ms - prev).abs() - jitter[idx]) / 16.0;
+                    jitter[idx] = Some(jitter_step(jitter[idx], (ms - prev).abs()));
                 }
                 last_rtt[idx] = Some(ms);
             }
@@ -769,7 +1048,8 @@ pub fn latency_loop(app: Arc<App>) {
                             misses[spare] = 0;
                             samples[spare] = 0;
                             last_rtt[spare] = None;
-                            jitter[spare] = 0.0;
+                            last_answer[spare] = None;
+                            jitter[spare] = None;
                         }
                     }
                 }
@@ -789,29 +1069,40 @@ pub fn latency_loop(app: Arc<App>) {
             .iter()
             .copied()
             .filter(|&i| healthy(i))
-            .min_by(|&a, &b| baseline[a].partial_cmp(&baseline[b]).unwrap_or(std::cmp::Ordering::Equal));
+            .min_by(|&a, &b| {
+                baseline[a]
+                    .partial_cmp(&baseline[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         let (now_ms, idle_ms, jit) = match primary {
-            Some(p) => (ewma[p], baseline[p], jitter[p]),
+            Some(p) => (ewma[p], baseline[p], jitter[p].unwrap_or(0.0)),
             None => (0.0, 0.0, 0.0),
         };
         // The graph sample, on the primary's scale.
         let shown = match (rtt, primary) {
-            (Some(ms), Some(p)) if samples[idx] > 0 => Some((ms - baseline[idx] + baseline[p]).max(0.1)),
+            (Some(ms), Some(p)) if samples[idx] > 0 => {
+                Some((ms - baseline[idx] + baseline[p]).max(0.1))
+            }
             (Some(ms), _) => Some(ms),
             (None, _) => None,
         };
-        ring.push_back((shown, loaded));
+        ring.push_back((now_secs, shown, loaded));
+        // Two minutes of real time, not a probe count: a
+        // timeout stretches the cycle to about 1.4 s, so a
+        // count-only ring showed seven minutes under a
+        // "LAST 2 MINUTES" heading exactly when it mattered.
+        while ring
+            .front()
+            .is_some_and(|(at, _, _)| *at <= now_secs - crate::core::rate::LATENCY_WINDOW_SECS)
+        {
+            ring.pop_front();
+        }
         while ring.len() > RING_LEN {
             ring.pop_front();
         }
         let extra = (now_ms - idle_ms).max(0.0);
         let probe_alive = primary.is_some() && last_ok.elapsed() < Duration::from_secs(10);
-        let answered = outcomes.iter().filter(|&&o| o).count();
-        let loss_pct = if outcomes.is_empty() {
-            0.0
-        } else {
-            (outcomes.len() - answered) as f32 * 100.0 / outcomes.len() as f32
-        };
+        let loss_pct = probe_loss_pct(outcomes.iter().copied(), epoch.elapsed().as_secs_f64());
 
         let guard_on = crate::sys::lock(&app.state).settings.guard;
         if last_guard.elapsed() >= Duration::from_secs(1) {
@@ -819,7 +1110,11 @@ pub fn latency_loop(app: Arc<App>) {
             guard.eval(&guard::Sample {
                 now_ms: epoch.elapsed().as_millis() as u64,
                 extra: if probe_alive { Some(extra) } else { None },
-                load: if gi.budget_bps > 0 { (gi.load_bps / gi.budget_bps as f64) as f32 } else { 0.0 },
+                load: if gi.budget_bps > 0 {
+                    (gi.load_bps / gi.budget_bps as f64) as f32
+                } else {
+                    0.0
+                },
                 budget_bps: gi.budget_bps,
                 focus_on: gi.focus_on && guard_on,
                 probe_alive,
@@ -843,8 +1138,70 @@ pub fn latency_loop(app: Arc<App>) {
 }
 
 const RING_LEN: usize = crate::model::LATENCY_RING;
-/// Loss is measured over the last minute of probes, not since
-/// launch: a lifetime average hides a line that is dropping now.
-const LOSS_WINDOW: usize = 150;
 /// Total traffic above this marks a probe as "under load".
 const LOADED_BPS: f64 = 64_000.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agg_at(base: Instant, idle_secs: u64) -> PathAgg {
+        let mut agg = PathAgg::new("app".into(), base);
+        agg.last_active = base - Duration::from_secs(idle_secs);
+        agg.session_down = 100;
+        agg
+    }
+
+    #[test]
+    fn bound_paths_evicts_least_recently_active_idle_unruled_exactly() {
+        let base = Instant::now();
+        let ruled_owned = ["c:\\ruled.exe".to_string()];
+        let ruled: HashSet<&String> = ruled_owned.iter().collect();
+        let mut links: HashMap<String, usize> = HashMap::new();
+        links.insert("c:\\linked.exe".into(), 2);
+        let mut paths: HashMap<String, PathAgg> = HashMap::new();
+        // Protected, however old: ruled, running, linked,
+        // and currently moving bytes.
+        paths.insert("c:\\ruled.exe".into(), agg_at(base, 900));
+        let mut running = agg_at(base, 800);
+        running.pids.push(42);
+        paths.insert("c:\\running.exe".into(), running);
+        paths.insert("c:\\linked.exe".into(), agg_at(base, 700));
+        let mut moving = agg_at(base, 600);
+        moving.down.feed(base + Duration::from_secs(1), 1_000);
+        assert!(moving.down.value() > 0.0);
+        paths.insert("c:\\moving.exe".into(), moving);
+        // Idle and unruled, oldest to newest.
+        paths.insert("c:\\idle1.exe".into(), agg_at(base, 500));
+        paths.insert("c:\\idle2.exe".into(), agg_at(base, 400));
+        paths.insert("c:\\idle3.exe".into(), agg_at(base, 300));
+        assert_eq!(paths.len(), 7);
+        // Cap 5: exactly the two oldest idle apps go.
+        assert_eq!(bound_paths(&mut paths, &ruled, &links, 5), 2);
+        let mut kept: Vec<&String> = paths.keys().collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            vec![
+                "c:\\idle3.exe",
+                "c:\\linked.exe",
+                "c:\\moving.exe",
+                "c:\\ruled.exe",
+                "c:\\running.exe",
+            ]
+        );
+        // At the cap nothing moves; under it nothing moves.
+        assert_eq!(bound_paths(&mut paths, &ruled, &links, 5), 0);
+        assert_eq!(bound_paths(&mut paths, &ruled, &links, 1024), 0);
+        assert_eq!(paths.len(), 5);
+        // Only protected apps over a smaller cap: the last
+        // idle app goes, then the bound stops rather than
+        // evicting a ruled or active app.
+        assert_eq!(bound_paths(&mut paths, &ruled, &links, 2), 1);
+        assert_eq!(paths.len(), 4);
+        assert!(paths.contains_key("c:\\ruled.exe"));
+        assert!(paths.contains_key("c:\\running.exe"));
+        assert!(paths.contains_key("c:\\linked.exe"));
+        assert!(paths.contains_key("c:\\moving.exe"));
+    }
+}

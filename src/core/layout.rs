@@ -38,6 +38,143 @@ impl Rect {
     pub fn center_in(&self, row: Rect, h: i32) -> Rect {
         Rect::new(self.x, row.y + (row.h - h) / 2, self.w, h)
     }
+    /// This box shrunk to `content_h` and vertically centered
+    /// in itself. Content at least as tall as the box (or a
+    /// failed measure, 0) keeps the whole box, so wrapped
+    /// text ellipsizes in place instead of shifting up.
+    pub fn vcentered(&self, content_h: i32) -> Rect {
+        if content_h <= 0 || content_h >= self.h {
+            return *self;
+        }
+        Rect::new(self.x, self.y + (self.h - content_h) / 2, self.w, content_h)
+    }
+}
+
+/// Where a menu opened from the keyboard appears: the
+/// focused control's bottom-left corner, the current
+/// selection's location WM_CONTEXTMENU asks for when the
+/// keyboard (not the mouse) asked for the menu.
+pub fn menu_anchor(r: Rect) -> (i32, i32) {
+    (r.x, r.bottom())
+}
+
+/// The standard Windows context-menu keys: the applications
+/// (Menu) key, or Shift+F10. Plain F10 is menu-bar
+/// activation and Alt+F10 is not a context menu either.
+pub fn is_context_menu_key(vk: u32, shift: bool) -> bool {
+    vk == 0x5D || (vk == 0x79 && shift)
+}
+
+/// Keys a dialog answers itself, the standard Windows set:
+/// Tab / Shift+Tab move through its controls, Enter / Space
+/// press the focused one. Esc is the caller's (it closes the
+/// dialog), and a Ctrl chord is not a dialog key — Ctrl+Tab
+/// switching views behind an open dialog would strand it.
+/// Everything else (arrows, letters, F-keys) stays inert
+/// while the dialog is up, so the list behind it never moves.
+pub fn is_dialog_key(vk: u32, ctrl: bool) -> bool {
+    !ctrl && matches!(vk, 0x09 | 0x0D | 0x20)
+}
+
+/// Whether this key-down may press the focused control.
+/// Holding Enter or Space autorepeats WM_KEYDOWN (bit 30 of
+/// lParam set: the key was already down), and a switch
+/// pressed on every repeat flips back and forth for as long
+/// as the key is held — one hold, one press, like a real
+/// Windows button. Tab and the scroll keys keep repeating:
+/// holding them to move is the point.
+pub fn may_press(vk: u32, repeat: bool) -> bool {
+    !(repeat && matches!(vk, 0x0D | 0x20))
+}
+
+/// One Tab step through `count` focusable controls. `cur`
+/// is where the focused control sits in that list, resolved
+/// by identity — rows reorder, so a bare index could step
+/// from the wrong app. None means nothing is focused, or
+/// the focused control is not on screen right now (scrolled
+/// off, filtered out): its identity is kept, so scrolling
+/// back restores the ring where it was, and a Tab pressed
+/// meanwhile starts from the first control (the last, with
+/// Shift) instead of from a stale position. Both ends wrap,
+/// the standard Windows cycle.
+pub fn tab_step(count: usize, cur: Option<usize>, back: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match cur.filter(|&c| c < count) {
+        Some(c) if back => (c + count - 1) % count,
+        Some(c) => (c + 1) % count,
+        None if back => count - 1,
+        None => 0,
+    })
+}
+
+/// Which input a tooltip answers to. A tip shows when focus
+/// moves to its control just as it does on hover, so each
+/// side reports how long it has rested on a control that has
+/// a tip (None: no such control, or the focus ring is hidden
+/// because the mouse is the input in use). The side that
+/// started resting later is the input in use and wins
+/// outright: a pointer parked on a control must not keep its
+/// tip up while the user Tabs elsewhere, and a fresh Tab
+/// hides the old tip until the new one has rested as long.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TipSource {
+    Pointer,
+    Keyboard,
+}
+
+pub fn tip_source(
+    pointer_rest_ms: Option<u64>,
+    keyboard_rest_ms: Option<u64>,
+    delay_ms: u64,
+) -> Option<TipSource> {
+    let (source, rest) = match (pointer_rest_ms, keyboard_rest_ms) {
+        (Some(p), Some(k)) if k < p => (TipSource::Keyboard, k),
+        (Some(p), _) => (TipSource::Pointer, p),
+        (None, Some(k)) => (TipSource::Keyboard, k),
+        (None, None) => return None,
+    };
+    (rest >= delay_ms).then_some(source)
+}
+
+/// What a paste may put into a single-line editor: the first
+/// line only, control characters dropped (a typed Tab or
+/// Enter would leave the editor, so a pasted one must not
+/// smuggle text past them), at most `room` characters. The
+/// rate box takes digits only, so "1,000 KB/s" pastes as
+/// the rate it names.
+pub fn pasted_text(clip: &str, room: usize, digits_only: bool) -> String {
+    clip.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .filter(|c| !digits_only || c.is_ascii_digit())
+        .take(room)
+        .collect()
+}
+
+/// Ctrl+Backspace in a single-line editor: delete the word
+/// before the caret (always at the end here), the standard
+/// Windows text-box gesture. Trailing spaces go with the
+/// word they follow; a run of punctuation is its own word,
+/// so "foo.bar" loses "bar", then ".", then "foo". The
+/// space before the word stays, ready for the next word.
+pub fn delete_previous_word(text: &mut String) {
+    let trimmed = text.trim_end_matches(|c: char| c.is_whitespace());
+    let Some(last) = trimmed.chars().next_back() else {
+        text.clear();
+        return;
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let keep = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| word(*c) != word(last))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    text.truncate(keep);
 }
 
 pub const HEADER_H: i32 = 56;
@@ -72,7 +209,12 @@ pub fn frame(w: i32, h: i32, s: f32, toolbar: bool) -> Frame {
     let sh = sc(STATUS_H, s);
     let status = Rect::new(0, (h - sh).max(toolbar.bottom()), w, sh);
     let body = Rect::new(0, toolbar.bottom(), w, (status.y - toolbar.bottom()).max(0));
-    Frame { header, toolbar, body, status }
+    Frame {
+        header,
+        toolbar,
+        body,
+        status,
+    }
 }
 
 /// Column slots for the Apps list. A zero width means the
@@ -101,7 +243,11 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
     let bh = sc(28, s);
     let more_w = sc(30, s);
     let block_w = sc(58, s);
-    let (limit_w, boost_w) = if rate_controls { (sc(54, s), sc(58, s)) } else { (0, 0) };
+    let (limit_w, boost_w) = if rate_controls {
+        (sc(54, s), sc(58, s))
+    } else {
+        (0, 0)
+    };
     let actions_w = boost_w + limit_w + block_w + more_w + gap * if rate_controls { 3 } else { 1 };
     let icon_w = sc(20, s);
     let name_min = sc(130, s);
@@ -109,7 +255,17 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
 
     let need = |slot: i32, session: i32, spark: i32| {
         let opt = |w: i32| if w > 0 { w + col_gap } else { 0 };
-        pad * 2 + icon_w + sc(12, s) + name_min + col_gap + slot * 2 + col_gap + opt(session) + opt(spark) + sc(10, s) + actions_w
+        pad * 2
+            + icon_w
+            + sc(12, s)
+            + name_min
+            + col_gap
+            + slot * 2
+            + col_gap
+            + opt(session)
+            + opt(spark)
+            + sc(10, s)
+            + actions_w
     };
     let candidates = [
         (sc(96, s), sc(84, s), sc(72, s)),
@@ -129,20 +285,47 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
     x = more.x - gap;
     let block = Rect::new(x - block_w, 0, block_w, bh);
     x = block.x;
-    let limit = if rate_controls { Rect::new(x - gap - limit_w, 0, limit_w, bh) } else { Rect::new(x, 0, 0, bh) };
+    let limit = if rate_controls {
+        Rect::new(x - gap - limit_w, 0, limit_w, bh)
+    } else {
+        Rect::new(x, 0, 0, bh)
+    };
     x = limit.x;
-    let boost = if rate_controls { Rect::new(x - gap - boost_w, 0, boost_w, bh) } else { Rect::new(x, 0, 0, bh) };
+    let boost = if rate_controls {
+        Rect::new(x - gap - boost_w, 0, boost_w, bh)
+    } else {
+        Rect::new(x, 0, 0, bh)
+    };
     x = boost.x - sc(10, s);
-    let spark = if spark_w > 0 { Rect::new(x - col_gap - spark_w, 0, spark_w, bh) } else { Rect::new(x, 0, 0, bh) };
+    let spark = if spark_w > 0 {
+        Rect::new(x - col_gap - spark_w, 0, spark_w, bh)
+    } else {
+        Rect::new(x, 0, 0, bh)
+    };
     x = if spark_w > 0 { spark.x } else { x };
-    let session = if session_w > 0 { Rect::new(x - col_gap - session_w, 0, session_w, bh) } else { Rect::new(x, 0, 0, bh) };
+    let session = if session_w > 0 {
+        Rect::new(x - col_gap - session_w, 0, session_w, bh)
+    } else {
+        Rect::new(x, 0, 0, bh)
+    };
     x = if session_w > 0 { session.x } else { x };
     let up = Rect::new(x - col_gap - slot, 0, slot, bh);
     let down = Rect::new(up.x - sc(4, s) - slot, 0, slot, bh);
     let icon = Rect::new(body.x + pad, 0, icon_w, icon_w);
     let name_x = icon.right() + sc(12, s);
     let name = Rect::new(name_x, 0, (down.x - col_gap - name_x).max(0), bh);
-    AppsCols { icon, name, down, up, session, spark, boost, limit, block, more }
+    AppsCols {
+        icon,
+        name,
+        down,
+        up,
+        session,
+        spark,
+        boost,
+        limit,
+        block,
+        more,
+    }
 }
 
 /// Column slots for the Connections list.
@@ -163,8 +346,114 @@ pub fn conn_cols(body: Rect, s: f32) -> ConnCols {
     let age = Rect::new(body.right() - pad - age_w, 0, age_w, 0);
     let proto = Rect::new(age.x - gap - proto_w, 0, proto_w, 0);
     let app = Rect::new(body.x + pad, 0, app_w, 0);
-    let remote = Rect::new(app.right() + gap, 0, (proto.x - gap - app.right() - gap).max(0), 0);
-    ConnCols { app, remote, proto, age }
+    let remote = Rect::new(
+        app.right() + gap,
+        0,
+        (proto.x - gap - app.right() - gap).max(0),
+        0,
+    );
+    ConnCols {
+        app,
+        remote,
+        proto,
+        age,
+    }
+}
+
+/// One bar of an `n`-bar chart inside `plot`: `(x, width)`.
+/// Gaps exist only between bars (`n - 1` of them), so the
+/// first bar starts at the plot's left edge and the last
+/// ends exactly at its right edge, aligned with the labels
+/// above the plot. Charging a gap after every bar instead
+/// left the last bar one gap short of that edge. Widths
+/// differ by at most one pixel (integer slots); `min_w`
+/// keeps a bar visible in a narrow plot but never lets it
+/// cross the plot's right edge.
+pub fn bar_slot(plot: Rect, n: i32, i: i32, gap: i32, min_w: i32) -> (i32, i32) {
+    if n <= 0 || plot.w <= 0 || i < 0 || i >= n {
+        return (plot.x, 0);
+    }
+    let step = |k: i32| plot.x + k * (plot.w + gap) / n;
+    let x = step(i);
+    let w = (step(i + 1) - x - gap).max(min_w).min(plot.right() - x);
+    (x, w.max(0))
+}
+
+/// Height of the Diagnostics drift card: title, subtitle,
+/// then `rows` drift lines (the "and N more" line counts).
+/// Built from the same scaled pieces the card paints —
+/// lines start at sc(52), each sc(18) tall — because
+/// scaling the unscaled total once disagrees with them:
+/// at 125% the old sc(54 + rows*18) left the sixth line
+/// flush with the card's bottom border and pushed a
+/// seventh line a pixel past it. At 100% this is exactly
+/// the old height.
+pub fn drift_card_h(s: f32, rows: i32) -> i32 {
+    if rows <= 0 {
+        sc(54, s)
+    } else {
+        sc(52, s) + rows * sc(18, s) + sc(2, s)
+    }
+}
+
+/// The switch knob: a square inset equally on every side
+/// it touches. Deriving a radius by halving instead
+/// (`(h - 2*inset) / 2`, center `h / 2`) dropped the odd
+/// pixel at 125%/175% scaling, where the track is 25/35px
+/// tall: the knob sat a pixel high, with a wider margin
+/// below than above or beside it. The bounding rect keeps
+/// the odd diameter, so every margin is the inset exactly.
+pub fn switch_knob(track: Rect, inset: i32, on: bool) -> Rect {
+    let d = (track.h - inset * 2).max(0);
+    let x = if on {
+        track.right() - inset - d
+    } else {
+        track.x + inset
+    };
+    Rect::new(x, track.y + inset, d, d)
+}
+
+/// Tops of a Game Boost card's title and hint, measured
+/// from the card's top. The two lines are one block (20 +
+/// 2 gap + 18) centered in the 64px card, the same rule
+/// the switch beside them uses. Placing each line at its
+/// own scaled offset instead (12 and 34) let the pieces
+/// round apart at 125%/175%: the block sat a pixel low
+/// while the switch sat a pixel high, so text and switch
+/// disagreed about the card's center by a full pixel.
+pub fn boost_text_tops(card_h: i32, s: f32) -> (i32, i32) {
+    let block = sc(20, s) + sc(2, s) + sc(18, s);
+    let top = (card_h - block) / 2;
+    (top, top + sc(20, s) + sc(2, s))
+}
+
+/// Tops of a detail tile's label and value, measured from
+/// the tile's top. The two lines are one block (16, a 2 gap,
+/// then 20) centered in the 52px tile. Placing each line at
+/// its own fixed offset instead (8 and 26) left the block
+/// low at every scale: its center sat 1px below the tile's
+/// at 100%/125% and 2px below at 175%/200%.
+pub fn tile_text_tops(tile_h: i32, s: f32) -> (i32, i32) {
+    let block = sc(16, s) + sc(2, s) + sc(20, s);
+    let top = (tile_h - block) / 2;
+    (top, top + sc(16, s) + sc(2, s))
+}
+
+/// Tops of the Latency hero card's label, number, grade
+/// badge and unit, measured from the card's top. Label and
+/// number are one block (18 + 2 gap + 56) centered in the
+/// 112px card; the badge centers on the number and the
+/// unit keeps its old offset from the number's top, so all
+/// four share the card's center. Fixed offsets instead
+/// (14/30/44/52) left the block 6px high at 100% — 14px
+/// above it, 26px below — with the badge and unit centered
+/// on two different lines again.
+pub fn hero_tops(hero_h: i32, s: f32) -> (i32, i32, i32, i32) {
+    let block = sc(18, s) + sc(2, s) + sc(56, s);
+    let label = (hero_h - block) / 2;
+    let num = label + sc(18, s) + sc(2, s);
+    let badge = num + (sc(56, s) - sc(28, s)) / 2;
+    (label, num, badge, num + sc(22, s))
 }
 
 pub fn row_height(s: f32) -> i32 {
@@ -193,6 +482,117 @@ pub fn max_scroll(body_h: i32, rh: i32, count: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcentered_centers_measured_content_exactly() {
+        let r = Rect::new(10, 100, 300, 64);
+        // Two 17px lines in a 64px banner: 15px above and below.
+        assert_eq!(r.vcentered(34), Rect::new(10, 115, 300, 34));
+        // Odd slack puts the extra pixel below, never above.
+        assert_eq!(Rect::new(0, 0, 10, 63).vcentered(34).y, 14);
+        // Full, taller, or unmeasured content keeps the box.
+        assert_eq!(r.vcentered(64), r);
+        assert_eq!(r.vcentered(90), r);
+        assert_eq!(r.vcentered(0), r);
+    }
+
+    #[test]
+    fn row_elements_share_one_center_at_every_scale() {
+        // Row 48, icon 20, spark 22, button 28, all scaled.
+        // Centers doubled (2*y + h) so halves stay exact: at
+        // 125%/175% the icon and spark are odd-height, and
+        // centering them by halving mid and height separately
+        // put them a full pixel below the buttons.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let row = Rect::new(0, 0, 900, sc(ROW_H, s));
+            let centers: Vec<i32> = [sc(20, s), sc(22, s), sc(28, s)]
+                .iter()
+                .map(|&h| {
+                    let r = Rect::new(0, 0, 10, h).center_in(row, h);
+                    2 * r.y + r.h
+                })
+                .collect();
+            assert!(
+                centers.iter().max().unwrap() - centers.iter().min().unwrap() <= 1,
+                "centers drift at {s}: {centers:?}"
+            );
+            // The odd pixel always lands below, never above.
+            for &h in &[sc(20, s), sc(22, s), sc(28, s)] {
+                let r = Rect::new(0, 0, 10, h).center_in(row, h);
+                assert!(row.bottom() - r.bottom() >= r.y - row.y);
+                assert!(row.bottom() - r.bottom() - (r.y - row.y) <= 1);
+            }
+        }
+        // Exact 125% case: row 60, icon 25 at y=17 (was 18),
+        // button 35 at y=12; doubled centers 59 and 59.
+        let row = Rect::new(0, 0, 900, 60);
+        assert_eq!(Rect::new(0, 0, 25, 25).center_in(row, 25).y, 17);
+        assert_eq!(Rect::new(0, 0, 10, 35).center_in(row, 35).y, 12);
+    }
+
+    #[test]
+    fn boost_card_text_and_switch_share_one_center() {
+        // Card 64, switch 20 tall, title 20 + gap 2 + hint 18,
+        // all scaled. Doubled centers so halves stay exact:
+        // the text block and the switch must agree exactly at
+        // every scale, not sit a pixel apart at 125%/175%.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let card_h = sc(64, s);
+            let (title_y, hint_y) = boost_text_tops(card_h, s);
+            let block_center2 = title_y + hint_y + sc(18, s);
+            let switch_y = (card_h - sc(20, s)) / 2;
+            assert_eq!(block_center2, 2 * switch_y + sc(20, s), "scale {s}");
+            assert_eq!(hint_y - title_y, sc(20, s) + sc(2, s), "scale {s}");
+        }
+        // Exact tops: unchanged at 100%, a pixel up at 125%
+        // (was 15/43) and 175% (was 21/60).
+        assert_eq!(boost_text_tops(sc(64, 1.0), 1.0), (12, 34));
+        assert_eq!(boost_text_tops(sc(64, 1.25), 1.25), (14, 42));
+        assert_eq!(boost_text_tops(sc(64, 1.75), 1.75), (20, 59));
+    }
+
+    #[test]
+    fn detail_tile_text_is_centered_in_its_tile() {
+        // Tile 52, label 16 + gap 2 + value 20, all scaled.
+        // Doubled centers so halves stay exact: the block
+        // must sit on the tile's center (within the odd
+        // pixel at 125%/150%), not 1-2px low as the fixed
+        // 8/26 offsets left it.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let tile_h = sc(52, s);
+            let (label_y, value_y) = tile_text_tops(tile_h, s);
+            let block_center2 = label_y + value_y + sc(20, s);
+            assert!((block_center2 - tile_h).abs() <= 1, "scale {s}");
+            assert_eq!(value_y - label_y, sc(16, s) + sc(2, s), "scale {s}");
+        }
+        assert_eq!(tile_text_tops(sc(52, 1.0), 1.0), (7, 25));
+        assert_eq!(tile_text_tops(sc(52, 1.25), 1.25), (8, 31));
+        assert_eq!(tile_text_tops(sc(52, 1.75), 1.75), (12, 44));
+        assert_eq!(tile_text_tops(sc(52, 2.0), 2.0), (14, 50));
+    }
+
+    #[test]
+    fn the_latency_hero_block_is_centered_in_its_card() {
+        // Card 112, label 18 + gap 2 + number 56, all scaled.
+        // Doubled centers so halves stay exact: the block sits
+        // on the card's center and the badge on the number's,
+        // not 6px high with each piece on its own line as the
+        // fixed 14/30/44/52 offsets left them.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let hero_h = sc(112, s);
+            let (label_y, num_y, badge_y, unit_y) = hero_tops(hero_h, s);
+            let block_center2 = label_y + num_y + sc(56, s);
+            assert!((block_center2 - hero_h).abs() <= 1, "scale {s}");
+            let badge_center2 = 2 * badge_y + sc(28, s);
+            let num_center2 = 2 * num_y + sc(56, s);
+            assert!((badge_center2 - num_center2).abs() <= 1, "scale {s}");
+            assert_eq!(unit_y - num_y, sc(22, s), "scale {s}");
+        }
+        assert_eq!(hero_tops(sc(112, 1.0), 1.0), (18, 38, 52, 60));
+        assert_eq!(hero_tops(sc(112, 1.25), 1.25), (22, 48, 65, 76));
+        assert_eq!(hero_tops(sc(112, 1.75), 1.75), (31, 67, 91, 106));
+        assert_eq!(hero_tops(sc(112, 2.0), 2.0), (36, 76, 104, 120));
+    }
 
     #[test]
     fn frame_fits_and_orders() {
@@ -258,7 +658,12 @@ mod tests {
     #[test]
     fn cols_scale_stable() {
         for s in [1.0, 1.25, 1.5, 2.0] {
-            let f = frame((MIN_W as f32 * s) as i32, (MIN_H as f32 * s) as i32, s, true);
+            let f = frame(
+                (MIN_W as f32 * s) as i32,
+                (MIN_H as f32 * s) as i32,
+                s,
+                true,
+            );
             let c = apps_cols(f.body, s, true);
             assert_ordered(&c, f.body);
             assert!(c.name.w > 0);
@@ -274,6 +679,251 @@ mod tests {
             assert!(c.proto.right() < c.age.x);
             assert!(c.remote.w > 100);
         }
+    }
+
+    #[test]
+    fn day_bars_span_the_plot_edge_to_edge() {
+        // 30 days, 3px gaps: only 29 gaps exist, so the bars
+        // fill the plot exactly and the last one ends flush
+        // with the right edge the labels align to.
+        let plot = Rect::new(36, 0, 668, 44);
+        let slots: Vec<(i32, i32)> = (0..30).map(|i| bar_slot(plot, 30, i, 3, 2)).collect();
+        assert_eq!(slots[0].0, plot.x);
+        assert_eq!(slots[29].0 + slots[29].1, plot.right());
+        for pair in slots.windows(2) {
+            assert_eq!(pair[1].0 - (pair[0].0 + pair[0].1), 3, "gap drifted");
+        }
+        let widths: Vec<i32> = slots.iter().map(|s| s.1).collect();
+        assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        // Exact small case: 3 bars in 32px with 4px gaps are
+        // 8px each at 0, 12, 24 — no trailing gap charged.
+        let small = Rect::new(0, 0, 32, 10);
+        assert_eq!(bar_slot(small, 3, 0, 4, 2), (0, 8));
+        assert_eq!(bar_slot(small, 3, 1, 4, 2), (12, 8));
+        assert_eq!(bar_slot(small, 3, 2, 4, 2), (24, 8));
+        // A single bar is the whole plot; nonsense stays empty.
+        assert_eq!(bar_slot(plot, 1, 0, 3, 2), (plot.x, plot.w));
+        assert_eq!(bar_slot(plot, 0, 0, 3, 2), (plot.x, 0));
+        assert_eq!(bar_slot(plot, 30, 30, 3, 2), (plot.x, 0));
+    }
+
+    #[test]
+    fn equal_tiles_differ_by_at_most_one_pixel() {
+        // Five Latency tiles in 722px with 12px gaps: the old
+        // floor-divide gave four 134px tiles and dumped the
+        // 4px remainder on the last (138px). Equal slots
+        // spread it one pixel per tile instead.
+        let row = Rect::new(20, 0, 722, 64);
+        let slots: Vec<(i32, i32)> = (0..5).map(|i| bar_slot(row, 5, i, 12, 0)).collect();
+        assert_eq!(
+            slots,
+            vec![(20, 134), (166, 135), (313, 135), (460, 135), (607, 135)]
+        );
+        assert_eq!(slots[4].0 + slots[4].1, row.right());
+        // Four detail tiles, 723px, 10px gaps: widths 174/175,
+        // never a 177px last tile, gaps exact throughout.
+        let row = Rect::new(0, 0, 723, 52);
+        let slots: Vec<(i32, i32)> = (0..4).map(|i| bar_slot(row, 4, i, 10, 0)).collect();
+        for pair in slots.windows(2) {
+            assert_eq!(pair[1].0 - (pair[0].0 + pair[0].1), 10);
+        }
+        let widths: Vec<i32> = slots.iter().map(|s| s.1).collect();
+        assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        assert_eq!(slots[3].0 + slots[3].1, row.right());
+    }
+
+    #[test]
+    fn the_drift_card_always_contains_its_lines() {
+        // 100% is unchanged from the old sc(54 + rows*18).
+        assert_eq!(drift_card_h(1.0, 0), 54);
+        assert_eq!(drift_card_h(1.0, 6), 162);
+        assert_eq!(drift_card_h(1.0, 7), 180);
+        // 125%: lines are 23px from y=65, so six end at 203
+        // and seven at 226 — the old card was 203/225, flush
+        // with the border, then a pixel past it.
+        assert_eq!(drift_card_h(1.25, 6), 206);
+        assert_eq!(drift_card_h(1.25, 7), 229);
+        // Every scale keeps the last line inside, with the
+        // same bottom padding the 100% card always had.
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            for rows in 1..=7 {
+                let last_bottom = sc(52, s) + rows * sc(18, s);
+                assert_eq!(drift_card_h(s, rows) - last_bottom, sc(2, s));
+            }
+            // No drift: subtitle ends at sc(48), card sc(54).
+            assert_eq!(drift_card_h(s, 0) - sc(48, s), sc(6, s));
+        }
+    }
+
+    #[test]
+    fn the_switch_knob_is_inset_equally_at_every_scale() {
+        // Track 36x20 scaled, inset 3 scaled: 100% and 150%
+        // are unchanged from the old radius math; 125%
+        // (45x25, inset 4) and 175% (63x35, inset 5) keep
+        // the odd diameter instead of sitting a pixel high.
+        for (track, inset, d) in [
+            (Rect::new(10, 20, 36, 20), 3, 14),
+            (Rect::new(10, 20, 45, 25), 4, 17),
+            (Rect::new(10, 20, 54, 30), 5, 20),
+            (Rect::new(10, 20, 63, 35), 5, 25),
+            (Rect::new(10, 20, 72, 40), 6, 28),
+        ] {
+            for on in [false, true] {
+                let k = switch_knob(track, inset, on);
+                assert_eq!((k.w, k.h), (d, d));
+                assert_eq!(k.y - track.y, inset);
+                assert_eq!(track.bottom() - k.bottom(), inset);
+                let side = if on {
+                    track.right() - k.right()
+                } else {
+                    k.x - track.x
+                };
+                assert_eq!(side, inset);
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_menus_open_at_the_focused_control() {
+        // Bottom-left of the focused control, exactly.
+        assert_eq!(menu_anchor(Rect::new(20, 100, 300, 48)), (20, 148));
+        assert_eq!(menu_anchor(Rect::new(0, 0, 40, 28)), (0, 28));
+        // Menu key always; F10 only with Shift.
+        assert!(is_context_menu_key(0x5D, false));
+        assert!(is_context_menu_key(0x5D, true));
+        assert!(is_context_menu_key(0x79, true));
+        assert!(!is_context_menu_key(0x79, false));
+        assert!(!is_context_menu_key(0x0D, true));
+    }
+
+    #[test]
+    fn a_dialog_answers_tab_enter_and_space_only() {
+        // The standard dialog keys, plain.
+        for vk in [0x09, 0x0D, 0x20] {
+            assert!(is_dialog_key(vk, false), "{vk:#x}");
+            // With Ctrl they are app chords (Ctrl+Tab cycles
+            // views), never dialog keys.
+            assert!(!is_dialog_key(vk, true), "ctrl {vk:#x}");
+        }
+        // Esc closes (the caller), arrows scroll the list
+        // behind, letters search, F10 opens menus: none of
+        // them reach into a dialog.
+        for vk in [0x1B, 0x26, 0x28, 0x21, 0x22, 0x24, 0x23, 0x46, 0x79, 0x5D] {
+            assert!(!is_dialog_key(vk, false), "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn holding_enter_or_space_presses_once_not_on_every_repeat() {
+        // First down transition presses; autorepeats do not.
+        for vk in [0x0D, 0x20] {
+            assert!(may_press(vk, false), "{vk:#x}");
+            assert!(!may_press(vk, true), "held {vk:#x}");
+        }
+        // Movement keys are not presses and keep repeating.
+        for vk in [0x09, 0x26, 0x28, 0x21, 0x22] {
+            assert!(may_press(vk, true), "held {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn tab_steps_wrap_and_resume_from_identity() {
+        // Plain stepping and both wraps.
+        assert_eq!(tab_step(4, Some(0), false), Some(1));
+        assert_eq!(tab_step(4, Some(3), false), Some(0));
+        assert_eq!(tab_step(4, Some(2), true), Some(1));
+        assert_eq!(tab_step(4, Some(0), true), Some(3));
+        // Nothing focused (or the focused control scrolled
+        // off / was filtered out): start at an end, never at
+        // a stale index.
+        assert_eq!(tab_step(4, None, false), Some(0));
+        assert_eq!(tab_step(4, None, true), Some(3));
+        // A position past the end (the list shrank under it)
+        // is treated the same way, not stepped from.
+        assert_eq!(tab_step(4, Some(9), false), Some(0));
+        assert_eq!(tab_step(4, Some(9), true), Some(3));
+        // One control steps onto itself; none stays none.
+        assert_eq!(tab_step(1, Some(0), false), Some(0));
+        assert_eq!(tab_step(1, None, true), Some(0));
+        assert_eq!(tab_step(0, None, false), None);
+        assert_eq!(tab_step(0, Some(0), true), None);
+    }
+
+    #[test]
+    fn a_tooltip_answers_to_focus_as_well_as_hover() {
+        // Keyboard alone: nothing before the delay, the tip
+        // at exactly the delay, like hover.
+        assert_eq!(tip_source(None, Some(599), 600), None);
+        assert_eq!(tip_source(None, Some(600), 600), Some(TipSource::Keyboard));
+        // Pointer alone, same boundary.
+        assert_eq!(tip_source(Some(599), None, 600), None);
+        assert_eq!(tip_source(Some(600), None, 600), Some(TipSource::Pointer));
+        // Neither side on a tipped control: no tip.
+        assert_eq!(tip_source(None, None, 600), None);
+        // Pointer parked for a minute, then a Tab 700 ms ago:
+        // the keyboard is the input in use, its tip shows.
+        assert_eq!(
+            tip_source(Some(60_000), Some(700), 600),
+            Some(TipSource::Keyboard)
+        );
+        // The Tab just landed: the parked pointer's tip hides
+        // instead of lingering over the wrong control.
+        assert_eq!(tip_source(Some(60_000), Some(0), 600), None);
+        // Mouse moved onto a control after the Tab rested:
+        // pointer wins once it has rested, hides before.
+        assert_eq!(
+            tip_source(Some(700), Some(60_000), 600),
+            Some(TipSource::Pointer)
+        );
+        assert_eq!(tip_source(Some(100), Some(60_000), 600), None);
+    }
+
+    #[test]
+    fn a_paste_lands_as_one_clean_line() {
+        // First line only; the rest of the clipboard stays out.
+        assert_eq!(pasted_text("chrome\r\nsecond", 64, false), "chrome");
+        assert_eq!(pasted_text("\nchrome", 64, false), "");
+        // Control characters never reach the editor.
+        assert_eq!(pasted_text("a\tb\u{7}c", 64, false), "abc");
+        // Room is a hard cap, counted in characters.
+        assert_eq!(pasted_text("abcdef", 3, false), "abc");
+        assert_eq!(pasted_text("abcdef", 0, false), "");
+        // The rate box keeps the digits of what was copied.
+        assert_eq!(pasted_text("1,000 KB/s", 6, true), "1000");
+        assert_eq!(pasted_text("12345678", 6, true), "123456");
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_previous_word() {
+        let mut t = String::from("google chrome");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "google ");
+        // Trailing spaces go with the word they follow.
+        let mut t = String::from("google chrome  ");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "google ");
+        // Punctuation is its own word, one step at a time.
+        let mut t = String::from("foo.bar");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "foo.");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "foo");
+        // A rate is one word; underscores join, accents count.
+        let mut t = String::from("1000");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "");
+        let mut t = String::from("my_app café");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "my_app ");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "");
+        // Nothing but spaces, and nothing at all.
+        let mut t = String::from("   ");
+        delete_previous_word(&mut t);
+        assert_eq!(t, "");
+        let mut t = String::new();
+        delete_previous_word(&mut t);
+        assert_eq!(t, "");
     }
 
     #[test]

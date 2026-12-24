@@ -4,7 +4,7 @@
 use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, HICON, DI_NORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
 use crate::core::glyph;
 use crate::core::layout::Rect;
@@ -49,7 +49,12 @@ impl<'a> Paint<'a> {
         }
         unsafe {
             let brush = CreateSolidBrush(c);
-            let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+            let rc = RECT {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            };
             FillRect(self.hdc, &rc, brush);
             DeleteObject(brush);
         }
@@ -62,13 +67,17 @@ impl<'a> Paint<'a> {
             return;
         }
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
-            let path = round_path(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radius as f32);
+            let path = round_path(
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                r.h as f32,
+                radius as f32,
+            );
             if !path.is_null() {
                 let mut brush: *mut GpSolidFill = std::ptr::null_mut();
                 if GdipCreateSolidFill(argb(fill, 255), &mut brush) == 0 && !brush.is_null() {
@@ -79,10 +88,18 @@ impl<'a> Paint<'a> {
             }
             if let Some(bc) = border {
                 // The stroke sits half a pixel inside the box.
-                let path = round_path(r.x as f32 + 0.5, r.y as f32 + 0.5, r.w as f32 - 1.0, r.h as f32 - 1.0, (radius as f32 - 0.5).max(0.0));
+                let path = round_path(
+                    r.x as f32 + 0.5,
+                    r.y as f32 + 0.5,
+                    r.w as f32 - 1.0,
+                    r.h as f32 - 1.0,
+                    (radius as f32 - 0.5).max(0.0),
+                );
                 if !path.is_null() {
                     let mut pen: *mut GpPen = std::ptr::null_mut();
-                    if GdipCreatePen1(argb(bc, 255), 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                    if GdipCreatePen1(argb(bc, 255), 1.0, UnitPixel, &mut pen) == 0
+                        && !pen.is_null()
+                    {
                         GdipDrawPath(graphics, pen, path);
                         GdipDeletePen(pen);
                     }
@@ -100,13 +117,17 @@ impl<'a> Paint<'a> {
             return;
         }
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
-            let path = round_path(r.x as f32 + 0.5, r.y as f32 + 0.5, r.w as f32 - 1.0, r.h as f32 - 1.0, (radius as f32 - 0.5).max(0.0));
+            let path = round_path(
+                r.x as f32 + 0.5,
+                r.y as f32 + 0.5,
+                r.w as f32 - 1.0,
+                r.h as f32 - 1.0,
+                (radius as f32 - 0.5).max(0.0),
+            );
             if !path.is_null() {
                 let mut pen: *mut GpPen = std::ptr::null_mut();
                 if GdipCreatePen1(argb(c, 255), 1.5, UnitPixel, &mut pen) == 0 && !pen.is_null() {
@@ -125,15 +146,26 @@ impl<'a> Paint<'a> {
             return;
         }
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             let mut brush: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(argb(c, alpha), &mut brush) == 0 && !brush.is_null() {
-                let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x as f32, Y: y as f32 }).collect();
-                GdipFillPolygon(graphics, brush as *mut GpBrush, v.as_ptr(), v.len() as i32, FillModeAlternate);
+                let v: Vec<PointF> = pts
+                    .iter()
+                    .map(|&(x, y)| PointF {
+                        X: x as f32,
+                        Y: y as f32,
+                    })
+                    .collect();
+                GdipFillPolygon(
+                    graphics,
+                    brush as *mut GpBrush,
+                    v.as_ptr(),
+                    v.len() as i32,
+                    FillModeAlternate,
+                );
                 GdipDeleteBrush(brush as *mut GpBrush);
             }
             GdipDeleteGraphics(graphics);
@@ -182,30 +214,117 @@ impl<'a> Paint<'a> {
 
     /// Left-aligned text, ellipsized, vertically centered.
     pub fn text(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        self.text_align(
+            r,
+            s,
+            f,
+            c,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
     }
 
     /// Wrapped multi-line text, top-aligned. For the confirm
     /// subject: the user must see the whole thing being
-    /// destroyed, not one ellipsized line of it.
+    /// destroyed, not one ellipsized line of it. The caller
+    /// sizes the rect with text_wrap_height so nothing
+    /// clips; the ellipsis only marks the last line if a
+    /// clamped panel still cannot hold it all, instead of
+    /// cutting mid-glyph.
     pub fn text_wrap(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        self.text_align(
+            r,
+            s,
+            f,
+            c,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    /// Height the wrapped text needs at width `w`, measured
+    /// with DT_CALCRECT the way text_wrap_mid measures.
+    pub fn text_wrap_height(&self, w: i32, s: &str, f: HFONT) -> i32 {
+        if w <= 0 || s.is_empty() {
+            return 0;
+        }
+        let text: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let of = self.select_font(f);
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: 0,
+            };
+            let h = DrawTextW(
+                self.hdc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut rc,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+            );
+            SelectObject(self.hdc, of);
+            h
+        }
     }
 
     /// Right-aligned text in a fixed slot: digits never move.
     /// Overflow ellipsizes instead of clipping the left edge —
     /// a long failure reason once read "iled: this adapter…".
     pub fn text_right(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        self.text_align(
+            r,
+            s,
+            f,
+            c,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
     }
 
     /// Wrapped text, vertically centered in its rect (banner).
+    /// DT_VCENTER only works with DT_SINGLELINE, so combining
+    /// it with DT_WORDBREAK silently top-aligned the banner;
+    /// measure the wrapped height with DT_CALCRECT and center
+    /// that box instead.
     pub fn text_wrap_mid(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_LEFT | DT_WORDBREAK | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if r.w <= 0 || r.h <= 0 || s.is_empty() {
+            return;
+        }
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let measured = unsafe {
+            let of = self.select_font(f);
+            let mut rc = RECT {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            };
+            let h = DrawTextW(
+                self.hdc,
+                w.as_ptr(),
+                w.len() as i32,
+                &mut rc,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+            );
+            SelectObject(self.hdc, of);
+            h
+        };
+        self.text_align(
+            r.vcentered(measured),
+            s,
+            f,
+            c,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
     }
 
     pub fn text_center(&self, r: Rect, s: &str, f: HFONT, c: COLORREF) {
-        self.text_align(r, s, f, c, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        self.text_align(
+            r,
+            s,
+            f,
+            c,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
     }
 
     fn text_align(&self, r: Rect, s: &str, f: HFONT, c: COLORREF, flags: u32) {
@@ -223,7 +342,12 @@ impl<'a> Paint<'a> {
             let of = self.select_font(f);
             SetTextColor(self.hdc, c);
             SetBkMode(self.hdc, TRANSPARENT as i32);
-            let mut rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+            let mut rc = RECT {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            };
             DrawTextW(self.hdc, w.as_ptr(), w.len() as i32, &mut rc, flags);
             SelectObject(self.hdc, of);
         }
@@ -231,25 +355,49 @@ impl<'a> Paint<'a> {
 
     pub fn icon(&self, r: Rect, h: HICON) {
         if !h.is_null() {
-            unsafe { DrawIconEx(self.hdc, r.x, r.y, h, r.w, r.h, 0, std::ptr::null_mut(), DI_NORMAL) };
+            unsafe {
+                DrawIconEx(
+                    self.hdc,
+                    r.x,
+                    r.y,
+                    h,
+                    r.w,
+                    r.h,
+                    0,
+                    std::ptr::null_mut(),
+                    DI_NORMAL,
+                )
+            };
         }
     }
 
     pub fn dot(&self, cx: i32, cy: i32, rad: i32, c: COLORREF) {
-        if rad <= 0 {
+        self.dot_rect(Rect::new(cx - rad, cy - rad, rad * 2, rad * 2), c);
+    }
+
+    /// An ellipse filling its bounding rect exactly. The
+    /// switch knob needs this form: at odd track heights
+    /// its diameter is odd, which a center-plus-radius
+    /// pair cannot express without shifting it a pixel.
+    pub fn dot_rect(&self, r: Rect, c: COLORREF) {
+        if r.w <= 0 || r.h <= 0 {
             return;
         }
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
             let mut brush: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(argb(c, 255), &mut brush) == 0 && !brush.is_null() {
-                let d = (rad * 2) as f32;
-                GdipFillEllipse(graphics, brush as *mut GpBrush, (cx - rad) as f32, (cy - rad) as f32, d, d);
+                GdipFillEllipse(
+                    graphics,
+                    brush as *mut GpBrush,
+                    r.x as f32,
+                    r.y as f32,
+                    r.w as f32,
+                    r.h as f32,
+                );
                 GdipDeleteBrush(brush as *mut GpBrush);
             }
             GdipDeleteGraphics(graphics);
@@ -264,15 +412,20 @@ impl<'a> Paint<'a> {
             return;
         }
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             let mut pen: *mut GpPen = std::ptr::null_mut();
             if GdipCreatePen1(argb(c, 255), w, UnitPixel, &mut pen) == 0 && !pen.is_null() {
                 GdipSetPenLineJoin(pen, LineJoinRound);
-                let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x as f32, Y: y as f32 }).collect();
+                let v: Vec<PointF> = pts
+                    .iter()
+                    .map(|&(x, y)| PointF {
+                        X: x as f32,
+                        Y: y as f32,
+                    })
+                    .collect();
                 GdipDrawLines(graphics, pen, v.as_ptr(), v.len() as i32);
                 GdipDeletePen(pen);
             }
@@ -290,11 +443,10 @@ impl<'a> Paint<'a> {
         let ox = r.x as f32 + (r.w as f32 - span * scale) / 2.0 - x0 * scale;
         let oy = r.y as f32 + (r.h as f32 - span * scale) / 2.0 - y0 * scale;
         unsafe {
-            let mut graphics: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(self.hdc, &mut graphics) != 0 || graphics.is_null() {
+            let graphics = aa_graphics(self.hdc);
+            if graphics.is_null() {
                 return;
             }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             let mut brush: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(argb(c, 255), &mut brush) != 0 || brush.is_null() {
                 GdipDeleteGraphics(graphics);
@@ -314,7 +466,10 @@ impl<'a> Paint<'a> {
                     }
                     let pts: Vec<PointF> = sub
                         .iter()
-                        .map(|&(x, y)| PointF { X: ox + x * scale, Y: oy + y * scale })
+                        .map(|&(x, y)| PointF {
+                            X: ox + x * scale,
+                            Y: oy + y * scale,
+                        })
                         .collect();
                     GdipAddPathPolygon(pathobj, pts.as_ptr(), pts.len() as i32);
                 }
@@ -324,6 +479,26 @@ impl<'a> Paint<'a> {
             GdipDeleteBrush(brush as *mut GpBrush);
             GdipDeleteGraphics(graphics);
         }
+    }
+}
+
+/// A GDI+ surface with the one pixel convention every shape
+/// here uses: antialiased, pixel centers at half-integer
+/// coordinates (PixelOffsetModeHalf), so an integer rect
+/// covers whole pixels. The graph area, graph line and brand
+/// glyphs once skipped the offset and sat half a pixel off
+/// the rounded rects and dots they share the screen with;
+/// routing every shape through here keeps them aligned.
+/// Null on failure; the caller deletes it.
+unsafe fn aa_graphics(hdc: HDC) -> *mut GpGraphics {
+    unsafe {
+        let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(hdc, &mut graphics) != 0 || graphics.is_null() {
+            return std::ptr::null_mut();
+        }
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+        graphics
     }
 }
 

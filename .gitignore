@@ -1,7 +1,16 @@
 /target
 *.tmp
 airo.cfg
+airo.cfg.bak
 airo-tweaks.bak
+airo-usage.txt
+airo-usage.txt.bak
 airo.log
 airo.log.1
+airo-crash.log
+airo-crash.log.1
+airo-usage.csv
+airo-diagnostics.txt
+airo.probe
+airo.*.probe
 /engine

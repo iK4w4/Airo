@@ -14,19 +14,37 @@ use super::super::paint::Paint;
 use super::super::state::{Act, UiState};
 use super::super::theme;
 
-pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dyn Fn(&str) -> HICON) {
+pub fn draw(
+    p: &Paint,
+    ui: &mut UiState,
+    snap: &Snapshot,
+    body: Rect,
+    icons: &dyn Fn(&str) -> HICON,
+) {
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let rate = chrome::engine_ok(snap);
     let cols = layout::apps_cols(body, s, rate);
     let rh = layout::row_height(s);
 
-    // Filter by name or full path.
+    // Filter by name, full path, or the state line's word, so
+    // "blocked" / "limited" / "schedule" list just the apps a
+    // rule holds.
     let q = ui.search().to_lowercase();
     let mut rows: Vec<&AppRow> = snap
         .apps
         .iter()
-        .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q) || a.path.contains(&q))
+        .filter(|a| {
+            fmt::contains_lower(&a.name, &q)
+                || fmt::contains_lower(&a.path, &q)
+                || fmt::app_state_matches(
+                    a.blocked,
+                    a.mode,
+                    a.scheduled == Some(a.mode),
+                    a.running,
+                    &q,
+                )
+        })
         .collect();
     rows.sort_by(|a, b| AppRow::order(a, b, ui.sort, ui.sort_desc));
 
@@ -34,31 +52,92 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
     let hh = sc(layout::LIST_HEAD_H);
     let hr = Rect::new(body.x, body.y, body.w, hh);
     let at_head = |r: Rect| Rect::new(r.x, hr.y, r.w, hh);
-    heading(p, ui, at_head(Rect::new(cols.icon.x, 0, cols.name.right() - cols.icon.x, 0)), "APP", Some(SortKey::Name), false);
-    heading(p, ui, at_head(Rect::new(cols.down.x, 0, cols.down.w - sc(40), 0)), "DOWN", Some(SortKey::Down), true);
-    heading(p, ui, at_head(Rect::new(cols.up.x, 0, cols.up.w - sc(40), 0)), "UP", Some(SortKey::Up), true);
-    heading(p, ui, at_head(Rect::new(cols.session.x, 0, cols.session.w, 0)), "SESSION", Some(SortKey::Session), true);
-    heading(p, ui, at_head(cols.spark), "ACTIVITY", Some(SortKey::Total), false);
-    p.line(body.x + sc(layout::PAD), hr.bottom() - 1, body.right() - sc(layout::PAD), hr.bottom() - 1, theme::BORDER);
+    heading(
+        p,
+        ui,
+        at_head(Rect::new(
+            cols.icon.x,
+            0,
+            cols.name.right() - cols.icon.x,
+            0,
+        )),
+        fmt::APP_HEADINGS[0].0,
+        fmt::APP_HEADINGS[0].1,
+        Some(SortKey::Name),
+        false,
+    );
+    heading(
+        p,
+        ui,
+        at_head(Rect::new(cols.down.x, 0, cols.down.w - sc(40), 0)),
+        fmt::APP_HEADINGS[1].0,
+        fmt::APP_HEADINGS[1].1,
+        Some(SortKey::Down),
+        true,
+    );
+    heading(
+        p,
+        ui,
+        at_head(Rect::new(cols.up.x, 0, cols.up.w - sc(40), 0)),
+        fmt::APP_HEADINGS[2].0,
+        fmt::APP_HEADINGS[2].1,
+        Some(SortKey::Up),
+        true,
+    );
+    heading(
+        p,
+        ui,
+        at_head(Rect::new(cols.session.x, 0, cols.session.w, 0)),
+        fmt::APP_HEADINGS[3].0,
+        fmt::APP_HEADINGS[3].1,
+        Some(SortKey::Session),
+        true,
+    );
+    heading(
+        p,
+        ui,
+        at_head(cols.spark),
+        fmt::APP_HEADINGS[4].0,
+        fmt::APP_HEADINGS[4].1,
+        Some(SortKey::Total),
+        false,
+    );
+    p.line(
+        body.x + sc(layout::PAD),
+        hr.bottom() - 1,
+        body.right() - sc(layout::PAD),
+        hr.bottom() - 1,
+        theme::BORDER,
+    );
 
     let list = Rect::new(body.x, hr.bottom(), body.w, (body.h - hh).max(0));
-    ui.list_rect = list;
 
     // Hold the order still under the pointer: rows that were on
     // screen keep their places; new apps join at the end.
     if ui.mouse_in(list) {
         if let Some(order) = &ui.frozen {
-            let pos = |path: &str| order.iter().position(|p| p == path).unwrap_or(usize::MAX);
-            rows.sort_by_key(|a| pos(&a.path));
+            crate::model::hold_order(&mut rows, order, |a| &a.path);
         }
     }
-    ui.frozen = Some(rows.iter().map(|a| a.path.clone()).collect());
+    crate::model::remember_order(&mut ui.frozen, &rows, |a| &a.path);
 
     if rows.is_empty() {
         if q.is_empty() {
-            chrome::empty(p, ui, list, "No network activity yet", "Apps appear here as soon as they send or receive data.");
+            chrome::empty(
+                p,
+                ui,
+                list,
+                "No network activity yet",
+                "Apps appear here as soon as they send or receive data.",
+            );
         } else {
-            chrome::empty(p, ui, list, &format!("No apps match \u{201c}{}\u{201d}", ui.search()), "Search matches app names and file paths.");
+            chrome::empty(
+                p,
+                ui,
+                list,
+                &format!("No apps match \u{201c}{}\u{201d}", ui.search()),
+                "Search matches app names, file paths and states like blocked or limited.",
+            );
         }
         return;
     }
@@ -76,7 +155,17 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, icons: &dy
             continue;
         }
         let protected = snap.focus && snap.protected.as_deref() == Some(rows[i].path.as_str());
-        row(p, ui, rows[i], rr, &cols, icons, rate, protected, snap.filter_error.is_none());
+        row(
+            p,
+            ui,
+            rows[i],
+            rr,
+            &cols,
+            icons,
+            rate,
+            protected,
+            snap.filter_error.is_none(),
+        );
     }
     ui.clip = None;
     p.restore(saved);
@@ -101,26 +190,50 @@ fn row(
     // The row's own region comes first, so the buttons pushed
     // after it win the hit test; its index gives the hover.
     let idx = ui.next();
-    let row_hover = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
+    let row_hover =
+        ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
     // Whole row opens detail; buttons pushed later win the hit
     // test, right-click still gets the menu everywhere.
     if a.is_file() {
-        ui.push_ctx(rr, Act::AppDetail(a.path.clone()), Act::AppMenu(a.path.clone()));
+        ui.push_ctx(
+            rr,
+            Act::AppDetail(a.path.clone()),
+            Act::AppMenu(a.path.clone()),
+        );
     } else {
         ui.push_ctx(rr, Act::None, Act::AppMenu(a.path.clone()));
     }
     ui.tip(a.path.clone());
     if row_hover {
-        p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad - sc(6), rr.h - sc(4)), sc(8), theme::SURFACE, None);
+        p.round(
+            Rect::new(
+                rr.x + pad / 2,
+                rr.y + sc(2),
+                rr.w - pad - sc(6),
+                rr.h - sc(4),
+            ),
+            sc(8),
+            theme::SURFACE,
+            None,
+        );
     }
     let mid = rr.y + rr.h / 2;
 
     // Icon.
-    let ir = Rect::new(cols.icon.x, mid - cols.icon.h / 2, cols.icon.w, cols.icon.h);
+    // center_in, like the action buttons: halving mid and the
+    // icon separately put the odd pixel above at 125%/175%,
+    // a pixel below the buttons' center.
+    let ir = cols.icon.center_in(rr, cols.icon.h);
     let h = icons(&a.path);
     if h.is_null() {
         p.round(ir, sc(5), theme::SURFACE_HI, None);
-        let letter = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        let letter = a
+            .name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
         p.text_center(ir, &letter, p.fonts.small, theme::MUTED);
     } else {
         p.icon(ir, h);
@@ -130,16 +243,39 @@ fn row(
     // The name area opens the detail panel; the row's own region
     // still answers right-click everywhere.
     let (state, state_color) = state_line(a, protected, rate, filter_ok);
-    let name_color = if a.blocked || !a.running { theme::MUTED } else { theme::TEXT };
+    let name_color = if a.blocked || !a.running {
+        theme::MUTED
+    } else {
+        theme::TEXT
+    };
     let display = display_name(&a.name);
     if state.is_empty() {
-        p.text(Rect::new(cols.name.x, rr.y, cols.name.w, rr.h), &display, p.fonts.text, name_color);
+        p.text(
+            Rect::new(cols.name.x, rr.y, cols.name.w, rr.h),
+            &display,
+            p.fonts.text,
+            name_color,
+        );
     } else {
-        p.text(Rect::new(cols.name.x, mid - sc(17), cols.name.w, sc(18)), &display, p.fonts.text, name_color);
-        p.text(Rect::new(cols.name.x, mid + sc(1), cols.name.w, sc(16)), &state, p.fonts.small, state_color);
+        p.text(
+            Rect::new(cols.name.x, mid - sc(17), cols.name.w, sc(18)),
+            &display,
+            p.fonts.text,
+            name_color,
+        );
+        p.text(
+            Rect::new(cols.name.x, mid + sc(1), cols.name.w, sc(16)),
+            &state,
+            p.fonts.small,
+            state_color,
+        );
     }
     if a.is_file() {
-        ui.push_ctx(Rect::new(cols.name.x, rr.y, cols.name.w, rr.h), Act::AppDetail(a.path.clone()), Act::AppMenu(a.path.clone()));
+        ui.push_ctx(
+            Rect::new(cols.name.x, rr.y, cols.name.w, rr.h),
+            Act::AppDetail(a.path.clone()),
+            Act::AppMenu(a.path.clone()),
+        );
         ui.tip("Details: six-minute graph, schedule and actions. Right-click for more.");
     }
 
@@ -148,17 +284,36 @@ fn row(
         let (v, u) = fmt::rate(bps);
         let uw = sc(36);
         let live = bps >= 1.0;
-        p.text_right(Rect::new(r.x, rr.y, r.w - uw - sc(4), rr.h), &v, p.fonts.num, if live { theme::TEXT } else { theme::FAINT });
-        p.text(Rect::new(r.right() - uw, rr.y, uw, rr.h), u, p.fonts.small, if live { unit_color } else { theme::FAINT });
+        p.text_right(
+            Rect::new(r.x, rr.y, r.w - uw - sc(4), rr.h),
+            &v,
+            p.fonts.num,
+            if live { theme::TEXT } else { theme::FAINT },
+        );
+        p.text(
+            Rect::new(r.right() - uw, rr.y, uw, rr.h),
+            u,
+            p.fonts.small,
+            if live { unit_color } else { theme::FAINT },
+        );
     };
     rate_slot(cols.down, a.down, theme::DOWN_C);
     rate_slot(cols.up, a.up, theme::UP_C);
     if cols.session.w > 0 {
         let (v, u) = fmt::bytes(a.session_down + a.session_up);
-        p.text_right(Rect::new(cols.session.x, rr.y, cols.session.w, rr.h), &format!("{v} {u}"), p.fonts.num, theme::MUTED);
+        p.text_right(
+            Rect::new(cols.session.x, rr.y, cols.session.w, rr.h),
+            &format!("{v} {u}"),
+            p.fonts.num,
+            theme::MUTED,
+        );
     }
     if cols.spark.w > 0 {
-        spark(p, a, Rect::new(cols.spark.x, mid - sc(11), cols.spark.w, sc(22)));
+        spark(
+            p,
+            a,
+            Rect::new(cols.spark.x, 0, cols.spark.w, sc(22)).center_in(rr, sc(22)),
+        );
     }
 
     // Actions. The System pseudo app has none: it is not a file,
@@ -173,7 +328,20 @@ fn row(
         // not stop the schedule.
         let sched_boost = a.scheduled == Some(Mode::Boost) && a.manual_mode != Mode::Boost;
         let on = a.mode == Mode::Boost && !a.blocked;
-        button(p, ui, at(cols.boost), "Boost", Act::Mode(a.path.clone(), Mode::Boost), if sched_boost && !a.blocked { BtnStyle::OnSched } else if on { BtnStyle::On } else { BtnStyle::Ghost });
+        button(
+            p,
+            ui,
+            at(cols.boost),
+            "Boost",
+            Act::Mode(a.path.clone(), Mode::Boost),
+            if sched_boost && !a.blocked {
+                BtnStyle::OnSched
+            } else if on {
+                BtnStyle::On
+            } else {
+                BtnStyle::Ghost
+            },
+        );
         ui.tip(if sched_boost {
             "Boosted by a schedule. Click to also set a manual Boost rule; edit the schedule to stop it.".to_string()
         } else if on {
@@ -184,7 +352,20 @@ fn row(
         let sched_limit = a.scheduled == Some(Mode::Limit) && a.manual_mode != Mode::Limit;
         let on = a.mode == Mode::Limit && !a.blocked;
         let (v, u) = fmt::rate(a.limit_kb as f64 * 1000.0);
-        button(p, ui, at(cols.limit), "Limit", Act::Mode(a.path.clone(), Mode::Limit), if sched_limit && !a.blocked { BtnStyle::OnSched } else if on { BtnStyle::On } else { BtnStyle::Ghost });
+        button(
+            p,
+            ui,
+            at(cols.limit),
+            "Limit",
+            Act::Mode(a.path.clone(), Mode::Limit),
+            if sched_limit && !a.blocked {
+                BtnStyle::OnSched
+            } else if on {
+                BtnStyle::On
+            } else {
+                BtnStyle::Ghost
+            },
+        );
         ui.tip(if sched_limit {
             format!("Limited to {v} {u} each way by a schedule. Click to also set a manual Limit; edit the schedule to stop it.")
         } else if on {
@@ -193,7 +374,18 @@ fn row(
             format!("Cap this app at {v} {u} each way. Its own rate lives in the app detail (click the name).")
         });
     }
-    button(p, ui, at(cols.block), if a.blocked { "Blocked" } else { "Block" }, Act::Block(a.path.clone()), if a.blocked { BtnStyle::OnBad } else { BtnStyle::Ghost });
+    button(
+        p,
+        ui,
+        at(cols.block),
+        if a.blocked { "Blocked" } else { "Block" },
+        Act::Block(a.path.clone()),
+        if a.blocked {
+            BtnStyle::OnBad
+        } else {
+            BtnStyle::Ghost
+        },
+    );
     ui.tip(if a.blocked && !a.block_live {
         "Block is saved but Windows has not accepted the filter yet. Airo keeps retrying. Click to cancel the rule."
     } else if a.blocked {
@@ -201,19 +393,37 @@ fn row(
     } else {
         "Cut this app off the network with the Windows firewall"
     });
-    button(p, ui, at(cols.more), "\u{22ef}", Act::AppMenu(a.path.clone()), BtnStyle::Ghost);
+    button(
+        p,
+        ui,
+        at(cols.more),
+        "\u{22ef}",
+        Act::AppMenu(a.path.clone()),
+        BtnStyle::Ghost,
+    );
     ui.tip("More: connections, file location, copy path, end process");
 }
 
 /// "chrome.exe" reads as "chrome": the extension adds nothing.
 fn display_name(name: &str) -> String {
     match name.len().checked_sub(4) {
-        Some(cut) if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".exe") && cut > 0 => name[..cut].to_string(),
+        Some(cut)
+            if name.is_char_boundary(cut)
+                && name[cut..].eq_ignore_ascii_case(".exe")
+                && cut > 0 =>
+        {
+            name[..cut].to_string()
+        }
         _ => name.to_string(),
     }
 }
 
-fn state_line(a: &AppRow, protected: bool, rate: bool, filter_ok: bool) -> (String, windows_sys::Win32::Foundation::COLORREF) {
+fn state_line(
+    a: &AppRow,
+    protected: bool,
+    rate: bool,
+    filter_ok: bool,
+) -> (String, windows_sys::Win32::Foundation::COLORREF) {
     if !a.is_file() {
         return ("Windows kernel traffic".into(), theme::FAINT);
     }
@@ -221,18 +431,31 @@ fn state_line(a: &AppRow, protected: bool, rate: bool, filter_ok: bool) -> (Stri
         // Never claim a block that is not being enforced: the
         // rule is saved, the firewall is not applying it.
         if !filter_ok || !a.block_live {
-            return ("Block saved \u{b7} not enforced yet, retrying".into(), theme::WARN);
+            return (
+                "Block saved \u{b7} not enforced yet, retrying".into(),
+                theme::WARN,
+            );
         }
         return ("Blocked from the network".into(), theme::BAD);
     }
     if !rate && a.mode != Mode::Free {
-        let what = if a.mode == Mode::Boost { "Boost" } else { "Limit" };
-        return (format!("{what} paused \u{b7} rate controls are off"), theme::WARN);
+        let what = if a.mode == Mode::Boost {
+            "Boost"
+        } else {
+            "Limit"
+        };
+        return (
+            format!("{what} paused \u{b7} rate controls are off"),
+            theme::WARN,
+        );
     }
     match a.mode {
         Mode::Boost => {
             if a.scheduled == Some(Mode::Boost) {
-                ("Boosted by a schedule \u{b7} sent first".into(), theme::ACCENT_SOFT)
+                (
+                    "Boosted by a schedule \u{b7} sent first".into(),
+                    theme::ACCENT_SOFT,
+                )
             } else {
                 ("Boosted \u{b7} sent first".into(), theme::ACCENT_SOFT)
             }
@@ -240,7 +463,10 @@ fn state_line(a: &AppRow, protected: bool, rate: bool, filter_ok: bool) -> (Stri
         Mode::Limit => {
             let (v, u) = fmt::rate(a.limit_kb as f64 * 1000.0);
             if a.scheduled == Some(Mode::Limit) {
-                (format!("Limited to {v} {u} each way by a schedule"), theme::ACCENT_SOFT)
+                (
+                    format!("Limited to {v} {u} each way by a schedule"),
+                    theme::ACCENT_SOFT,
+                )
             } else {
                 (format!("Limited to {v} {u} each way"), theme::ACCENT_SOFT)
             }
@@ -263,7 +489,7 @@ fn state_line(a: &AppRow, protected: bool, rate: bool, filter_ok: bool) -> (Stri
 /// The row's mini graph: the last 24 seconds of total speed,
 /// scaled to its own peak, as a soft area under a line.
 fn spark(p: &Paint, a: &AppRow, r: Rect) {
-    let h = &a.hist;
+    let h = a.hist();
     if h.len() < 2 || r.w < 8 {
         return;
     }

@@ -7,17 +7,25 @@ use crate::core::settings::{Mode, Schedule};
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{panel_rect, sc as scale_px, Act, UiState};
 use super::super::theme;
 
-pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedule, has_existing: bool) {
+pub fn draw(
+    p: &Paint,
+    ui: &mut UiState,
+    body: Rect,
+    path: &str,
+    draft: &Schedule,
+    has_existing: bool,
+) {
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
-    let w = sc(520).min(body.w - sc(40));
-    let h = sc(300).min(body.h - sc(20)).max(sc(120));
-    let x = body.x + (body.w - w) / 2;
-    let y = body.y + (body.h - h) / 2;
-    let panel = Rect::new(x, y, w, h);
+    // Clamped inside the body (the old sc(120) floor could
+    // overshoot over the status bar); the layout compresses
+    // to the panel it gets instead of the summary painting
+    // over the button row at minimum height with a banner.
+    let panel = panel_rect(body, sc(520), sc(300), sc(40), sc(20));
+    let lay = sched_layout(panel.h, s);
     p.round(panel, sc(12), theme::SURFACE, Some(theme::BORDER_HI));
     // Swallow clicks on the panel itself (controls pushed
     // after win): a click on padding must not discard the
@@ -25,65 +33,136 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
     ui.push(panel, Act::None);
 
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    p.text(Rect::new(panel.x + sc(20), panel.y + sc(16), panel.w - sc(40), sc(24)), &format!("Schedule for {name}"), p.fonts.title, theme::TEXT);
     p.text(
-        Rect::new(panel.x + sc(20), panel.y + sc(44), panel.w - sc(40), sc(18)),
-        "The rule applies only during these hours, every week.",
-        p.fonts.small,
-        theme::FAINT,
+        Rect::new(
+            panel.x + sc(20),
+            panel.y + lay.title_y,
+            panel.w - sc(40),
+            sc(24),
+        ),
+        &format!("Schedule for {name}"),
+        p.fonts.title,
+        theme::TEXT,
     );
+    if lay.subtitle {
+        p.text(
+            Rect::new(panel.x + sc(20), panel.y + sc(44), panel.w - sc(40), sc(18)),
+            "The rule applies only during these hours, every week.",
+            p.fonts.small,
+            theme::FAINT,
+        );
+    }
 
     // Mode: Limit or Boost.
-    let mut cy = panel.y + sc(76);
-    p.text(Rect::new(panel.x + sc(20), cy, sc(80), sc(28)), "Rule", p.fonts.small, theme::MUTED);
+    let mut cy = panel.y + lay.row_tops[0];
+    p.text(
+        Rect::new(panel.x + sc(20), cy, sc(80), lay.row_h),
+        "Rule",
+        p.fonts.small,
+        theme::MUTED,
+    );
     let mut bx = panel.x + sc(110);
     for (mode, label) in [(Mode::Limit, "Limit"), (Mode::Boost, "Boost")] {
         let bw = p.text_width(label, p.fonts.small) + sc(28);
         let on = draft.mode == mode;
-        chrome::button(p, ui, Rect::new(bx, cy, bw, sc(28)), label, Act::SchedMode(mode), if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
-        ui.tip("Click to choose this rule");
+        chrome::button(
+            p,
+            ui,
+            Rect::new(bx, cy, bw, lay.row_h),
+            label,
+            Act::SchedMode(mode),
+            if on {
+                chrome::BtnStyle::On
+            } else {
+                chrome::BtnStyle::Ghost
+            },
+        );
+        ui.tip("Choose this rule");
         bx += bw + sc(8);
     }
-    cy += sc(44);
+    cy = panel.y + lay.row_tops[1];
 
     // Start and end, typed HH:MM.
-    p.text(Rect::new(panel.x + sc(20), cy, sc(80), sc(28)), "From", p.fonts.small, theme::MUTED);
-    let fr = Rect::new(panel.x + sc(110), cy, sc(96), sc(28));
+    p.text(
+        Rect::new(panel.x + sc(20), cy, sc(80), lay.row_h),
+        "From",
+        p.fonts.small,
+        theme::MUTED,
+    );
+    let fr = Rect::new(panel.x + sc(110), cy, sc(96), lay.row_h);
     p.round(fr, sc(7), theme::BG, Some(theme::BORDER));
     p.text_center(fr, &min_label(draft.start_min), p.fonts.num, theme::TEXT);
     ui.push(fr, Act::SchedTime(true));
-    ui.tip("Click to type the start time (HH:MM)");
-    p.text(Rect::new(fr.right() + sc(16), cy, sc(40), sc(28)), "To", p.fonts.small, theme::MUTED);
-    let tr = Rect::new(fr.right() + sc(56), cy, sc(96), sc(28));
+    ui.tip("Type the start time (HH:MM)");
+    p.text(
+        Rect::new(fr.right() + sc(16), cy, sc(40), lay.row_h),
+        "To",
+        p.fonts.small,
+        theme::MUTED,
+    );
+    let tr = Rect::new(fr.right() + sc(56), cy, sc(96), lay.row_h);
     p.round(tr, sc(7), theme::BG, Some(theme::BORDER));
     p.text_center(tr, &min_label(draft.end_min), p.fonts.num, theme::TEXT);
     ui.push(tr, Act::SchedTime(false));
-    ui.tip("Click to type the end time (HH:MM)");
-    cy += sc(44);
+    ui.tip("Type the end time (HH:MM)");
+    cy = panel.y + lay.row_tops[2];
 
     // Days.
-    p.text(Rect::new(panel.x + sc(20), cy, sc(80), sc(28)), "Days", p.fonts.small, theme::MUTED);
+    p.text(
+        Rect::new(panel.x + sc(20), cy, sc(80), lay.row_h),
+        "Days",
+        p.fonts.small,
+        theme::MUTED,
+    );
     let mut dx = panel.x + sc(110);
     for (i, label) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
         let on = draft.days & (1 << i) != 0;
-        let dr = Rect::new(dx, cy, sc(34), sc(28));
-        chrome::button(p, ui, dr, label, Act::SchedDay(1 << i), if on { chrome::BtnStyle::On } else { chrome::BtnStyle::Ghost });
-        ui.tip(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i]);
+        let dr = Rect::new(dx, cy, sc(34), lay.row_h);
+        chrome::button(
+            p,
+            ui,
+            dr,
+            label,
+            Act::SchedDay(1 << i),
+            if on {
+                chrome::BtnStyle::On
+            } else {
+                chrome::BtnStyle::Ghost
+            },
+        );
+        ui.tip(
+            [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ][i],
+        );
         dx += sc(38);
     }
-    cy += sc(48);
+    cy = panel.y + lay.summary_y.unwrap_or(lay.button_y);
 
     // Summary line, in plain words.
     let summary = format!(
         "{} {} from {} to {}, {}.",
-        if draft.mode == Mode::Limit { "Limit" } else { "Boost" },
+        if draft.mode == Mode::Limit {
+            "Limit"
+        } else {
+            "Boost"
+        },
         name,
         min_label(draft.start_min),
         min_label(draft.end_min),
         draft.days_label().to_lowercase()
     );
     let invalid = draft.days == 0 || draft.start_min == draft.end_min;
-    if draft.days == 0 {
+    if lay.summary_y.is_none() {
+        // Clamped too short for the summary line: the
+        // controls keep the room, nothing overlaps.
+    } else if draft.days == 0 {
         p.text(
             Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
             "No days picked: this schedule would never run.",
@@ -98,22 +177,275 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, path: &str, draft: &Schedul
             theme::WARN,
         );
     } else {
-        p.text(Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)), &summary, p.fonts.small, theme::ACCENT_SOFT);
+        p.text(
+            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
+            &summary,
+            p.fonts.small,
+            theme::ACCENT_SOFT,
+        );
     }
 
     // Buttons.
-    let by = panel.bottom() - sc(52);
+    let by = panel.y + lay.button_y;
     let bw = p.text_width("Save schedule", p.fonts.small) + sc(28);
-    let sr = Rect::new(panel.right() - sc(20) - bw, by, bw, sc(32));
-    chrome::button(p, ui, sr, "Save schedule", Act::ConfirmAccept, if invalid { chrome::BtnStyle::Ghost } else { chrome::BtnStyle::On });
-    ui.tip(if invalid { "Pick days and a real window first" } else { "Save this schedule" });
+    let sr = Rect::new(panel.right() - sc(20) - bw, by, bw, lay.button_h);
+    chrome::button(
+        p,
+        ui,
+        sr,
+        "Save schedule",
+        Act::ConfirmAccept,
+        if invalid {
+            chrome::BtnStyle::Ghost
+        } else {
+            chrome::BtnStyle::On
+        },
+    );
+    ui.tip(if invalid {
+        "Pick days and a real window first"
+    } else {
+        "Save this schedule"
+    });
     let cw = p.text_width("Cancel", p.fonts.small) + sc(28);
-    chrome::button(p, ui, Rect::new(sr.x - sc(8) - cw, by, cw, sc(32)), "Cancel", Act::ConfirmCancel, chrome::BtnStyle::Ghost);
+    chrome::button(
+        p,
+        ui,
+        Rect::new(sr.x - sc(8) - cw, by, cw, lay.button_h),
+        "Cancel",
+        Act::ConfirmCancel,
+        chrome::BtnStyle::Ghost,
+    );
     ui.tip("Close without saving");
     if has_existing {
         let rw = p.text_width("Remove", p.fonts.small) + sc(28);
-        chrome::button(p, ui, Rect::new(panel.x + sc(20), by, rw, sc(32)), "Remove", Act::ScheduleClear(path.to_string()), chrome::BtnStyle::Ghost);
+        chrome::button(
+            p,
+            ui,
+            Rect::new(panel.x + sc(20), by, rw, lay.button_h),
+            "Remove",
+            Act::ScheduleClear(path.to_string()),
+            chrome::BtnStyle::Ghost,
+        );
         ui.tip("Delete this schedule; the app keeps its manual rule");
+    }
+}
+
+/// Vertical layout of the schedule editor at a given panel
+/// height. Full size is the old layout; a shorter panel
+/// compresses row pitch first — at minimum height with a
+/// banner the summary used to overlap the button row by
+/// sc(6), sc(12) at 200% — then yields the summary, the
+/// subtitle and row height, so nothing ever overlaps and
+/// the buttons stay inside the panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SchedLayout {
+    title_y: i32,
+    subtitle: bool,
+    row_tops: [i32; 3],
+    row_h: i32,
+    summary_y: Option<i32>,
+    button_y: i32,
+    button_h: i32,
+}
+
+fn sched_layout(panel_h: i32, s: f32) -> SchedLayout {
+    let sc = |v: i32| scale_px(v, s);
+    let mut header_h = sc(76);
+    let mut pitches = [sc(44), sc(44), sc(48)];
+    let mut row_h = sc(28);
+    let mut summary = true;
+    let mut summary_gap = sc(16);
+    let mut subtitle = true;
+    let mut button_h = sc(32);
+    let mut button_pad = sc(20);
+    let total = |header_h: i32,
+                 pitches: [i32; 3],
+                 summary: bool,
+                 summary_gap: i32,
+                 button_h: i32,
+                 button_pad: i32| {
+        header_h
+            + pitches.iter().sum::<i32>()
+            + if summary { sc(20) + summary_gap } else { 0 }
+            + button_h
+            + button_pad
+    };
+    let over = |header_h, pitches, summary, summary_gap, button_h, button_pad| {
+        total(
+            header_h,
+            pitches,
+            summary,
+            summary_gap,
+            button_h,
+            button_pad,
+        ) > panel_h
+    };
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        summary_gap = sc(8);
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        pitches = [sc(38), sc(38), sc(42)];
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        header_h = sc(68);
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        pitches = [sc(34), sc(34), sc(38)];
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        header_h = sc(64);
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        pitches = [sc(32), sc(32), sc(36)];
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        summary = false;
+        summary_gap = 0;
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        subtitle = false;
+        header_h = sc(46);
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        row_h = sc(24);
+        pitches = [sc(28), sc(28), sc(32)];
+        button_h = sc(28);
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        header_h = sc(42);
+        row_h = sc(20);
+        pitches = [sc(24), sc(24), sc(28)];
+        button_h = sc(24);
+        button_pad = sc(12);
+    }
+    // Extreme clamp: rows and header shrink to whatever is
+    // left rather than painting past the bottom border.
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        let excess = total(
+            header_h,
+            pitches,
+            summary,
+            summary_gap,
+            button_h,
+            button_pad,
+        ) - panel_h;
+        let cut = ((excess + 2) / 3).min(row_h);
+        row_h -= cut;
+        for pitch in &mut pitches {
+            *pitch = (*pitch - cut).max(row_h);
+        }
+    }
+    if over(
+        header_h,
+        pitches,
+        summary,
+        summary_gap,
+        button_h,
+        button_pad,
+    ) {
+        let excess = total(
+            header_h,
+            pitches,
+            summary,
+            summary_gap,
+            button_h,
+            button_pad,
+        ) - panel_h;
+        let cut = excess.min(header_h);
+        header_h -= cut;
+        button_h = (button_h - (excess - cut)).max(0);
+        button_pad = 0;
+    }
+    let row_tops = [
+        header_h,
+        header_h + pitches[0],
+        header_h + pitches[0] + pitches[1],
+    ];
+    SchedLayout {
+        title_y: sc(16).min(((header_h - sc(24)) / 2).max(0)),
+        subtitle,
+        row_tops,
+        row_h,
+        summary_y: summary.then_some(row_tops[2] + pitches[2]),
+        button_y: panel_h - button_pad - button_h,
+        button_h,
     }
 }
 
@@ -172,6 +504,66 @@ mod tests {
         assert_eq!(min_label(1080), "18:00");
         assert_eq!(min_label(0), "00:00");
         assert_eq!(min_label(1439), "23:59");
+    }
+
+    #[test]
+    fn schedule_content_fits_every_clamped_panel() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for panel_h in (0..=scale_px(400, s)).step_by(5) {
+                let lay = sched_layout(panel_h, s);
+                // Rows never overlap each other or the header.
+                assert!(lay.row_tops[0] >= 0, "scale {s} h {panel_h}");
+                assert!(
+                    lay.row_tops[1] >= lay.row_tops[0] + lay.row_h,
+                    "scale {s} h {panel_h}: {lay:?}"
+                );
+                assert!(
+                    lay.row_tops[2] >= lay.row_tops[1] + lay.row_h,
+                    "scale {s} h {panel_h}: {lay:?}"
+                );
+                // Summary clears the button row; buttons are
+                // inside the panel.
+                if let Some(y) = lay.summary_y {
+                    assert!(y >= lay.row_tops[2] + lay.row_h, "scale {s} h {panel_h}");
+                    assert!(
+                        y + scale_px(20, s) <= lay.button_y,
+                        "scale {s} h {panel_h}: {lay:?}"
+                    );
+                }
+                assert!(lay.button_y >= lay.row_tops[2] + lay.row_h || lay.button_h == 0);
+                assert!(
+                    lay.button_y + lay.button_h <= panel_h,
+                    "scale {s} h {panel_h}"
+                );
+                if lay.subtitle {
+                    assert!(lay.row_tops[0] >= scale_px(62, s), "scale {s} h {panel_h}");
+                }
+            }
+            // Full size is the old layout exactly.
+            let lay = sched_layout(scale_px(300, s), s);
+            assert_eq!(
+                lay.row_tops,
+                [scale_px(76, s), scale_px(120, s), scale_px(164, s)]
+            );
+            assert_eq!(lay.summary_y, Some(scale_px(212, s)));
+            assert_eq!(lay.button_y, scale_px(248, s));
+            // Minimum height with a two-line banner: the
+            // summary used to overlap the buttons by sc(6)
+            // (sc(12) at 200%); now pitch compresses and the
+            // summary stays, clear of the buttons.
+            let body_h = scale_px(500, s)
+                - scale_px(56, s)
+                - scale_px(52, s)
+                - scale_px(30, s)
+                - scale_px(64, s);
+            let panel_h = scale_px(300, s).min(body_h - scale_px(20, s));
+            let lay = sched_layout(panel_h, s);
+            let summary_y = lay.summary_y.expect("summary kept at minimum height");
+            assert!(
+                summary_y + scale_px(20, s) <= lay.button_y,
+                "scale {s}: {lay:?}"
+            );
+        }
     }
 
     #[test]

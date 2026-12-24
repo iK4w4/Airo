@@ -16,17 +16,29 @@ pub struct Val {
 
 impl Val {
     pub fn dword(v: u32) -> Self {
-        Self { kind: REG_DWORD, bytes: v.to_le_bytes().to_vec() }
+        Self {
+            kind: REG_DWORD,
+            bytes: v.to_le_bytes().to_vec(),
+        }
     }
     pub fn sz(s: &str) -> Self {
         let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        Self { kind: REG_SZ, bytes: w.iter().flat_map(|u| u.to_le_bytes()).collect() }
+        Self {
+            kind: REG_SZ,
+            bytes: w.iter().flat_map(|u| u.to_le_bytes()).collect(),
+        }
     }
     pub fn as_sz(&self) -> Option<String> {
         if self.kind != REG_SZ {
             return None;
         }
-        let u: Vec<u16> = self.bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let u: Vec<u16> = self
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
         Some(from_wide(&u))
     }
 }
@@ -52,15 +64,37 @@ pub fn read(root: HKEY, key: &str, name: &str) -> Result<Option<Val>, u32> {
             attempt += 1;
             let mut kind = 0u32;
             let mut len = 0u32;
-            let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len);
+            let rc = RegQueryValueExW(
+                h,
+                n.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut len,
+            );
             if rc == ERROR_FILE_NOT_FOUND {
                 break Ok(None);
             }
             if rc != ERROR_SUCCESS {
                 break Err(rc);
             }
+            // A value Airo snapshots or verifies is a small
+            // setting; a planted multi-megabyte value under a
+            // snapshot target must not be read whole elevated
+            // before the healability check can refuse it.
+            const MAX_VALUE_BYTES: u32 = 65_536;
+            if len > MAX_VALUE_BYTES {
+                break Err(ERROR_MORE_DATA);
+            }
             let mut bytes = vec![0u8; len as usize];
-            let rc = RegQueryValueExW(h, n.as_ptr(), std::ptr::null_mut(), &mut kind, bytes.as_mut_ptr(), &mut len);
+            let rc = RegQueryValueExW(
+                h,
+                n.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                bytes.as_mut_ptr(),
+                &mut len,
+            );
             if rc == ERROR_MORE_DATA && attempt < 3 {
                 continue;
             }
@@ -83,11 +117,28 @@ pub fn write_verified(root: HKEY, key: &str, name: &str, val: &Val) -> Result<()
     unsafe {
         let mut h: HKEY = std::ptr::null_mut();
         let mut disp = 0u32;
-        let rc = RegCreateKeyExW(root, k.as_ptr(), 0, std::ptr::null_mut(), 0, KEY_READ | KEY_WRITE, std::ptr::null(), &mut h, &mut disp);
+        let rc = RegCreateKeyExW(
+            root,
+            k.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            KEY_READ | KEY_WRITE,
+            std::ptr::null(),
+            &mut h,
+            &mut disp,
+        );
         if rc != ERROR_SUCCESS {
             return Err(format!("open {key} failed ({rc})"));
         }
-        let rc = RegSetValueExW(h, n.as_ptr(), 0, val.kind, val.bytes.as_ptr(), val.bytes.len() as u32);
+        let rc = RegSetValueExW(
+            h,
+            n.as_ptr(),
+            0,
+            val.kind,
+            val.bytes.as_ptr(),
+            val.bytes.len() as u32,
+        );
         RegCloseKey(h);
         if rc != ERROR_SUCCESS {
             return Err(format!("write {name} failed ({rc})"));
@@ -136,41 +187,94 @@ pub struct Snapshot {
 
 pub fn snapshot(root: HKEY, key: &str, name: &str) -> Result<Snapshot, String> {
     let orig = read(root, key, name).map_err(|rc| format!("snapshot {name} failed ({rc})"))?;
-    Ok(Snapshot { root: root as usize, key: key.to_string(), name: name.to_string(), orig })
+    Ok(Snapshot {
+        root: root as usize,
+        key: key.to_string(),
+        name: name.to_string(),
+        orig,
+    })
+}
+
+/// Whether the key itself exists. Restoring a value into a
+/// key that is gone (an adapter instance removed since the
+/// snapshot, a planted line naming one that never existed)
+/// must not create the key: write_verified creates, so the
+/// existence check belongs before it.
+pub fn key_exists(root: HKEY, key: &str) -> bool {
+    let k = wide(key);
+    unsafe {
+        let mut h: HKEY = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(root, k.as_ptr(), 0, KEY_READ, &mut h);
+        if rc == ERROR_SUCCESS {
+            RegCloseKey(h);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Snapshot {
     pub fn restore(&self) -> Result<(), String> {
         let root = self.root as HKEY;
         match &self.orig {
-            Some(v) => write_verified(root, &self.key, &self.name, v),
+            Some(v) => {
+                if !key_exists(root, &self.key) {
+                    return Err(format!("{} no longer exists", self.key));
+                }
+                write_verified(root, &self.key, &self.name, v)
+            }
             None => delete(root, &self.key, &self.name),
         }
     }
 
     pub fn serialize(&self) -> String {
         match &self.orig {
-            Some(v) => format!("v {} {} {} {} {}\n", self.root, hex(&self.key), hex(&self.name), v.kind, hex_bytes(&v.bytes)),
+            Some(v) => format!(
+                "v {} {} {} {} {}\n",
+                self.root,
+                hex(&self.key),
+                hex(&self.name),
+                v.kind,
+                hex_bytes(&v.bytes)
+            ),
             None => format!("a {} {} {}\n", self.root, hex(&self.key), hex(&self.name)),
         }
     }
 
     pub fn parse(line: &str) -> Option<Self> {
-        let mut it = line.split(' ');
-        let tag = it.next()?;
-        let root: usize = it.next()?.parse().ok()?;
-        let key = dehex(it.next()?)?;
-        let name = dehex(it.next()?)?;
-        let orig = match tag {
-            "v" => {
-                let kind: u32 = it.next()?.parse().ok()?;
-                let bytes = dehex_bytes(it.next()?)?;
+        // Exact shape only: a line with extra tokens, or a
+        // key/name/value longer than anything Airo records,
+        // is not a restore point. The caller keeps it
+        // verbatim and heals nothing from it.
+        let tok: Vec<&str> = line.split(' ').collect();
+        if tok.len() < 4 {
+            return None;
+        }
+        let root: usize = tok[1].parse().ok()?;
+        if tok[2].len() > 1_024 || tok[3].len() > 512 {
+            return None;
+        }
+        let key = dehex(tok[2])?;
+        let name = dehex(tok[3])?;
+        let orig = match tok[0] {
+            "v" if tok.len() == 6 => {
+                let kind: u32 = tok[4].parse().ok()?;
+                if tok[5].len() > 1_024 {
+                    return None;
+                }
+                let bytes = dehex_bytes(tok[5])?;
                 Some(Val { kind, bytes })
             }
-            "a" => None,
+            "a" if tok.len() == 4 => None,
             _ => return None,
         };
-        Some(Self { root, key, name, orig })
+        Some(Self {
+            root,
+            key,
+            name,
+            orig,
+        })
     }
 }
 
@@ -223,7 +327,10 @@ pub fn values(root: HKEY, key: &str) -> Vec<(String, Val)> {
                 continue; // oversized entry: skip it, keep going
             }
             data.truncate(data_len as usize);
-            out.push((String::from_utf16_lossy(&name[..name_len as usize]), Val { kind, bytes: data }));
+            out.push((
+                String::from_utf16_lossy(&name[..name_len as usize]),
+                Val { kind, bytes: data },
+            ));
         }
         RegCloseKey(h);
     }
@@ -243,7 +350,16 @@ pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
         loop {
             let mut buf = [0u16; 256];
             let mut len = buf.len() as u32;
-            let rc = RegEnumKeyExW(h, i, buf.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            let rc = RegEnumKeyExW(
+                h,
+                i,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
             if rc != ERROR_SUCCESS {
                 break;
             }

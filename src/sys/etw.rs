@@ -27,6 +27,8 @@ const SEND_IDS: [u16; 6] = [10, 14, 26, 30, 42, 58];
 const RECV_IDS: [u16; 4] = [11, 27, 43, 59];
 const V6_IDS: [u16; 5] = [26, 27, 30, 58, 59];
 const ERROR_ALREADY_EXISTS: u32 = 183;
+// The core constant must stay the real Windows bit.
+const _: () = assert!(crate::core::loss::UPDATE_LOG_FILE_MODE == EVENT_TRACE_REAL_TIME_MODE);
 /// FlushTimer is in milliseconds (Windows 8 and later).
 const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
 
@@ -86,20 +88,55 @@ impl Shared {
         std::mem::take(&mut lock(&self.agg).0)
     }
 
-    /// Events ETW dropped: real-time loss is silent otherwise.
-    pub fn events_lost(&self) -> u32 {
+    /// Cumulative loss counters plus pool allocated/free
+    /// buffers for this session; None when there is no
+    /// session or the query fails, so a failed read is
+    /// never mistaken for a clean one. The two loss
+    /// counters count different things and stay separate.
+    pub fn loss(&self) -> Option<crate::core::loss::Reading> {
         let s = lock(&self.session);
-        if let Some(handle) = *s {
-            let mut props = PropsBuf::new("Airo");
-            let rc = unsafe {
-                ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_QUERY)
-            };
-            if rc == 0 {
-                let p = unsafe { &*props.ptr() };
-                return p.EventsLost.saturating_add(p.RealTimeBuffersLost);
-            }
+        let handle = (*s)?;
+        let mut props = PropsBuf::new("Airo");
+        let rc = unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        if rc != 0 {
+            return None;
         }
-        0
+        let p = unsafe { &*props.ptr() };
+        Some(crate::core::loss::Reading {
+            events_lost: p.EventsLost,
+            buffers_lost: p.RealTimeBuffersLost,
+            allocated: p.NumberOfBuffers,
+            free: p.FreeBuffers,
+            ceiling: p.MaximumBuffers,
+        })
+    }
+
+    /// Raise the session's buffer-pool ceiling after loss.
+    /// MaximumBuffers is one of the few properties
+    /// ControlTrace can update live, and buffers are only
+    /// allocated as they fill, so a higher ceiling costs
+    /// nothing until a burst needs it. False when there is
+    /// no session or the update is refused.
+    pub fn grow_pool(&self, max_buffers: u32) -> bool {
+        let s = lock(&self.session);
+        let Some(handle) = *s else { return false };
+        let mut props = PropsBuf::for_update("Airo", max_buffers);
+        let rc = unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_UPDATE,
+            )
+        };
+        rc == 0
     }
 }
 
@@ -123,7 +160,7 @@ impl PropsBuf {
             (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
             (*props).BufferSize = 128;
             (*props).MinimumBuffers = 16;
-            (*props).MaximumBuffers = 64;
+            (*props).MaximumBuffers = crate::core::loss::START_MAX_BUFFERS;
             // Flush every 250 ms instead of every second, so the
             // half-second sampler sees fresh counts and speeds
             // follow reality closely instead of in 1 s bursts.
@@ -134,6 +171,23 @@ impl PropsBuf {
             for (i, ch) in wide.iter().enumerate() {
                 std::ptr::write_unaligned(dst.add(i), *ch);
             }
+        }
+        buf
+    }
+
+    /// Minimal properties for EVENT_TRACE_CONTROL_UPDATE:
+    /// MaximumBuffers is the change; FlushTimer 0 means
+    /// "leave it", but LogFileMode must name real-time
+    /// mode or the update turns delivery off.
+    fn for_update(name: &str, max_buffers: u32) -> Self {
+        let mut buf = PropsBuf::new(name);
+        unsafe {
+            let props = buf.0.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*props).BufferSize = 0;
+            (*props).MinimumBuffers = 0;
+            (*props).MaximumBuffers = max_buffers;
+            (*props).LogFileMode = crate::core::loss::UPDATE_LOG_FILE_MODE;
+            (*props).FlushTimer = 0;
         }
         buf
     }
@@ -160,10 +214,14 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             Some(s) => s,
             None => return,
         };
-        let data = std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize);
+        let data =
+            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize);
         let payload_pid = u32::from_le_bytes(data[0..4].try_into().unwrap());
         let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
-        let pid = if payload_pid != 0 { payload_pid } else { rec.EventHeader.ProcessId };
+        // Payload pid only: the header's ProcessId is whatever
+        // ran on that processor, not the socket owner, so a
+        // payload of 0 stays unattributed (wire totals only).
+        let pid = crate::core::attrib::event_pid(payload_pid, rec.EventHeader.ProcessId);
         let v6 = V6_IDS.contains(&id);
         // Payload carries daddr then saddr; the local end is
         // saddr on sends, daddr on receives.
@@ -175,7 +233,11 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             }
             let daddr: [u8; 16] = data[8..24].try_into().unwrap();
             let saddr: [u8; 16] = data[24..40].try_into().unwrap();
-            let (local, remote) = if is_send { (saddr, daddr) } else { (daddr, saddr) };
+            let (local, remote) = if is_send {
+                (saddr, daddr)
+            } else {
+                (daddr, saddr)
+            };
             let loop6 = |x: &[u8; 16]| {
                 (x[..15] == [0u8; 15] && x[15] == 1)
                     || (x[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] && x[12] == 127)
@@ -190,7 +252,11 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             }
             let daddr = u32::from_le_bytes(data[8..12].try_into().unwrap());
             let saddr = u32::from_le_bytes(data[12..16].try_into().unwrap());
-            let (local, remote) = if is_send { (saddr, daddr) } else { (daddr, saddr) };
+            let (local, remote) = if is_send {
+                (saddr, daddr)
+            } else {
+                (daddr, saddr)
+            };
             // Network order in memory: first octet is the low byte.
             if (local & 0xff) == 127 || (remote & 0xff) == 127 {
                 return;
@@ -207,10 +273,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
 }
 
-/// Start the session and its consumer thread.
-pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
-    let _ = SHARED.set(shared.clone());
-    let name = logger_name();
+/// Start one trace session and enable the provider on it.
+/// The handle lands in `shared.session`; nothing consumes yet.
+fn start_session(shared: &Shared, name: &[u16]) -> Result<(), u32> {
     let mut props = PropsBuf::new("Airo");
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
@@ -244,55 +309,155 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
     };
     if rc2 != 0 {
         let mut stop_props = PropsBuf::new("Airo");
-        unsafe { ControlTraceW(handle, std::ptr::null(), stop_props.ptr(), EVENT_TRACE_CONTROL_STOP) };
+        unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                stop_props.ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
         return Err(rc2);
     }
     *lock(&shared.session) = Some(handle);
-    if shared.stopped.load(Ordering::Relaxed) {
+    Ok(())
+}
+
+/// Stop the live session, if any, without marking the whole
+/// measurement stopped: the consumer thread uses this between
+/// a death and its restart, where `stopped` must stay false
+/// or the restart would read as Airo's own shutdown.
+fn stop_session(shared: &Shared) {
+    if let Some(handle) = lock(&shared.session).take() {
+        let mut props = PropsBuf::new("Airo");
+        unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+    }
+}
+
+/// Open the consumer on the live session and process until
+/// it ends. Returns the processing call's code, or the open
+/// failure's code when no consumer ever opened.
+fn consume(name: &[u16]) -> u32 {
+    let mut trace = PROCESSTRACE_HANDLE { Value: u64::MAX };
+    for _ in 0..5 {
+        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
+        logfile.LoggerName = name.as_ptr() as *mut u16;
+        logfile.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
+            ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+        };
+        logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 {
+            EventRecordCallback: Some(on_event),
+        };
+        trace = unsafe { OpenTraceW(&mut logfile) };
+        if trace.Value != u64::MAX {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if trace.Value == u64::MAX {
+        return unsafe { GetLastError() };
+    }
+    let rc = unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };
+    unsafe { CloseTrace(trace) };
+    rc
+}
+
+/// Start the session and its consumer thread. The first
+/// attempt runs here so a launch failure reports at once;
+/// the thread then owns the session for the rest of the
+/// run, restarting it after the shared backoff whenever
+/// the consumer ends unasked or a start fails -- the same
+/// recovery the sampler, probe and engine already get.
+/// Only Airo's own stop ends the thread.
+pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
+    let _ = SHARED.set(shared.clone());
+    let name = logger_name();
+    let first = start_session(&shared, &name);
+    if first.is_ok() && shared.stopped.load(Ordering::Relaxed) {
         stop(&shared);
         return Ok(());
     }
     let shared2 = shared.clone();
     std::thread::spawn(move || {
         let shared = shared2;
-        let mut trace = PROCESSTRACE_HANDLE { Value: u64::MAX };
-        for _ in 0..5 {
-            let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
-            logfile.LoggerName = name.as_ptr() as *mut u16;
-            logfile.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
-                ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
-            };
-            logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 { EventRecordCallback: Some(on_event) };
-            trace = unsafe { OpenTraceW(&mut logfile) };
-            if trace.Value != u64::MAX {
-                break;
+        let mut backoff = crate::core::policy::RestartBackoff::new();
+        // Ok: a session is live, consume it. Err: nothing is
+        // live; wait, then start one. `ran` is how long the
+        // last consumer ran, which sizes the wait.
+        let mut pending = first;
+        let mut ran = 0u64;
+        loop {
+            match pending {
+                Ok(()) => {
+                    let started = std::time::Instant::now();
+                    let rc = consume(&name);
+                    ran = started.elapsed().as_secs();
+                    // The consumer ends when the session stops;
+                    // anything else means measurement died while
+                    // Airo kept running. Stop the session too:
+                    // left running with nobody draining it, it
+                    // would keep taking kernel buffers and
+                    // discarding every one, and the loss watch
+                    // would grow its pool feeding a corpse.
+                    // Then restart instead of staying dead.
+                    match crate::core::loss::consumer_step(
+                        shared.stopped.load(Ordering::Relaxed),
+                        rc,
+                    ) {
+                        crate::core::loss::ConsumerStep::Exit => return,
+                        crate::core::loss::ConsumerStep::Restart => {
+                            shared.set_error(Some(describe(rc)));
+                            stop_session(&shared);
+                            pending = Err(rc);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Sleep the backoff in short slices so
+                    // quitting never waits on a restart.
+                    let mut left = backoff.wait_after(ran) * 10;
+                    while left > 0 && !shared.stopped.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        left -= 1;
+                    }
+                    if shared.stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match start_session(&shared, &name) {
+                        Ok(()) => {
+                            // A stop that landed while the
+                            // session was starting must not
+                            // leave it running unconsumed.
+                            if shared.stopped.load(Ordering::Relaxed) {
+                                stop_session(&shared);
+                                return;
+                            }
+                            // Live again: only now does the
+                            // error come down.
+                            shared.set_error(None);
+                            pending = Ok(());
+                        }
+                        Err(rc) => {
+                            shared.set_error(Some(describe(rc)));
+                            ran = 0;
+                            pending = Err(rc);
+                        }
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        if trace.Value == u64::MAX {
-            let rc = unsafe { GetLastError() };
-            shared.set_error(Some(describe(rc)));
-            // No consumer is coming: stop the session instead
-            // of leaving it running with nobody draining it
-            // for the rest of the run.
-            stop(&shared);
-            return;
-        }
-        let rc = unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };
-        unsafe { CloseTrace(trace) };
-        // The consumer ends when the session stops; anything else
-        // means measurement died while Airo kept running.
-        if !shared.stopped.load(Ordering::Relaxed) {
-            shared.set_error(Some(describe(rc)));
         }
     });
-    Ok(())
+    first
 }
 
 pub fn stop(shared: &Shared) {
     shared.stopped.store(true, Ordering::Relaxed);
-    if let Some(handle) = lock(&shared.session).take() {
-        let mut props = PropsBuf::new("Airo");
-        unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP) };
-    }
+    stop_session(shared);
 }

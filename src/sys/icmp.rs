@@ -7,8 +7,14 @@ use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE}
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 
 /// Public anycast reflectors, addressed by number only.
-pub const REFLECTORS: [&str; 6] =
-    ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1", "8.8.4.4", "94.140.14.14"];
+pub const REFLECTORS: [&str; 6] = [
+    "1.1.1.1",
+    "8.8.8.8",
+    "9.9.9.9",
+    "1.0.0.1",
+    "8.8.4.4",
+    "94.140.14.14",
+];
 
 pub struct Echo {
     handle: HANDLE,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::core::settings::{Mode, State};
+use crate::core::settings::{Mode, SortKey, State};
 use crate::model::{LatencySnap, Snapshot, TweakId};
 use crate::sys::engine::EngineShared;
 use crate::sys::{dns, etw, persist, proc, tables, tweaks, wfp};
@@ -23,6 +23,8 @@ pub enum Cmd {
     /// the shared toolbar rate.
     AppLimit(String, u32),
     Zoom(u32),
+    /// Apps list order picked by clicking a heading.
+    Sort(SortKey, bool),
     Tweak(TweakId, bool),
     RemoveAll,
     EngineDown,
@@ -58,7 +60,11 @@ pub struct GuardInput {
 
 impl Default for GuardInput {
     fn default() -> Self {
-        Self { focus_on: false, budget_bps: 0, load_bps: 0.0 }
+        Self {
+            focus_on: false,
+            budget_bps: 0,
+            load_bps: 0.0,
+        }
     }
 }
 
@@ -118,19 +124,7 @@ impl App {
     pub fn new() -> Arc<Self> {
         let store = Arc::new(persist::Store::new());
         let (state, note) = persist::load_config(&store);
-        let usage = match store.read("airo-usage.txt") {
-            Some(t) => {
-                let u = crate::core::usage::parse(&t);
-                if u.days.is_empty() && t.lines().count() > 1 {
-                    // A history file that parses to nothing is
-                    // corrupt, not empty: keep a copy before the
-                    // next save overwrites it, like the config.
-                    let _ = store.write("airo-usage.txt.bak", &t);
-                }
-                u
-            }
-            None => Default::default(),
-        };
+        let usage = persist::load_usage(&store);
         let (tx, rx) = std::sync::mpsc::channel();
         let tw = tweaks::Tweaks::new(store.clone());
         let tweak_rows = tw.shared_rows.clone();
@@ -194,24 +188,93 @@ impl App {
     }
 }
 
+/// Whether a WFP error means the engine handle itself is
+/// dead (the RPC service under it went away), as opposed to
+/// one operation being refused. Errors arrive as sentences
+/// ending in the Windows code; the RPC-class codes are
+/// 1722 (server unavailable), 1726 (call failed), 1753
+/// (no more endpoints) and 1825 (security package error).
+/// A dead handle never revives: keeping it meant every
+/// later block, unblock and sweep failed the same way for
+/// the rest of the session, with no reopen ever attempted.
+fn wfp_handle_dead(err: &str) -> bool {
+    let code = err
+        .rsplit('(')
+        .next()
+        .and_then(|tail| tail.strip_suffix(')'))
+        .and_then(|n| n.trim().parse::<u32>().ok());
+    matches!(code, Some(1722 | 1726 | 1753 | 1825))
+}
+
+/// Record a WFP failure; when the handle is dead, drop it
+/// so the retry cadence (or the next Block command) opens
+/// a fresh engine instead of failing on the corpse.
+/// Returns whether the handle was dropped.
+fn note_wfp_error(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>, err: &str) -> bool {
+    if wfp_handle_dead(err) && wfp.is_some() {
+        *wfp = None;
+        *crate::sys::lock(&app.filter_error) = Some(
+            "The firewall filter engine connection was lost, so saved Block rules may not be enforced right now. Airo keeps retrying."
+                .to_string(),
+        );
+        app.store
+            .log_line(&format!("filter engine handle dropped after: {err}"));
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a successful block() on the retry cadence ends the
+/// app's open connections: when the rule was queued unenforced
+/// (this retry is the first enforcement) or when block() had
+/// to create/repair a filter (drift had left the app
+/// unblocked, so its open connections are exactly the ones
+/// the restored filters cannot touch). A healthy re-block —
+/// every filter already exact — never resets, or the cadence
+/// would cut the app's connections every 30 seconds.
+fn reset_after_retry(was_unenforced: bool, created_or_repaired: bool) -> bool {
+    was_unenforced || created_or_repaired
+}
+
+/// End a newly blocked app's open TCP connections: the
+/// filters only refuse new flows, so without this the app
+/// keeps talking over connections it already had. Called
+/// after every block() that newly enforces or repairs —
+/// manual, startup re-assert, profile apply, retry — not on
+/// the periodic re-block of an already-enforced rule, which
+/// would reset its connections every cadence for nothing.
+fn reset_blocked(app: &Arc<App>, path: &str) {
+    let n = tables::reset_tcp_of(path);
+    if n > 0 {
+        app.store
+            .log_line(&format!("reset {n} open connection(s) of {path}"));
+    }
+}
+
 /// Slow-cadence retry for Block rules Windows refused earlier,
 /// and for the filter engine itself when it would not open.
+/// Also the drift check: every saved block is re-blocked on
+/// this cadence (idempotent, read-back verified inside
+/// block()), so a filter deleted or disabled outside Airo
+/// is restored within one cadence instead of reading as
+/// enforced forever.
 fn retry_blocks(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>) {
     if wfp.is_none() {
         *wfp = wfp::Wfp::open().ok();
         if wfp.is_some() {
             *crate::sys::lock(&app.filter_error) = None;
             app.store.log_line("filter engine opened on retry");
-            let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
-            if let Some(w) = wfp.as_ref() {
-                w.sweep_except(&blocked);
-            }
+            let blocked: Vec<String> = crate::sys::lock(&app.state)
+                .blocked
+                .keys()
+                .cloned()
+                .collect();
             crate::sys::lock(&app.unenforced_blocks).extend(blocked);
         } else {
             return;
         }
     }
-    let Some(w) = wfp.as_ref() else { return };
     // Reconcile against the saved rules first: a profile apply
     // or an unblock may have made a queued entry stale, and
     // acting on it would re-block an allowed app (or unblock a
@@ -221,18 +284,79 @@ fn retry_blocks(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>) {
         crate::sys::lock(&app.unenforced_blocks).retain(|p| blocked.contains_key(p));
         crate::sys::lock(&app.pending_unblocks).retain(|p| !blocked.contains_key(p));
     }
-    let want: Vec<String> = crate::sys::lock(&app.unenforced_blocks).iter().cloned().collect();
-    for path in want {
-        if w.block(&path).is_ok() {
-            crate::sys::lock(&app.unenforced_blocks).remove(&path);
-            app.store.log_line(&format!("block enforced on retry: {path}"));
+    // Sweep orphaned filters every retry, not only when the
+    // engine first opens: a sweep that failed at startup (or a
+    // remove-all while the engine was down) then heals itself
+    // instead of leaving an app blocked with no saved rule.
+    {
+        let blocked: Vec<String> = crate::sys::lock(&app.state)
+            .blocked
+            .keys()
+            .cloned()
+            .collect();
+        let swept = wfp.as_ref().map(|w| w.sweep_except(&blocked));
+        if let Some(Err(e)) = swept {
+            app.store
+                .log_line(&format!("orphan filter sweep failed on retry: {e}"));
+            if note_wfp_error(app, wfp, &e) {
+                return;
+            }
         }
     }
-    let pending: Vec<String> = crate::sys::lock(&app.pending_unblocks).iter().cloned().collect();
+    // Re-block every saved rule, not only the unenforced
+    // queue: this is the drift check. block() is idempotent
+    // and verifies by read-back, so a healthy filter costs
+    // one verified no-op and a drifted one is restored.
+    let want: Vec<String> = crate::sys::lock(&app.state)
+        .blocked
+        .keys()
+        .cloned()
+        .collect();
+    for path in want {
+        let was_unenforced = crate::sys::lock(&app.unenforced_blocks).contains(&path);
+        let result = wfp.as_ref().map(|w| w.block(&path));
+        match result {
+            Some(Ok(created_or_repaired)) => {
+                crate::sys::lock(&app.unenforced_blocks).remove(&path);
+                if reset_after_retry(was_unenforced, created_or_repaired) {
+                    app.store.log_line(&format!(
+                        "block {} on retry: {path}",
+                        if was_unenforced {
+                            "enforced"
+                        } else {
+                            "repaired"
+                        }
+                    ));
+                    reset_blocked(app, &path);
+                }
+            }
+            Some(Err(e)) => {
+                crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
+                if note_wfp_error(app, wfp, &e) {
+                    return;
+                }
+            }
+            None => return,
+        }
+    }
+    let pending: Vec<String> = crate::sys::lock(&app.pending_unblocks)
+        .iter()
+        .cloned()
+        .collect();
     for path in pending {
-        if w.unblock(&path).is_ok() {
-            crate::sys::lock(&app.pending_unblocks).remove(&path);
-            app.store.log_line(&format!("filter removed on retry: {path}"));
+        let result = wfp.as_ref().map(|w| w.unblock(&path));
+        match result {
+            Some(Ok(())) => {
+                crate::sys::lock(&app.pending_unblocks).remove(&path);
+                app.store
+                    .log_line(&format!("filter removed on retry: {path}"));
+            }
+            Some(Err(e)) => {
+                if note_wfp_error(app, wfp, &e) {
+                    return;
+                }
+            }
+            None => return,
         }
     }
 }
@@ -250,22 +374,63 @@ pub fn control_loop(app: Arc<App>) {
         // for the whole session.
         let why = "Windows would not open the firewall filter engine, so saved Block rules are not being enforced right now.";
         *crate::sys::lock(&app.filter_error) = Some(why.to_string());
-        app.store.log_line("filter engine unavailable at startup; saved blocks not re-asserted");
-        let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
+        app.store
+            .log_line("filter engine unavailable at startup; saved blocks not re-asserted");
+        let blocked: Vec<String> = crate::sys::lock(&app.state)
+            .blocked
+            .keys()
+            .cloned()
+            .collect();
         crate::sys::lock(&app.unenforced_blocks).extend(blocked);
     }
     // Re-assert persisted blocks; sweep anything orphaned first.
     // A rule Windows refuses is kept and retried, never deleted:
     // honesty about enforcement must not cost the user's rule.
-    if let Some(w) = &wfp {
-        let blocked: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
-        w.sweep_except(&blocked);
+    if wfp.is_some() {
+        let blocked: Vec<String> = crate::sys::lock(&app.state)
+            .blocked
+            .keys()
+            .cloned()
+            .collect();
+        let swept = wfp.as_ref().map(|w| w.sweep_except(&blocked));
+        if let Some(Err(e)) = swept {
+            app.store
+                .log_line(&format!("orphan filter sweep failed at startup: {e}"));
+            *crate::sys::lock(&app.notice) =
+                Some("Old Block filters could not be checked yet. Airo keeps retrying.".into());
+            note_wfp_error(&app, &mut wfp, &e);
+        }
         let mut failed = 0usize;
-        for path in blocked {
-            if let Err(e) = w.block(&path) {
-                app.store.log_line(&format!("block restore failed for {path}: {e}"));
-                crate::sys::lock(&app.unenforced_blocks).insert(path);
-                failed += 1;
+        for (i, path) in blocked.iter().enumerate() {
+            let result = wfp.as_ref().map(|w| w.block(path));
+            match result {
+                Some(Ok(_created_or_repaired)) => {
+                    // Re-asserted at startup: end the open
+                    // connections the filters cannot touch,
+                    // whether the filters were just created or
+                    // survived from the last run — a connection
+                    // opened before either is still talking.
+                    reset_blocked(&app, path);
+                }
+                Some(Err(e)) => {
+                    app.store
+                        .log_line(&format!("block restore failed for {path}: {e}"));
+                    failed += 1;
+                    if note_wfp_error(&app, &mut wfp, &e) {
+                        // Handle dead: this and every remaining
+                        // rule stay queued for the retry
+                        // cadence's fresh engine.
+                        crate::sys::lock(&app.unenforced_blocks)
+                            .extend(blocked[i..].iter().cloned());
+                        failed += blocked.len() - i - 1;
+                        break;
+                    }
+                    crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
+                }
+                None => {
+                    crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
+                    failed += 1;
+                }
             }
         }
         if failed > 0 {
@@ -275,17 +440,20 @@ pub fn control_loop(app: Arc<App>) {
         }
     }
     loop {
-        let cmd = match crate::sys::lock(&app.rx).as_ref().map(|r| r.recv_timeout(std::time::Duration::from_secs(30))) {
+        let cmd = match crate::sys::lock(&app.rx)
+            .as_ref()
+            .map(|r| r.recv_timeout(std::time::Duration::from_secs(30)))
+        {
             None => break,
             Some(r) => match r {
-            Ok(c) => c,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if app.stop.load(Ordering::Relaxed) {
-                    break;
+                Ok(c) => c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if app.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    retry_blocks(&app, &mut wfp);
+                    continue;
                 }
-                retry_blocks(&app, &mut wfp);
-                continue;
-            }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
@@ -316,7 +484,15 @@ pub fn control_loop(app: Arc<App>) {
                 }
                 let ok = match &wfp {
                     Some(w) => {
-                        if on { w.block(&path) } else { w.unblock(&path) }
+                        if on {
+                            // A manual Block always ends open
+                            // connections below, created or not:
+                            // the user just asked for this app
+                            // off the network.
+                            w.block(&path).map(|_created_or_repaired| ())
+                        } else {
+                            w.unblock(&path)
+                        }
                     }
                     None => Err("filter engine unavailable".into()),
                 };
@@ -338,14 +514,12 @@ pub fn control_loop(app: Arc<App>) {
                         crate::sys::lock(&app.unenforced_blocks).remove(&path);
                         crate::sys::lock(&app.pending_unblocks).remove(&path);
                         if on {
-                            let n = tables::reset_tcp_of(&path);
-                            if n > 0 {
-                                app.store.log_line(&format!("reset {n} open connection(s) of {path}"));
-                            }
+                            reset_blocked(&app, &path);
                         }
                     }
                     Err(e) => {
                         app.store.log_line(&format!("block change failed: {e}"));
+                        note_wfp_error(&app, &mut wfp, &e);
                         if on {
                             crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
                             crate::sys::lock(&app.pending_unblocks).remove(&path);
@@ -365,14 +539,21 @@ pub fn control_loop(app: Arc<App>) {
             }
             Cmd::Kill(path) => {
                 let n = proc::kill_tree(&path, proc::self_pid());
-                app.store.log_line(&format!("killed {n} process(es) of {path}"));
+                app.store
+                    .log_line(&format!("killed {n} process(es) of {path}"));
             }
             Cmd::Focus(on) => {
-                crate::sys::lock(&app.state).settings.focus = on;
+                // Focus is part of what a profile captures, so
+                // set_focus ends the profile label on a real
+                // flip, like the rate setters do.
+                crate::sys::lock(&app.state).set_focus(on);
                 persist_state(&app);
             }
             Cmd::Guard(on) => {
-                crate::sys::lock(&app.state).settings.guard = on;
+                // Guard is part of what a profile captures, so
+                // set_guard ends the profile label on a real
+                // flip, like Focus does.
+                crate::sys::lock(&app.state).set_guard(on);
                 persist_state(&app);
             }
             Cmd::Tray(on) => {
@@ -380,21 +561,28 @@ pub fn control_loop(app: Arc<App>) {
                 persist_state(&app);
             }
             Cmd::LimitRate(kb) => {
-                crate::sys::lock(&app.state).settings.limit_kb = kb.clamp(10, 100_000);
+                // set_limit_rate also ends the active-profile
+                // label on a real change: the shared rate is
+                // part of what a profile holds.
+                crate::sys::lock(&app.state).set_limit_rate(kb);
                 persist_state(&app);
             }
             Cmd::AppLimit(path, kb) => {
-                let mut st = crate::sys::lock(&app.state);
-                if kb == 0 {
-                    st.limits.remove(&path);
-                } else {
-                    st.limits.insert(path, kb.clamp(10, 100_000));
-                }
-                drop(st);
+                // set_app_limit also ends the active-profile
+                // label on a real change: per-app rates are
+                // part of what a profile holds.
+                crate::sys::lock(&app.state).set_app_limit(&path, kb);
                 persist_state(&app);
             }
             Cmd::Zoom(pct) => {
                 crate::sys::lock(&app.state).settings.zoom = pct.clamp(80, 200);
+                persist_state(&app);
+            }
+            Cmd::Sort(key, desc) => {
+                let mut st = crate::sys::lock(&app.state);
+                st.settings.sort = key;
+                st.settings.sort_desc = desc;
+                drop(st);
                 persist_state(&app);
             }
             Cmd::Tweak(id, on) => {
@@ -403,23 +591,54 @@ pub fn control_loop(app: Arc<App>) {
                 crate::sys::lock(&app.tweaks).set(id, on, guid.as_deref());
                 let rows = crate::sys::lock(&app.tweaks).rows.clone();
                 if let Some(r) = rows.iter().find(|r| r.id == id) {
-                    app.store.log_line(&format!("tweak {id:?} = {:?} {}", r.phase, r.detail));
+                    app.store
+                        .log_line(&format!("tweak {id:?} = {:?} {}", r.phase, r.detail));
                 }
             }
             Cmd::RemoveAll => {
-                if let Some(w) = &wfp {
-                    w.sweep();
+                let before: Vec<String> = crate::sys::lock(&app.state)
+                    .blocked
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut sweep_err: Option<String> = None;
+                let swept = match &wfp {
+                    Some(w) => match w.sweep() {
+                        Ok(_) => true,
+                        Err(e) => {
+                            app.store
+                                .log_line(&format!("remove-all filter sweep failed: {e}"));
+                            sweep_err = Some(e);
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if let Some(e) = &sweep_err {
+                    note_wfp_error(&app, &mut wfp, e);
                 }
                 crate::sys::lock(&app.unenforced_blocks).clear();
-                crate::sys::lock(&app.pending_unblocks).clear();
-                let mut st = crate::sys::lock(&app.state);
-                st.modes.clear();
-                st.blocked.clear();
-                st.limits.clear();
-                st.schedules.clear();
-                st.settings.focus = false;
-                st.settings.profile.clear();
-                drop(st);
+                if swept {
+                    crate::sys::lock(&app.pending_unblocks).clear();
+                } else {
+                    // Rules are gone but the filters may not
+                    // be: keep every removal queued (the
+                    // retry cadence reopens the engine and
+                    // removes them) instead of stranding
+                    // blocked apps with no rule to allow.
+                    let queued = crate::core::policy::unblocks_after_sweep(&before, &[], false);
+                    if !queued.is_empty() {
+                        *crate::sys::lock(&app.notice) = Some(
+                            "Rules removed, but some Block filters are not removed yet. Airo keeps retrying."
+                                .into(),
+                        );
+                    }
+                    crate::sys::lock(&app.pending_unblocks).extend(queued);
+                }
+                // remove_all_rules also turns auto-boost off:
+                // it overlays a Boost on a foreground game, so
+                // leaving it on put a Boost straight back.
+                crate::sys::lock(&app.state).remove_all_rules();
                 persist_state(&app);
             }
             Cmd::EngineDown => {
@@ -431,22 +650,26 @@ pub fn control_loop(app: Arc<App>) {
                     crate::model::EngineState::Unavailable(e) => e.clone(),
                     _ => String::new(),
                 };
-                app.store.log_line(&format!("rate engine unavailable, rules kept: {reason}"));
+                app.store
+                    .log_line(&format!("rate engine unavailable, rules kept: {reason}"));
             }
             Cmd::SaveProfile(name) => {
-                let name = name.trim().to_string();
-                if name.is_empty() {
+                let mut st = crate::sys::lock(&app.state);
+                if !st.save_profile(&name) {
                     continue;
                 }
-                let mut st = crate::sys::lock(&app.state);
-                let p = st.capture(&name);
-                st.profiles.retain(|x| x.name != name);
-                st.profiles.push(p);
-                st.settings.profile = name;
                 drop(st);
                 persist_state(&app);
             }
             Cmd::ApplyProfile(name) => {
+                let before: Vec<String> = crate::sys::lock(&app.state)
+                    .blocked
+                    .keys()
+                    .cloned()
+                    .collect();
+                // Membership is checked per wanted path below;
+                // a set keeps that linear in blocked apps.
+                let before_set: std::collections::HashSet<&String> = before.iter().collect();
                 let mut st = crate::sys::lock(&app.state);
                 if let Some(p) = st.profiles.iter().find(|p| p.name == name).cloned() {
                     st.apply_profile(&p);
@@ -456,33 +679,89 @@ pub fn control_loop(app: Arc<App>) {
                     // never leave a Block saved that the firewall
                     // refused — the row would read Blocked while
                     // traffic flows.
-                    let want: Vec<String> = crate::sys::lock(&app.state).blocked.keys().cloned().collect();
+                    let want: Vec<String> = crate::sys::lock(&app.state)
+                        .blocked
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let want_set: std::collections::HashSet<&String> = want.iter().collect();
                     let mut failed = 0usize;
+                    let mut dead_err: Option<String> = None;
                     match &wfp {
                         Some(w) => {
-                            w.sweep_except(&want);
-                            crate::sys::lock(&app.pending_unblocks).clear();
-                            crate::sys::lock(&app.unenforced_blocks).retain(|p| want.contains(p));
+                            let swept = match w.sweep_except(&want) {
+                                Ok(_) => true,
+                                Err(e) => {
+                                    app.store
+                                        .log_line(&format!("profile filter sweep failed: {e}"));
+                                    if wfp_handle_dead(&e) {
+                                        dead_err = Some(e);
+                                    }
+                                    false
+                                }
+                            };
+                            if swept {
+                                crate::sys::lock(&app.pending_unblocks).clear();
+                            } else {
+                                let queued = crate::core::policy::unblocks_after_sweep(
+                                    &before, &want, false,
+                                );
+                                crate::sys::lock(&app.pending_unblocks).extend(queued);
+                            }
+                            crate::sys::lock(&app.unenforced_blocks)
+                                .retain(|p| want_set.contains(p));
                             for path in &want {
-                                if let Err(e) = w.block(path) {
-                                    app.store.log_line(&format!("profile block failed for {path}: {e}"));
-                                    crate::sys::lock(&app.unenforced_blocks).insert(path.clone());
-                                    failed += 1;
-                                } else {
-                                    crate::sys::lock(&app.unenforced_blocks).remove(path);
+                                match w.block(path) {
+                                    Err(e) => {
+                                        app.store.log_line(&format!(
+                                            "profile block failed for {path}: {e}"
+                                        ));
+                                        crate::sys::lock(&app.unenforced_blocks)
+                                            .insert(path.clone());
+                                        failed += 1;
+                                        if wfp_handle_dead(&e) {
+                                            dead_err = Some(e);
+                                        }
+                                    }
+                                    Ok(created_or_repaired) => {
+                                        crate::sys::lock(&app.unenforced_blocks).remove(path);
+                                        // Newly blocked by this profile,
+                                        // or drift-repaired by it: end
+                                        // its open connections. One
+                                        // already blocked before with
+                                        // healthy filters keeps whatever
+                                        // the earlier block left;
+                                        // resetting it here would kill
+                                        // connections for no change.
+                                        if reset_after_retry(
+                                            !before_set.contains(path),
+                                            created_or_repaired,
+                                        ) {
+                                            reset_blocked(&app, path);
+                                        }
+                                    }
                                 }
                             }
                         }
                         None => {
-                            crate::sys::lock(&app.unenforced_blocks).retain(|p| want.contains(p));
+                            crate::sys::lock(&app.unenforced_blocks)
+                                .retain(|p| want_set.contains(p));
                             crate::sys::lock(&app.unenforced_blocks).extend(want.iter().cloned());
-                            crate::sys::lock(&app.pending_unblocks).retain(|p| !want.contains(p));
+                            crate::sys::lock(&app.pending_unblocks)
+                                .retain(|p| !want_set.contains(p));
                             if !want.is_empty() {
                                 *crate::sys::lock(&app.notice) = Some(
                                     "Profile applied, but the filter engine is unavailable: its Block rules are saved, not enforced.".into(),
                                 );
                             }
                         }
+                    }
+                    if let Some(e) = &dead_err {
+                        // Every wanted rule stays queued: the
+                        // ones after the failure never got
+                        // their block() call on a live handle.
+                        crate::sys::lock(&app.unenforced_blocks).extend(want.iter().cloned());
+                        note_wfp_error(&app, &mut wfp, e);
                     }
                     if failed > 0 {
                         *crate::sys::lock(&app.notice) = Some(format!(
@@ -494,31 +773,31 @@ pub fn control_loop(app: Arc<App>) {
             }
             Cmd::DeleteProfile(name) => {
                 let mut st = crate::sys::lock(&app.state);
-                st.profiles.retain(|p| p.name != name);
-                if st.settings.profile == name {
-                    st.settings.profile.clear();
-                }
+                st.delete_profile(&name);
                 drop(st);
                 persist_state(&app);
             }
             Cmd::SetSchedule(sc) => {
+                // Schedules are part of what a profile captures,
+                // so set_schedule ends the profile label on a
+                // real change, like a mode change does.
                 let mut st = crate::sys::lock(&app.state);
-                st.schedules.retain(|s| s.path != sc.path);
-                st.schedules.push(sc);
+                st.set_schedule(sc);
                 drop(st);
                 persist_state(&app);
             }
             Cmd::ClearSchedule(path) => {
                 let mut st = crate::sys::lock(&app.state);
-                st.schedules.retain(|s| s.path != path);
+                st.clear_schedule(&path);
                 drop(st);
                 persist_state(&app);
             }
             Cmd::AutoBoost(on) => {
-                // Auto-boost is an overlay on the effective modes;
-                // it writes no saved rule, so toggling it leaves
-                // nothing behind to take back.
-                crate::sys::lock(&app.state).settings.autoboost = on;
+                // Auto-boost is an overlay on the effective modes
+                // and part of what a profile captures, so
+                // set_autoboost ends the profile label on a real
+                // flip, like Focus and Guard do.
+                crate::sys::lock(&app.state).set_autoboost(on);
                 persist_state(&app);
             }
             Cmd::BudgetMb(mb) => {
@@ -530,8 +809,10 @@ pub fn control_loop(app: Arc<App>) {
                 match app.store.write("airo-usage.csv", &text) {
                     Ok(()) => {
                         let p = app.store.path("airo-usage.csv");
-                        *crate::sys::lock(&app.notice) = Some(format!("Usage exported to {}", p.display()));
-                        app.store.log_line(&format!("usage exported to {}", p.display()));
+                        *crate::sys::lock(&app.notice) =
+                            Some(format!("Usage exported to {}", p.display()));
+                        app.store
+                            .log_line(&format!("usage exported to {}", p.display()));
                     }
                     Err(e) => {
                         *crate::sys::lock(&app.notice) = Some(format!("Usage export failed: {e}"));
@@ -545,8 +826,31 @@ pub fn control_loop(app: Arc<App>) {
 }
 
 pub fn default_adapter_guid() -> Option<String> {
-    let adapters = tables::adapters();
+    let adapters = tables::adapters_checked()?;
     tables::default_adapter(&adapters).map(|a| a.guid.clone())
+}
+
+/// The cleanup that must not be skipped however Airo ends:
+/// today's usage saved, every system tweak restored, settings
+/// persisted. Normal quit runs it after the workers stop;
+/// WM_ENDSESSION runs it inside the handler, because once
+/// that handler returns Windows may terminate the process
+/// before any later code runs — and the power plan and NIC
+/// tweaks would otherwise stay applied across the reboot.
+/// Idempotent: running it twice restores and saves the same
+/// state again.
+pub fn save_and_restore(app: &App) {
+    {
+        // Keep today's usage even if the minute timer had not
+        // fired: the file is tiny and the user asked for it.
+        let u = crate::sys::lock(&app.usage);
+        let text = crate::core::usage::serialize(&u);
+        drop(u);
+        let _ = persist::save_usage(&app.store, &text);
+    }
+    let guid = app.cached_adapter_guid().or_else(default_adapter_guid);
+    crate::sys::lock(&app.tweaks).restore_everything(guid.as_deref());
+    persist_state(app);
 }
 
 pub fn persist_state(app: &App) {
@@ -592,5 +896,44 @@ pub(crate) fn local_offset_minutes() -> i32 {
         };
         // Bias is minutes west of UTC, so the offset is its negative.
         (-bias) as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wfp_handle_dead_exact_codes() {
+        // RPC-class failures: the handle is a corpse.
+        assert!(wfp_handle_dead("filter add failed (1722)"));
+        assert!(wfp_handle_dead("txn begin failed (1726)"));
+        assert!(wfp_handle_dead("filter list failed (1753)"));
+        assert!(wfp_handle_dead("read-back failed (1825)"));
+        // Ordinary refusals keep the handle.
+        assert!(!wfp_handle_dead("app id failed (2)"));
+        assert!(!wfp_handle_dead("filter add failed (5)"));
+        assert!(!wfp_handle_dead("filter removal failed (2150760458)"));
+        assert!(!wfp_handle_dead("block filter read back stale"));
+        assert!(!wfp_handle_dead("filter engine unavailable"));
+        assert!(!wfp_handle_dead(""));
+    }
+
+    #[test]
+    fn retry_resets_only_on_new_enforcement_or_repair() {
+        // Queued unenforced, now enforced (filters created):
+        // reset. Queued unenforced but filters already exact
+        // (they landed before the queue noticed): still the
+        // first proven enforcement, reset.
+        assert!(reset_after_retry(true, true));
+        assert!(reset_after_retry(true, false));
+        // Not queued, but drift had broken a filter and this
+        // retry repaired it: the app was talking meanwhile,
+        // so its open connections end now.
+        assert!(reset_after_retry(false, true));
+        // Healthy re-block on the cadence: never reset, or
+        // every blocked app loses its connections every
+        // 30 seconds for nothing.
+        assert!(!reset_after_retry(false, false));
     }
 }

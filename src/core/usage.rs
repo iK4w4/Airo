@@ -8,6 +8,17 @@ pub const KEEP_DAYS: usize = 30;
 /// Apps kept per day; the tail is folded into "Other" so one
 /// noisy day cannot grow the file without bound.
 pub const APPS_PER_DAY: usize = 40;
+/// Parse caps. The history file sits beside the exe where
+/// unelevated software can write it and Airo parses it
+/// elevated: a planted file must not make the per-row scan
+/// quadratic or grow days/rows without bound. A real history
+/// is 30 days of at most 41 rows. A line past a cap is kept
+/// verbatim like an unknown line, not dropped or obeyed.
+pub const MAX_DAYS: usize = 128;
+pub const MAX_ROWS_PER_DAY: usize = 512;
+pub const MAX_PATH_LEN: usize = 1_024;
+pub const MAX_NAME_LEN: usize = 256;
+pub const MAX_UNKNOWN_LINES: usize = 32_768;
 
 /// One app's total for one day.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,22 +48,36 @@ pub struct Day {
 }
 
 impl Day {
-    pub fn total(&self) -> u64 {
+    /// The day's down/up split, from the same source `total`
+    /// reads: the wire when it is known (a VPN must not double
+    /// it), else the per-app rows an older build counted.
+    pub fn down_up(&self) -> (u64, u64) {
         if self.wire_known {
-            self.wire_down + self.wire_up
+            (self.wire_down, self.wire_up)
         } else {
-            self.row_total()
+            (
+                self.apps.iter().fold(0u64, |t, a| t.saturating_add(a.down)),
+                self.apps.iter().fold(0u64, |t, a| t.saturating_add(a.up)),
+            )
         }
     }
 
-    pub fn row_total(&self) -> u64 {
-        self.apps.iter().map(|a| a.down + a.up).sum()
+    pub fn total(&self) -> u64 {
+        let (down, up) = self.down_up();
+        down.saturating_add(up)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub days: Vec<Day>,
+    /// Lines of airo-usage.txt this build did not understand,
+    /// kept verbatim and written back on save, exactly like
+    /// the config's unknown lines: a newer build's history
+    /// lines must not be erased by this one.
+    pub unknown: Vec<String>,
+    /// Unknown lines past the cap that could not be kept.
+    pub dropped_unknown: usize,
     /// Index of the day last added to, and the app within it:
     /// the sampler adds one app's delta at a time, so the common
     /// case is a single compare instead of two linear scans.
@@ -71,9 +96,12 @@ impl Usage {
                 if d.day == day {
                     if let Some(a) = d.apps.get_mut(ai) {
                         if a.path == path {
-                            a.down += down;
-                            a.up += up;
-                            if !name.is_empty() {
+                            a.down = a.down.saturating_add(down);
+                            a.up = a.up.saturating_add(up);
+                            // The sampler calls this every tick;
+                            // reallocating the same name each time
+                            // is pure allocator churn.
+                            if !name.is_empty() && a.name != name {
                                 a.name = name.to_string();
                             }
                             return;
@@ -82,31 +110,62 @@ impl Usage {
                 }
             }
         }
-        let di = match self.days.iter().position(|d| d.day == day) {
-            Some(i) => i,
-            None => {
-                self.days.push(Day { day, ..Day::default() });
-                self.days.sort_by_key(|d| d.day);
-                self.days.iter().position(|d| d.day == day).unwrap()
-            }
-        };
+        let di = self.day_index(day);
         let d = &mut self.days[di];
         let ai = match d.apps.iter().position(|a| a.path == path) {
             Some(i) => {
                 let a = &mut d.apps[i];
-                a.down += down;
-                a.up += up;
-                if !name.is_empty() {
+                a.down = a.down.saturating_add(down);
+                a.up = a.up.saturating_add(up);
+                if !name.is_empty() && a.name != name {
                     a.name = name.to_string();
                 }
                 i
             }
             None => {
-                d.apps.push(DayApp { path: path.to_string(), name: name.to_string(), down, up });
+                d.apps.push(DayApp {
+                    path: path.to_string(),
+                    name: name.to_string(),
+                    down,
+                    up,
+                });
                 d.apps.len() - 1
             }
         };
         self.hint = Some((di, ai));
+    }
+
+    /// Index of `day`, creating it in sorted place if new.
+    /// Days are kept sorted by every path that adds one (this
+    /// insert, `trim`'s retain, `parse` through `add`), so the
+    /// fallback is a binary search, and the common case — the
+    /// sampler charging wire bytes then the app row for the
+    /// same day, per pid per tick — is the one hint compare.
+    /// `add_wire` used to rescan all 30 days for every pid
+    /// while the hint sat unused beside it.
+    fn day_index(&mut self, day: u32) -> usize {
+        if let Some((di, _)) = self.hint {
+            if self.days.get(di).is_some_and(|d| d.day == day) {
+                return di;
+            }
+        }
+        match self.days.binary_search_by_key(&day, |d| d.day) {
+            Ok(i) => {
+                self.hint = Some((i, 0));
+                i
+            }
+            Err(i) => {
+                self.days.insert(
+                    i,
+                    Day {
+                        day,
+                        ..Day::default()
+                    },
+                );
+                self.hint = Some((i, 0));
+                i
+            }
+        }
     }
 
     /// Charge wire bytes to a day (see Day::wire_down).
@@ -114,26 +173,19 @@ impl Usage {
         if down == 0 && up == 0 {
             return;
         }
-        let di = match self.days.iter().position(|d| d.day == day) {
-            Some(i) => i,
-            None => {
-                self.days.push(Day { day, ..Day::default() });
-                self.days.sort_by_key(|d| d.day);
-                self.days.iter().position(|d| d.day == day).unwrap()
-            }
-        };
+        let di = self.day_index(day);
         let d = &mut self.days[di];
         if d.loaded && !d.wire_known {
             // First wire bytes for a day an older build already
             // counted per-app: seed from the rows, or today and
             // the budget would drop to only what crossed since
             // the upgrade.
-            d.wire_down = d.apps.iter().map(|a| a.down).sum();
-            d.wire_up = d.apps.iter().map(|a| a.up).sum();
+            d.wire_down = d.apps.iter().fold(0u64, |t, a| t.saturating_add(a.down));
+            d.wire_up = d.apps.iter().fold(0u64, |t, a| t.saturating_add(a.up));
             d.loaded = false;
         }
-        d.wire_down += down;
-        d.wire_up += up;
+        d.wire_down = d.wire_down.saturating_add(down);
+        d.wire_up = d.wire_up.saturating_add(up);
         d.wire_known = true;
     }
 
@@ -153,21 +205,30 @@ impl Usage {
             if real <= APPS_PER_DAY {
                 continue;
             }
-            d.apps.sort_by_key(|a| std::cmp::Reverse(a.down + a.up));
+            // Saturating throughout: the history file is
+            // planted-input territory, and a u64::MAX row must
+            // saturate totals, never wrap them small.
+            d.apps
+                .sort_by_key(|a| std::cmp::Reverse(a.down.saturating_add(a.up)));
             let mut kept: Vec<DayApp> = Vec::with_capacity(APPS_PER_DAY + 1);
             let (mut od, mut ou) = (0u64, 0u64);
             for a in d.apps.drain(..) {
                 if a.path.is_empty() {
-                    od += a.down;
-                    ou += a.up;
+                    od = od.saturating_add(a.down);
+                    ou = ou.saturating_add(a.up);
                 } else if kept.len() < APPS_PER_DAY {
                     kept.push(a);
                 } else {
-                    od += a.down;
-                    ou += a.up;
+                    od = od.saturating_add(a.down);
+                    ou = ou.saturating_add(a.up);
                 }
             }
-            kept.push(DayApp { path: String::new(), name: "Other".into(), down: od, up: ou });
+            kept.push(DayApp {
+                path: String::new(),
+                name: "Other".into(),
+                down: od,
+                up: ou,
+            });
             d.apps = kept;
         }
     }
@@ -179,32 +240,54 @@ impl Usage {
         self.days
             .iter()
             .filter(|d| d.day <= today && year_month(d.day) == ym)
-            .map(|d| d.total())
-            .sum()
+            .fold(0u64, |t, d| t.saturating_add(d.total()))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn total(&self) -> u64 {
-        self.days.iter().map(|d| d.total()).sum()
+        self.days
+            .iter()
+            .fold(0u64, |t, d| t.saturating_add(d.total()))
     }
 
-    /// The busiest apps over the whole window, biggest first.
-    pub fn top_apps(&self, limit: usize) -> Vec<(String, String, u64, u64)> {
-        let mut agg: std::collections::HashMap<String, (String, u64, u64)> = std::collections::HashMap::new();
+    /// Every app over the whole window, biggest first, filtered
+    /// by an already-lowercased search, plus the grand total of
+    /// all apps before filtering. No rank cutoff: 30 days can
+    /// hold far more than any display cap of distinct apps, and
+    /// cutting first made the tail unsearchable and inflated
+    /// every shown share.
+    pub fn ranked_apps(&self, query_lower: &str) -> (Vec<(String, String, u64, u64)>, u64) {
+        let mut agg: std::collections::HashMap<String, (String, u64, u64)> =
+            std::collections::HashMap::new();
         for d in &self.days {
             for a in &d.apps {
-                let e = agg.entry(a.path.clone()).or_insert_with(|| (a.name.clone(), 0, 0));
-                e.1 += a.down;
-                e.2 += a.up;
+                let e = agg
+                    .entry(a.path.clone())
+                    .or_insert_with(|| (a.name.clone(), 0, 0));
+                e.1 = e.1.saturating_add(a.down);
+                e.2 = e.2.saturating_add(a.up);
                 if !a.name.is_empty() {
                     e.0 = a.name.clone();
                 }
             }
         }
-        let mut v: Vec<(String, String, u64, u64)> = agg.into_iter().map(|(p, (n, d, u))| (p, n, d, u)).collect();
-        v.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then(a.0.cmp(&b.0)));
-        v.truncate(limit);
-        v
+        let mut v: Vec<(String, String, u64, u64)> =
+            agg.into_iter().map(|(p, (n, d, u))| (p, n, d, u)).collect();
+        let grand: u64 = v.iter().fold(0u64, |t, (_, _, d, u)| {
+            t.saturating_add(d.saturating_add(*u))
+        });
+        v.sort_by(|a, b| {
+            b.2.saturating_add(b.3)
+                .cmp(&a.2.saturating_add(a.3))
+                .then(a.0.cmp(&b.0))
+        });
+        if !query_lower.is_empty() {
+            v.retain(|(path, name, _, _)| {
+                crate::core::fmt::contains_lower(name, query_lower)
+                    || crate::core::fmt::contains_lower(path, query_lower)
+            });
+        }
+        (v, grand)
     }
 }
 
@@ -236,6 +319,47 @@ pub fn day_label(day: u32) -> String {
     crate::core::fmt::utc_stamp(day as u64 * 86_400)[..10].to_string()
 }
 
+/// Hover text for one bar of the per-day chart: which day it
+/// is and what moved, split by direction. The chart itself
+/// only scales bars against the busiest day, so without this
+/// a spike bar names neither its date nor its size.
+pub fn day_tip(d: &Day) -> String {
+    let (down, up) = d.down_up();
+    let (dv, du) = crate::core::fmt::bytes(down);
+    let (uv, uu) = crate::core::fmt::bytes(up);
+    format!(
+        "{} \u{b7} {dv} {du} down \u{b7} {uv} {uu} up",
+        day_label(d.day)
+    )
+}
+
+/// The budget bar's numbers in one line: used of budget, the
+/// share spent, and what is left (or how far over). Used/of
+/// alone made the reader do the subtraction that decides
+/// whether the month is safe. The percent floors, so it never
+/// reads 100% while bytes remain; a nonzero spend under 1%
+/// says so instead of reading as nothing spent.
+pub fn budget_line(used: u64, budget: u64) -> String {
+    let (uv, uu) = crate::core::fmt::bytes(used);
+    let (bv, bu) = crate::core::fmt::bytes(budget);
+    if budget == 0 {
+        return format!("{uv} {uu} of {bv} {bu}");
+    }
+    let pct = (used as u128 * 100 / budget as u128) as u64;
+    let pct = if pct == 0 && used > 0 {
+        "<1%".to_string()
+    } else {
+        format!("{pct}%")
+    };
+    let (rest, word) = if used > budget {
+        (used - budget, "over")
+    } else {
+        (budget - used, "left")
+    };
+    let (rv, ru) = crate::core::fmt::bytes(rest);
+    format!("{uv} {uu} of {bv} {bu} \u{b7} {pct} \u{b7} {rv} {ru} {word}")
+}
+
 /// CSV export: one row per app per day, newest day first.
 /// Paths are quoted and internal quotes doubled, so a comma in a
 /// folder name cannot shift a column.
@@ -246,7 +370,7 @@ pub fn export_csv(u: &Usage) -> String {
     for d in &days {
         let label = day_label(d.day);
         let mut apps = d.apps.clone();
-        apps.sort_by_key(|a| std::cmp::Reverse(a.down + a.up));
+        apps.sort_by_key(|a| std::cmp::Reverse(a.down.saturating_add(a.up)));
         for a in &apps {
             out.push_str(&format!(
                 "{},{},{},{},{},{}\n",
@@ -255,7 +379,7 @@ pub fn export_csv(u: &Usage) -> String {
                 csv_field(&a.path),
                 a.down,
                 a.up,
-                a.down + a.up
+                a.down.saturating_add(a.up)
             ));
         }
     }
@@ -263,10 +387,31 @@ pub fn export_csv(u: &Usage) -> String {
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // A spreadsheet reads a cell starting with =, +, -, @ (or a
+    // tab/CR/LF, or the full-width forms) as a formula, and an
+    // app's file name can start with any of them. The leading
+    // apostrophe keeps the cell text; it is added only here, at
+    // export, so the stored name is untouched.
+    let formula = s
+        .trim_start_matches([' ', '\t'])
+        .chars()
+        .next()
+        .is_some_and(|c| {
+            matches!(
+                c,
+                '=' | '+' | '-' | '@' | '\r' | '\n' | '＝' | '＋' | '－' | '＠'
+            )
+        })
+        || s.starts_with(['\t', '\r', '\n']);
+    let body = if formula {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if body.contains([',', ';', '"', '\n', '\r']) {
+        format!("\"{}\"", body.replace('"', "\"\""))
+    } else {
+        body
     }
 }
 
@@ -284,7 +429,11 @@ pub fn serialize(u: &Usage) -> String {
             // The folded "Other" row has no path; "-" is its
             // token, because an empty hex token does not parse
             // back and the row would vanish on reload.
-            let path_token = if a.path.is_empty() { "-".to_string() } else { crate::core::codec::hex(&a.path) };
+            let path_token = if a.path.is_empty() {
+                "-".to_string()
+            } else {
+                crate::core::codec::hex(&a.path)
+            };
             out.push_str(&format!(
                 "{} {} {} {} {}\n",
                 d.day,
@@ -295,49 +444,212 @@ pub fn serialize(u: &Usage) -> String {
             ));
         }
     }
+    for line in &u.unknown {
+        out.push_str(line);
+        out.push('\n');
+    }
     out
 }
 
+#[cfg(test)]
 pub fn parse(text: &str) -> Usage {
+    parse_full(text).0
+}
+
+/// Parse, handing back how many lines were recognised, so
+/// recovery can tell a history from junk. A line is consumed
+/// only in the exact shape serialize writes (exact token
+/// count, every value readable, within the caps); anything
+/// else is kept verbatim in `unknown` and written back on
+/// save, the config treatment. Files 0.3.2 wrote are already
+/// in the exact shape and parse identically.
+fn parse_full(text: &str) -> (Usage, usize) {
+    use std::collections::HashMap;
     let mut u = Usage::default();
-    for line in text.lines() {
-        let mut it = line.split(' ');
-        match it.next() {
-            Some("usage") => {}
-            Some("wire") => {
-                let day: u32 = match it.next().and_then(|v| v.parse().ok()) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let down: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let up: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                u.add_wire(day, down, up);
+    let mut recognised = 0usize;
+    // Day and row indexes: add() scans a day's rows for every
+    // row, which a planted file turned quadratic.
+    let mut day_at: HashMap<u32, usize> = HashMap::new();
+    let mut row_at: HashMap<(u32, String), usize> = HashMap::new();
+    // The day a validated line belongs to, minting it unless
+    // the day cap is already reached.
+    macro_rules! day_for {
+        ($day:expr) => {{
+            match day_at.get(&$day) {
+                Some(&i) => Some(i),
+                None if u.days.len() < MAX_DAYS => {
+                    let i = u.days.len();
+                    u.days.push(Day {
+                        day: $day,
+                        ..Day::default()
+                    });
+                    day_at.insert($day, i);
+                    Some(i)
+                }
+                None => None,
             }
-            Some(day) => {
-                let day: u32 = match day.parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let path = match it.next() {
-                    Some("-") => String::new(),
-                    Some(tok) => match crate::core::codec::dehex(tok) {
-                        Some(p) => p,
-                        None => continue,
+        }};
+    }
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let tok: Vec<&str> = line.split(' ').collect();
+        let mut keep = true;
+        match tok[0] {
+            "usage" if tok.len() == 2 && tok[1] == "1" => {
+                keep = false;
+            }
+            "wire" if tok.len() == 4 => {
+                let parsed = (
+                    tok[1].parse::<u32>().ok(),
+                    tok[2].parse::<u64>().ok(),
+                    tok[3].parse::<u64>().ok(),
+                );
+                if let (Some(day), Some(down), Some(up)) = parsed {
+                    if down == 0 && up == 0 {
+                        // add_wire's old answer: recognised,
+                        // but no day is minted for nothing.
+                        keep = false;
+                    } else if let Some(i) = day_for!(day) {
+                        let d = &mut u.days[i];
+                        d.wire_down = d.wire_down.saturating_add(down);
+                        d.wire_up = d.wire_up.saturating_add(up);
+                        d.wire_known = true;
+                        keep = false;
+                    }
+                }
+            }
+            _ if tok.len() == 5 => {
+                let parsed = (
+                    tok[0].parse::<u32>().ok(),
+                    match tok[1] {
+                        "-" => Some(String::new()),
+                        t => crate::core::codec::dehex(t),
                     },
-                    None => continue,
-                };
-                let down: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let up: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let name = it.next().and_then(crate::core::codec::dehex).unwrap_or_default();
-                u.add(day, &path, &name, down, up);
+                    tok[2].parse::<u64>().ok(),
+                    tok[3].parse::<u64>().ok(),
+                    // An empty name token is the shape
+                    // serialize writes for a nameless row.
+                    if tok[4].is_empty() {
+                        Some(String::new())
+                    } else {
+                        crate::core::codec::dehex(tok[4])
+                    },
+                );
+                if let (Some(day), Some(path), Some(down), Some(up), Some(name)) = parsed {
+                    if path.len() <= MAX_PATH_LEN && name.len() <= MAX_NAME_LEN {
+                        if down == 0 && up == 0 {
+                            keep = false;
+                        } else {
+                            let key = (day, path.clone());
+                            match row_at.get(&key) {
+                                Some(&ai) => {
+                                    let di = day_at[&day];
+                                    let a = &mut u.days[di].apps[ai];
+                                    a.down = a.down.saturating_add(down);
+                                    a.up = a.up.saturating_add(up);
+                                    if !name.is_empty() && a.name != name {
+                                        a.name = name;
+                                    }
+                                    keep = false;
+                                }
+                                None => {
+                                    let full = day_at.get(&day).is_some_and(|&di| {
+                                        u.days[di].apps.len() >= MAX_ROWS_PER_DAY
+                                    });
+                                    if !full {
+                                        if let Some(di) = day_for!(day) {
+                                            row_at.insert(key, u.days[di].apps.len());
+                                            u.days[di].apps.push(DayApp {
+                                                path,
+                                                name,
+                                                down,
+                                                up,
+                                            });
+                                            keep = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            None => {}
+            _ => {}
+        }
+        if keep {
+            if u.unknown.len() < MAX_UNKNOWN_LINES {
+                u.unknown.push(line.to_string());
+            } else {
+                u.dropped_unknown += 1;
+            }
+        } else {
+            recognised += 1;
         }
     }
+    // Days are kept sorted by every path that adds one;
+    // day_index binary-searches on that promise.
+    u.days.sort_by_key(|d| d.day);
     for d in &mut u.days {
         d.loaded = true;
     }
-    u
+    u.hint = None;
+    (u, recognised)
+}
+
+/// What loading airo-usage.txt decided. "Not there" and "there
+/// but unreadable" must never collapse: only the first is safe
+/// to save over, and a file that is not text at all is copied
+/// aside before the next save replaces it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loaded {
+    Missing,
+    Ok(Usage),
+    /// Present but unusable: back it up, start fresh.
+    Corrupt(Usage),
+    /// Present but could not be read: start fresh in memory,
+    /// but never save over it this run.
+    Unreadable(Usage),
+}
+
+impl Loaded {
+    pub fn usage(&self) -> Usage {
+        match self {
+            Loaded::Missing => Usage::default(),
+            Loaded::Ok(u) | Loaded::Corrupt(u) | Loaded::Unreadable(u) => u.clone(),
+        }
+    }
+    pub fn needs_backup(&self) -> bool {
+        matches!(self, Loaded::Corrupt(_))
+    }
+    pub fn save_blocked(&self) -> bool {
+        matches!(self, Loaded::Unreadable(_))
+    }
+}
+
+pub fn recover(read: crate::core::config::Read) -> Loaded {
+    use crate::core::config::Read;
+    let bytes = match read {
+        Read::Missing => return Loaded::Missing,
+        Read::Failed => return Loaded::Unreadable(Usage::default()),
+        Read::Bytes(b) => b,
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return Loaded::Corrupt(Usage::default()),
+    };
+    let (u, recognised) = parse_full(&text);
+    if recognised == 0 && text.lines().any(|l| !l.trim().is_empty()) {
+        // Content with no readable history line at all — one
+        // junk line included — is corrupt, not empty: keep a
+        // copy before the next save overwrites it. A file
+        // partly understood keeps its unknown lines instead.
+        Loaded::Corrupt(u)
+    } else {
+        Loaded::Ok(u)
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +668,59 @@ mod tests {
         assert_eq!(d.total(), 1850);
         assert_eq!(d.apps.len(), 2);
         assert_eq!(u.total(), 1852);
+    }
+
+    #[test]
+    fn a_steady_name_is_not_reallocated_every_tick() {
+        let mut u = Usage::default();
+        u.add(100, "c:\\a.exe", "a.exe", 10, 0);
+        let buf = u.days[0].apps[0].name.as_ptr();
+        // Same name again (fast path, then slow path via
+        // another app in between): the buffer must survive.
+        u.add(100, "c:\\a.exe", "a.exe", 10, 0);
+        u.add(100, "c:\\b.exe", "b.exe", 10, 0);
+        u.add(100, "c:\\a.exe", "a.exe", 10, 0);
+        assert_eq!(u.days[0].apps[0].name.as_ptr(), buf);
+        assert_eq!(u.days[0].apps[0].down, 30);
+        // A real rename still lands; an empty name never erases.
+        u.add(100, "c:\\a.exe", "A Renamed", 1, 0);
+        assert_eq!(u.days[0].apps[0].name, "A Renamed");
+        u.add(100, "c:\\a.exe", "", 1, 0);
+        assert_eq!(u.days[0].apps[0].name, "A Renamed");
+    }
+
+    #[test]
+    fn wire_bytes_reuse_the_day_hint_instead_of_rescanning() {
+        let mut u = Usage::default();
+        // A full 30-day window, added newest-first so the
+        // sorted invariant is earned by insertion, not input.
+        for day in (100..130).rev() {
+            u.add(day, "c:\\a.exe", "a.exe", 10, 1);
+        }
+        let order: Vec<u32> = u.days.iter().map(|d| d.day).collect();
+        assert_eq!(order, (100..130).collect::<Vec<_>>());
+        // The sampler's shape: app row, then wire, same day.
+        u.add(129, "c:\\b.exe", "b.exe", 5, 5);
+        assert_eq!(u.hint, Some((29, 1)));
+        u.add_wire(129, 100, 50);
+        // Hint untouched: the wire charge found its day by the
+        // one compare, and the app hint survives for the next
+        // pid's row.
+        assert_eq!(u.hint, Some((29, 1)));
+        assert_eq!(u.days[29].wire_down, 100);
+        assert_eq!(u.days[29].wire_up, 50);
+        // An older day still lands exactly, and a brand-new
+        // day inserts in sorted place without duplicating.
+        u.add_wire(100, 7, 3);
+        assert_eq!((u.days[0].wire_down, u.days[0].wire_up), (7, 3));
+        u.add_wire(115, 1, 1);
+        assert_eq!(u.days.len(), 30);
+        u.add(99, "c:\\a.exe", "a.exe", 2, 2);
+        assert_eq!(u.days.len(), 31);
+        assert_eq!(u.days[0].day, 99);
+        assert_eq!(u.days[1].day, 100);
+        u.add_wire(99, 4, 4);
+        assert_eq!((u.days[0].wire_down, u.days[0].wire_up), (4, 4));
     }
 
     #[test]
@@ -381,7 +746,13 @@ mod tests {
     fn trim_folds_the_tail_into_other() {
         let mut u = Usage::default();
         for i in 0..60 {
-            u.add(5, &format!("c:\\app{i}.exe"), &format!("app{i}"), (i as u64 + 1) * 100, 0);
+            u.add(
+                5,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}"),
+                (i as u64 + 1) * 100,
+                0,
+            );
         }
         u.trim(5);
         let d = &u.days[0];
@@ -398,7 +769,13 @@ mod tests {
         // change nothing (it used to fold one more app each run).
         let mut u = Usage::default();
         for i in 0..60 {
-            u.add(5, &format!("c:\\app{i}.exe"), &format!("app{i}"), (i as u64 + 1) * 100, 0);
+            u.add(
+                5,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}"),
+                (i as u64 + 1) * 100,
+                0,
+            );
         }
         u.trim(5);
         let once = u.days[0].clone();
@@ -406,7 +783,10 @@ mod tests {
             u.trim(5);
         }
         assert_eq!(u.days[0], once);
-        assert_eq!(u.days[0].apps.iter().filter(|a| a.name == "Other").count(), 1);
+        assert_eq!(
+            u.days[0].apps.iter().filter(|a| a.name == "Other").count(),
+            1
+        );
     }
 
     #[test]
@@ -417,11 +797,56 @@ mod tests {
         u.add(7, "c:\\vpn.exe", "vpn", 1000, 0);
         u.add(7, "c:\\app.exe", "app", 1000, 0);
         u.add_wire(7, 1000, 0);
-        assert_eq!(u.days[0].row_total(), 2000);
+        assert_eq!(
+            u.days[0].apps.iter().map(|a| a.down + a.up).sum::<u64>(),
+            2000
+        );
         assert_eq!(u.days[0].total(), 1000);
         let back = parse(&serialize(&u));
         assert_eq!(back.days[0].total(), 1000);
         assert!(back.days[0].wire_known);
+    }
+
+    #[test]
+    fn planted_u64_max_rows_saturate_never_wrap() {
+        // The history file can be planted beside the exe:
+        // u64::MAX rows must pin every total at MAX, never
+        // wrap it back to a small believable number.
+        let mut u = Usage::default();
+        u.add(100, "c:\\a.exe", "a.exe", u64::MAX, u64::MAX);
+        u.add(101, "c:\\a.exe", "a.exe", u64::MAX, 0);
+        u.add(101, "c:\\b.exe", "b.exe", 5, 5);
+        let (ranked, grand) = u.ranked_apps("");
+        assert_eq!(grand, u64::MAX);
+        assert_eq!(ranked.len(), 2);
+        // The MAX app ranks first (its sort key saturates,
+        // it does not wrap under the 10-byte app).
+        assert_eq!(ranked[0].0, "c:\\a.exe");
+        assert_eq!((ranked[0].2, ranked[0].3), (u64::MAX, u64::MAX));
+        assert_eq!(ranked[1].0, "c:\\b.exe");
+        assert_eq!(u.total(), u64::MAX);
+        // CSV total column saturates too, biggest first.
+        let csv = export_csv(&u);
+        assert!(csv.contains(&format!("{},{},{}", u64::MAX, u64::MAX, u64::MAX)));
+        // Trim's fold into "Other": 41 MAX apps keep 40, the
+        // folded one saturates Other instead of wrapping it.
+        let mut u = Usage::default();
+        for i in 0..=APPS_PER_DAY {
+            u.add(
+                5,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}"),
+                u64::MAX,
+                u64::MAX,
+            );
+        }
+        u.add(5, "c:\\small.exe", "small", 7, 7);
+        u.trim(5);
+        let d = &u.days[0];
+        assert_eq!(d.apps.len(), APPS_PER_DAY + 1);
+        let other = d.apps.iter().find(|a| a.name == "Other").unwrap();
+        assert_eq!((other.down, other.up), (u64::MAX, u64::MAX));
+        assert_eq!(d.total(), u64::MAX);
     }
 
     #[test]
@@ -442,15 +867,61 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_line_says_what_is_left() {
+        // Exact: 1.2 GB of 10 GB is 12% with 8.8 GB left.
+        assert_eq!(
+            budget_line(1_200_000_000, 10_000_000_000),
+            "1.20 GB of 10.0 GB \u{b7} 12% \u{b7} 8.80 GB left"
+        );
+        // Over budget names the excess, not a negative left.
+        assert_eq!(
+            budget_line(12_000_000_000, 10_000_000_000),
+            "12.0 GB of 10.0 GB \u{b7} 120% \u{b7} 2.00 GB over"
+        );
+        // 99.9% spent floors to 99, never 100 while bytes remain.
+        assert_eq!(
+            budget_line(999_000_000, 1_000_000_000),
+            "999 MB of 1.00 GB \u{b7} 99% \u{b7} 1.00 MB left"
+        );
+        // A nonzero spend under 1% is not 0%; nothing spent is.
+        assert_eq!(
+            budget_line(1_000_000, 1_000_000_000),
+            "1.00 MB of 1.00 GB \u{b7} <1% \u{b7} 999 MB left"
+        );
+        assert_eq!(
+            budget_line(0, 1_000_000_000),
+            "0 B of 1.00 GB \u{b7} 0% \u{b7} 1.00 GB left"
+        );
+        // Exactly spent: 100%, nothing left, not over.
+        assert_eq!(
+            budget_line(1_000_000_000, 1_000_000_000),
+            "1.00 GB of 1.00 GB \u{b7} 100% \u{b7} 0 B left"
+        );
+    }
+
+    #[test]
     fn other_row_survives_a_round_trip() {
         let mut u = Usage::default();
         for i in 0..60 {
-            u.add(5, &format!("c:\\app{i}.exe"), &format!("app{i}"), (i as u64 + 1) * 100, 0);
+            u.add(
+                5,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}"),
+                (i as u64 + 1) * 100,
+                0,
+            );
         }
         u.trim(5);
         let back = parse(&serialize(&u));
-        assert_eq!(back.total(), u.total(), "folded bytes must not vanish on reload");
-        assert!(back.days[0].apps.iter().any(|a| a.name == "Other" && a.path.is_empty()));
+        assert_eq!(
+            back.total(),
+            u.total(),
+            "folded bytes must not vanish on reload"
+        );
+        assert!(back.days[0]
+            .apps
+            .iter()
+            .any(|a| a.name == "Other" && a.path.is_empty()));
     }
 
     #[test]
@@ -459,10 +930,36 @@ mod tests {
         u.add(1, "c:\\a.exe", "a.exe", 100, 0);
         u.add(2, "c:\\a.exe", "a.exe", 500, 0);
         u.add(2, "c:\\b.exe", "b.exe", 900, 0);
-        let top = u.top_apps(5);
+        let (top, grand) = u.ranked_apps("");
+        assert_eq!(grand, 1500);
         assert_eq!(top[0].1, "b.exe");
         assert_eq!(top[1].1, "a.exe");
         assert_eq!(top[1].2, 600);
+    }
+
+    #[test]
+    fn usage_search_reaches_past_the_busiest_two_hundred() {
+        // 250 distinct apps: the smallest must still be found by
+        // name, and the share denominator must count all 250.
+        let mut u = Usage::default();
+        for i in 0..250u64 {
+            u.add(
+                1,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}.exe"),
+                250 - i,
+                0,
+            );
+        }
+        let (found, grand) = u.ranked_apps("app249");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "app249.exe");
+        assert_eq!(found[0].2, 1);
+        assert_eq!(grand, (1..=250u64).sum::<u64>());
+        let (all, _) = u.ranked_apps("");
+        assert_eq!(all.len(), 250);
+        assert_eq!(all[0].1, "app0.exe");
+        assert_eq!(all[249].1, "app249.exe");
     }
 
     #[test]
@@ -485,6 +982,27 @@ mod tests {
     }
 
     #[test]
+    fn csv_cells_never_open_as_formulas() {
+        for raw in [
+            "=1+1.exe",
+            "+1+1.exe",
+            "-1+1.exe",
+            "@SUM(A1).exe",
+            "\t=1+1.exe",
+            " =1+1.exe",
+            "＝1+1.exe",
+        ] {
+            assert_eq!(csv_field(raw), format!("'{raw}"), "{raw:?}");
+        }
+        // Ordinary names and paths pass through untouched, and a
+        // separator or quote still cannot break out of the cell.
+        assert_eq!(csv_field("steam.exe"), "steam.exe");
+        assert_eq!(csv_field("c:\\a;b\\x.exe"), "\"c:\\a;b\\x.exe\"");
+        assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
+    }
+
+    #[test]
     fn local_day_rolls_at_local_midnight() {
         // 2026-12-21 00:00 UTC = day 20808.
         let t = 20_808u64 * 86_400;
@@ -500,5 +1018,145 @@ mod tests {
     fn day_label_is_iso() {
         assert_eq!(day_label(20_808), "2026-12-21");
         assert_eq!(day_label(0), "1970-01-01");
+    }
+
+    #[test]
+    fn a_chart_bar_names_its_day_and_split() {
+        // Wire-known day: the tip reads the wire, not the rows
+        // (rows charge max(wire, tunnel), so behind a VPN they
+        // sum past what crossed the adapter).
+        let mut u = Usage::default();
+        u.add(20_808, "c:\\a.exe", "a.exe", 2_400_000_000, 600_000_000);
+        u.add_wire(20_808, 1_200_000_000, 300_000_000);
+        assert_eq!(
+            day_tip(&u.days[0]),
+            "2026-12-21 \u{b7} 1.20 GB down \u{b7} 300 MB up"
+        );
+        // A day counted before wire totals existed falls back
+        // to its rows, summed across apps.
+        let mut old = Usage::default();
+        old.add(20_807, "c:\\a.exe", "a.exe", 1_500, 250);
+        old.add(20_807, "c:\\b.exe", "b.exe", 500, 250);
+        assert_eq!(
+            day_tip(&old.days[0]),
+            "2026-12-20 \u{b7} 2.00 KB down \u{b7} 500 B up"
+        );
+        // An empty day still names itself with real zeroes.
+        let empty = Day {
+            day: 20_806,
+            ..Day::default()
+        };
+        assert_eq!(day_tip(&empty), "2026-12-19 \u{b7} 0 B down \u{b7} 0 B up");
+    }
+
+    #[test]
+    fn an_unreadable_history_is_never_saved_over() {
+        use crate::core::config::Read;
+        // Locked / permission-denied: fresh in memory, saves
+        // blocked, so the minute timer cannot erase the month.
+        let l = recover(Read::Failed);
+        assert!(l.save_blocked());
+        assert!(!l.needs_backup());
+        assert!(l.usage().days.is_empty());
+        // Not text at all: copied aside, then saving may resume.
+        let l = recover(Read::Bytes(vec![0xff, 0xfe, 0x00]));
+        assert!(l.needs_backup());
+        assert!(!l.save_blocked());
+        // Text that parses to nothing is corrupt, not empty.
+        let l = recover(Read::Bytes(b"junk\nmore junk\n".to_vec()));
+        assert!(l.needs_backup());
+        // Missing and a real history both save freely.
+        assert!(!recover(Read::Missing).save_blocked());
+        let mut u = Usage::default();
+        u.add(100, "c:\\a.exe", "a.exe", 10, 5);
+        let l = recover(Read::Bytes(serialize(&u).into_bytes()));
+        assert!(!l.save_blocked() && !l.needs_backup());
+        assert_eq!(l.usage().total(), 15);
+    }
+
+    #[test]
+    fn unknown_lines_survive_a_round_trip() {
+        // The config treatment: a line this build does not
+        // understand is kept verbatim and written back, and
+        // the rows beside it still load.
+        let mut u = Usage::default();
+        u.add(100, "c:\\a.exe", "a.exe", 10, 5);
+        let text = serialize(&u) + "future 1 2 3\nwire 100 7 3 extra\n";
+        let back = parse(&text);
+        assert_eq!(back.total(), 15);
+        assert_eq!(back.unknown, vec!["future 1 2 3", "wire 100 7 3 extra"]);
+        let out = serialize(&back);
+        assert!(out.contains("future 1 2 3\n"), "{out}");
+        assert_eq!(parse(&out).unknown.len(), 2);
+        // Partly understood is Ok, not corrupt.
+        let l = recover(crate::core::config::Read::Bytes(text.into_bytes()));
+        assert!(!l.needs_backup() && !l.save_blocked());
+    }
+
+    #[test]
+    fn one_junk_line_is_corrupt_not_empty() {
+        use crate::core::config::Read;
+        // A single junk line used to read as Ok-empty with no
+        // backup, and the minute save erased it.
+        let l = recover(Read::Bytes(b"junk\n".to_vec()));
+        assert!(l.needs_backup());
+        // Banner-only and empty files are real empty histories.
+        assert!(!recover(Read::Bytes(b"usage 1\n".to_vec())).needs_backup());
+        assert!(!recover(Read::Bytes(b"".to_vec())).needs_backup());
+        assert!(!recover(Read::Bytes(b"\n\n".to_vec())).needs_backup());
+    }
+
+    #[test]
+    fn a_usage_line_with_junk_values_is_kept_not_zeroed() {
+        // Bad numbers used to read as 0 and the line was
+        // consumed; exact tokens and readable values only.
+        let row = format!(
+            "100 {} 10 5 {}",
+            crate::core::codec::hex("c:\\a.exe"),
+            crate::core::codec::hex("a.exe")
+        );
+        let text = format!(
+            "{row} extra\n100 {} xx 5 {}\nwire 100 7\nusage 2\n{row}\n",
+            crate::core::codec::hex("c:\\a.exe"),
+            crate::core::codec::hex("a.exe"),
+        );
+        let u = parse(&text);
+        assert_eq!(u.total(), 15);
+        assert_eq!(u.unknown.len(), 4, "{:?}", u.unknown);
+    }
+
+    #[test]
+    fn parse_caps_keep_the_excess_verbatim() {
+        // Days: exactly MAX_DAYS load, the next is kept.
+        let mut text = String::from("usage 1\n");
+        for day in 0..=MAX_DAYS as u32 {
+            text.push_str(&format!("wire {day} 1 1\n"));
+        }
+        let u = parse(&text);
+        assert_eq!(u.days.len(), MAX_DAYS);
+        assert_eq!(u.unknown.len(), 1);
+        // Rows per day: exactly MAX_ROWS_PER_DAY load.
+        let mut text = String::from("usage 1\n");
+        for i in 0..=MAX_ROWS_PER_DAY {
+            text.push_str(&format!(
+                "100 {} 1 1 {}\n",
+                crate::core::codec::hex(&format!("c:\\a{i}.exe")),
+                crate::core::codec::hex("a.exe")
+            ));
+        }
+        let u = parse(&text);
+        assert_eq!(u.days[0].apps.len(), MAX_ROWS_PER_DAY);
+        assert_eq!(u.unknown.len(), 1);
+        // Merging into an existing row at the cap still loads,
+        // and sums saturate instead of wrapping.
+        let text = format!(
+            "usage 1\n100 {0} {1} 0 {2}\n100 {0} {1} 0 {2}\n",
+            crate::core::codec::hex("c:\\a.exe"),
+            u64::MAX,
+            crate::core::codec::hex("a.exe"),
+        );
+        let u = parse(&text);
+        assert_eq!(u.days[0].apps[0].down, u64::MAX);
+        assert!(u.unknown.is_empty());
     }
 }

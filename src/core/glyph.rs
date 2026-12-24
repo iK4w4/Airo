@@ -90,7 +90,10 @@ pub fn parse(d: &str) -> Vec<Vec<Pt>> {
             }
             'C' | 'S' => {
                 let (p1, p2) = if cmd.eq_ignore_ascii_case(&'C') {
-                    ((bx + num(&mut i), by + num(&mut i)), (bx + num(&mut i), by + num(&mut i)))
+                    (
+                        (bx + num(&mut i), by + num(&mut i)),
+                        (bx + num(&mut i), by + num(&mut i)),
+                    )
                 } else {
                     let p1 = match c.last_ctrl {
                         Some(p) => (2.0 * c.x - p.0, 2.0 * c.y - p.1),
@@ -221,13 +224,28 @@ fn cubic(out: &mut Vec<Pt>, p0: Pt, p1: Pt, p2: Pt, p3: Pt) {
 }
 
 fn quad(out: &mut Vec<Pt>, p0: Pt, c: Pt, p2: Pt) {
-    let c1 = (p0.0 + 2.0 / 3.0 * (c.0 - p0.0), p0.1 + 2.0 / 3.0 * (c.1 - p0.1));
-    let c2 = (p2.0 + 2.0 / 3.0 * (c.0 - p2.0), p2.1 + 2.0 / 3.0 * (c.1 - p2.1));
+    let c1 = (
+        p0.0 + 2.0 / 3.0 * (c.0 - p0.0),
+        p0.1 + 2.0 / 3.0 * (c.1 - p0.1),
+    );
+    let c2 = (
+        p2.0 + 2.0 / 3.0 * (c.0 - p2.0),
+        p2.1 + 2.0 / 3.0 * (c.1 - p2.1),
+    );
     cubic(out, p0, c1, c2, p2);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn arc(out: &mut Vec<Pt>, p0: Pt, p1: Pt, rx: f32, ry: f32, rot_deg: f32, large: bool, sweep: bool) {
+fn arc(
+    out: &mut Vec<Pt>,
+    p0: Pt,
+    p1: Pt,
+    rx: f32,
+    ry: f32,
+    rot_deg: f32,
+    large: bool,
+    sweep: bool,
+) {
     if rx <= 0.0 || ry <= 0.0 || (p0 == p1) {
         out.push(p1);
         return;
@@ -256,8 +274,16 @@ fn arc(out: &mut Vec<Pt>, p0: Pt, p1: Pt, rx: f32, ry: f32, rot_deg: f32, large:
     let ang = |ux: f32, uy: f32, vx: f32, vy: f32| {
         let dot = ux * vx + uy * vy;
         let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
-        let a = if len == 0.0 { 0.0 } else { (dot / len).clamp(-1.0, 1.0).acos() };
-        if ux * vy - uy * vx < 0.0 { -a } else { a }
+        let a = if len == 0.0 {
+            0.0
+        } else {
+            (dot / len).clamp(-1.0, 1.0).acos()
+        };
+        if ux * vy - uy * vx < 0.0 {
+            -a
+        } else {
+            a
+        }
     };
     let theta1 = ang(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
     let mut dtheta = ang(
@@ -280,7 +306,12 @@ fn arc(out: &mut Vec<Pt>, p0: Pt, p1: Pt, rx: f32, ry: f32, rot_deg: f32, large:
         let (s1, c1) = th.sin_cos();
         let th2 = th + delta;
         let (s2, c2) = th2.sin_cos();
-        let ep = |c: f32, s: f32| (cx + cp * rx * c - sp * ry * s, cy + sp * rx * c + cp * ry * s);
+        let ep = |c: f32, s: f32| {
+            (
+                cx + cp * rx * c - sp * ry * s,
+                cy + sp * rx * c + cp * ry * s,
+            )
+        };
         let e1 = ep(c1, s1);
         let e2 = ep(c2, s2);
         let d1 = (-cp * rx * s1 - sp * ry * c1, -sp * rx * s1 + cp * ry * c1);
@@ -327,7 +358,9 @@ mod tests {
 
     #[test]
     fn circle_arc_bounds() {
-        let p = parse("M12 0 A12 12 0 0 0 0 12 A12 12 0 0 0 12 24 A12 12 0 0 0 24 12 A12 12 0 0 0 12 0 Z");
+        let p = parse(
+            "M12 0 A12 12 0 0 0 0 12 A12 12 0 0 0 12 24 A12 12 0 0 0 24 12 A12 12 0 0 0 12 0 Z",
+        );
         let (x0, y0, x1, y1) = bounds(&p);
         assert!(x0 > -0.1 && y0 > -0.1);
         assert!((x1 - 24.0).abs() < 0.1 && (y1 - 24.0).abs() < 0.1);
@@ -351,11 +384,20 @@ mod tests {
         let p = parse(d);
         assert_eq!(p.len(), 2, "circle + plane subpaths");
         let (x0, y0, x1, y1) = bounds(&p);
-        assert!(x0.abs() < 0.15 && y0.abs() < 0.15, "starts at origin: {x0},{y0}");
-        assert!((x1 - 24.0).abs() < 0.15 && (y1 - 24.0).abs() < 0.15, "24x24 box: {x1},{y1}");
+        assert!(
+            x0.abs() < 0.15 && y0.abs() < 0.15,
+            "starts at origin: {x0},{y0}"
+        );
+        assert!(
+            (x1 - 24.0).abs() < 0.15 && (y1 - 24.0).abs() < 0.15,
+            "24x24 box: {x1},{y1}"
+        );
         // The plane sits fully inside the circle's box.
         let (px0, py0, px1, py1) = bounds(&p[1..]);
-        assert!(px0 > x0 && py0 > y0 && px1 < x1 && py1 < y1, "plane nested: {px0},{py0},{px1},{py1}");
+        assert!(
+            px0 > x0 && py0 > y0 && px1 < x1 && py1 < y1,
+            "plane nested: {px0},{py0},{px1},{py1}"
+        );
     }
 
     #[test]

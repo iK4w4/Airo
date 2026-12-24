@@ -1,4 +1,5 @@
-//! Tray icon: notify icon with a GUID identity, left-click
+//! Tray icon: notify icon (no GUID identity — see below),
+//! left-click
 //! toggle, right-click menu, TaskbarCreated re-add.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::wide;
 
 pub const WM_TRAY: u32 = 0x8001; // WM_APP + 1
-// NIN_SELECT | NINF_KEY: the icon chosen with the keyboard.
+                                 // NIN_SELECT | NINF_KEY: the icon chosen with the keyboard.
 const NIN_KEYSELECT: u32 = 0x0401;
 const ID_OPEN: usize = 1;
 const ID_QUIT: usize = 2;
@@ -43,9 +44,17 @@ fn tray_icon() -> HICON {
 
 fn load_icon() -> HICON {
     unsafe {
-        let inst: HINSTANCE = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let inst: HINSTANCE =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
         // The embedded resource icon (first icon in the exe).
-        let h = LoadImageW(inst, std::ptr::null::<u16>().wrapping_add(1), IMAGE_ICON, 32, 32, 0);
+        let h = LoadImageW(
+            inst,
+            std::ptr::null::<u16>().wrapping_add(1),
+            IMAGE_ICON,
+            32,
+            32,
+            0,
+        );
         if !h.is_null() {
             return h as HICON;
         }
@@ -68,7 +77,14 @@ pub fn raw_icon() -> HICON {
         bmi.bmiHeader.biCompression = 0; // BI_RGB
         let mut bits: *mut u8 = std::ptr::null_mut();
         let hdc = GetDC(std::ptr::null_mut());
-        let color = CreateDIBSection(hdc, &bmi, 0, &mut bits as *mut _ as *mut _, std::ptr::null_mut(), 0);
+        let color = CreateDIBSection(
+            hdc,
+            &bmi,
+            0,
+            &mut bits as *mut _ as *mut _,
+            std::ptr::null_mut(),
+            0,
+        );
         ReleaseDC(std::ptr::null_mut(), hdc);
         if color.is_null() || bits.is_null() {
             return std::ptr::null_mut();
@@ -142,14 +158,27 @@ pub fn menu(hwnd: HWND, tray_on: bool) -> Option<u32> {
             return None;
         }
         AppendMenuW(m, MF_STRING, ID_OPEN, wide("Open Airo").as_ptr());
-        AppendMenuW(m, MF_STRING | if tray_on { MF_CHECKED } else { MF_UNCHECKED }, ID_TRAY, wide("Minimize to tray").as_ptr());
+        AppendMenuW(
+            m,
+            MF_STRING | if tray_on { MF_CHECKED } else { MF_UNCHECKED },
+            ID_TRAY,
+            wide("Minimize to tray").as_ptr(),
+        );
         AppendMenuW(m, MF_STRING, ID_REMOVE, wide("Remove all rules").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit").as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        let cmd = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
         DestroyMenu(m);
         // Documented requirement so the menu closes properly.
         PostMessageW(hwnd, WM_NULL, 0, 0);

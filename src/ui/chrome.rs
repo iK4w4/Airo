@@ -5,12 +5,12 @@
 use windows_sys::Win32::Foundation::COLORREF;
 
 use crate::core::fmt;
-use crate::core::layout::Rect;
+use crate::core::layout::{self, Rect};
 use crate::core::settings::Mode;
 use crate::model::{EngineState, Snapshot};
 
 use super::paint::{Paint, GITHUB_PATH, TELEGRAM_PATH};
-use super::state::{Act, Tab, UiState, TABS};
+use super::state::{centered_dot, scrollbar_grab, Act, Tab, UiState, TABS};
 use super::theme;
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -29,8 +29,18 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let pad = sc(ui, 20);
     // Wordmark.
     let word_w = p.text_width("Airo", p.fonts.word);
-    p.text(Rect::new(r.x + pad, r.y, word_w + sc(ui, 4), r.h), "Airo", p.fonts.word, theme::TEXT);
-    p.dot(r.x + pad + word_w + sc(ui, 4), r.y + r.h / 2 + sc(ui, 5), sc(ui, 3), theme::ACCENT);
+    p.text(
+        Rect::new(r.x + pad, r.y, word_w + sc(ui, 4), r.h),
+        "Airo",
+        p.fonts.word,
+        theme::TEXT,
+    );
+    p.dot(
+        r.x + pad + word_w + sc(ui, 4),
+        r.y + r.h / 2 + sc(ui, 5),
+        sc(ui, 3),
+        theme::ACCENT,
+    );
 
     // Menu button, far right.
     let mb = sc(ui, 32);
@@ -39,7 +49,16 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     if ui.hovered(midx) {
         p.round(mr, sc(ui, 7), theme::SURFACE_HI, None);
     }
-    p.text_center(mr, "\u{22ef}", p.fonts.title, if ui.hovered(midx) { theme::TEXT } else { theme::MUTED });
+    p.text_center(
+        mr,
+        "\u{22ef}",
+        p.fonts.title,
+        if ui.hovered(midx) {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        },
+    );
     ui.push(mr, Act::AppMenuMain);
     ui.tip("Settings, remove all rules, quit");
 
@@ -48,7 +67,10 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     // live totals (information, also on the rows) yield before
     // a tab does.
     let tabs_x = r.x + pad + word_w + sc(ui, 28);
-    let label_ws: Vec<i32> = TABS.iter().map(|(_, label)| p.text_width(label, p.fonts.strong)).collect();
+    let label_ws: Vec<i32> = TABS
+        .iter()
+        .map(|(_, label)| p.text_width(label, p.fonts.strong))
+        .collect();
     let labels_w: i32 = label_ws.iter().sum();
     let slot = sc(ui, 52);
     let unit_w = sc(ui, 38);
@@ -57,7 +79,11 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let up_x = mr.x - sc(ui, 16) - group;
     let down_x = up_x - sc(ui, 14) - group;
     let show_totals = tabs_x + labels_w + sc(ui, 6) * TABS.len() as i32 <= down_x - sc(ui, 16);
-    let limit = if show_totals { down_x - sc(ui, 16) } else { mr.x - sc(ui, 16) };
+    let limit = if show_totals {
+        down_x - sc(ui, 16)
+    } else {
+        mr.x - sc(ui, 16)
+    };
     let tab_pad = ((limit - tabs_x - labels_w) / TABS.len() as i32).clamp(sc(ui, 6), sc(ui, 18));
 
     // Live totals: fixed slots so digits never shift.
@@ -69,9 +95,29 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             (up_x, snap.total_up, "\u{2191}", theme::UP_C),
         ] {
             let (v, u) = fmt::rate(bps);
-            p.text_center(Rect::new(x, mid - lh / 2, arrow_w, lh), arrow, p.fonts.strong, color);
-            p.text_right(Rect::new(x + arrow_w, mid - lh / 2, slot, lh), &v, p.fonts.num_big, theme::TEXT);
-            p.text(Rect::new(x + arrow_w + slot + sc(ui, 4), mid - lh / 2 + sc(ui, 2), unit_w, lh), u, p.fonts.small, theme::MUTED);
+            p.text_center(
+                Rect::new(x, mid - lh / 2, arrow_w, lh),
+                arrow,
+                p.fonts.strong,
+                color,
+            );
+            p.text_right(
+                Rect::new(x + arrow_w, mid - lh / 2, slot, lh),
+                &v,
+                p.fonts.num_big,
+                theme::TEXT,
+            );
+            p.text(
+                Rect::new(
+                    x + arrow_w + slot + sc(ui, 4),
+                    mid - lh / 2 + sc(ui, 2),
+                    unit_w,
+                    lh,
+                ),
+                u,
+                p.fonts.small,
+                theme::MUTED,
+            );
         }
     }
 
@@ -83,11 +129,27 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         let active = ui.tab == *tab;
         let idx = ui.next();
         let hov = ui.hovered(idx);
-        let color = if active { theme::TEXT } else if hov { theme::ACCENT_SOFT } else { theme::MUTED };
-        p.text_center(tr, label, if active { p.fonts.strong } else { p.fonts.text }, color);
+        let color = if active {
+            theme::TEXT
+        } else if hov {
+            theme::ACCENT_SOFT
+        } else {
+            theme::MUTED
+        };
+        p.text_center(
+            tr,
+            label,
+            if active { p.fonts.strong } else { p.fonts.text },
+            color,
+        );
         if active {
             let lw = tw - tab_pad;
-            p.round(Rect::new(tr.x + tab_pad / 2, r.bottom() - sc(ui, 3), lw, sc(ui, 3)), sc(ui, 1), theme::ACCENT, None);
+            p.round(
+                Rect::new(tr.x + tab_pad / 2, r.bottom() - sc(ui, 3), lw, sc(ui, 3)),
+                sc(ui, 1),
+                theme::ACCENT,
+                None,
+            );
         }
         ui.push(tr, Act::Tab(*tab));
         ui.tip(match tab {
@@ -100,7 +162,13 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         });
         x += tw;
     }
-    p.line(r.x, r.bottom() - 1, r.right(), r.bottom() - 1, theme::BORDER);
+    p.line(
+        r.x,
+        r.bottom() - 1,
+        r.right(),
+        r.bottom() - 1,
+        theme::BORDER,
+    );
 }
 
 /// Toolbar: the search box at left; on Apps, the Focus switch
@@ -123,7 +191,18 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         let editing = ui.rate_edit.is_some();
         let idx = ui.next();
         let hov = ui.hovered(idx);
-        p.round(field, sc(ui, 7), theme::SURFACE, Some(if editing { theme::ACCENT } else if hov { theme::BORDER_HI } else { theme::BORDER }));
+        p.round(
+            field,
+            sc(ui, 7),
+            theme::SURFACE,
+            Some(if editing {
+                theme::ACCENT
+            } else if hov {
+                theme::BORDER_HI
+            } else {
+                theme::BORDER
+            }),
+        );
         let arrow_w = sc(ui, 26);
         let value_r = Rect::new(field.x, field.y, field.w - arrow_w, field.h);
         let shown = match &ui.rate_edit {
@@ -131,23 +210,68 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             None => snap.limit_kb.to_string(),
         };
         let unit_w = sc(ui, 34);
-        p.text_right(Rect::new(value_r.x, value_r.y, value_r.w - unit_w - sc(ui, 4), value_r.h), &shown, p.fonts.num, theme::TEXT);
-        p.text(Rect::new(value_r.right() - unit_w, value_r.y, unit_w, value_r.h), "KB/s", p.fonts.small, theme::MUTED);
+        p.text_right(
+            Rect::new(
+                value_r.x,
+                value_r.y,
+                value_r.w - unit_w - sc(ui, 4),
+                value_r.h,
+            ),
+            &shown,
+            p.fonts.num,
+            theme::TEXT,
+        );
+        p.text(
+            Rect::new(value_r.right() - unit_w, value_r.y, unit_w, value_r.h),
+            "KB/s",
+            p.fonts.small,
+            theme::MUTED,
+        );
         if editing {
             let cx = value_r.right() - unit_w - sc(ui, 4) + 1;
-            p.line(cx, field.y + sc(ui, 8), cx, field.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+            p.line(
+                cx,
+                field.y + sc(ui, 8),
+                cx,
+                field.bottom() - sc(ui, 8),
+                theme::ACCENT_SOFT,
+            );
         }
         ui.push(value_r, Act::RateEdit);
-        ui.tip("The rate used by Limit (per app, each way) and the budget Focus gives background apps. Click to type.");
+        ui.tip(format!(
+            "{} KB/s = {} Mbps \u{2014} the rate Limit uses per app, each way, and the budget Focus gives background apps. Click to type.",
+            snap.limit_kb,
+            fmt::mbps_str(snap.limit_kb)
+        ));
         let ar = Rect::new(field.right() - arrow_w, field.y, arrow_w, field.h);
         let aidx = ui.next();
-        p.line(ar.x, field.y + sc(ui, 7), ar.x, field.bottom() - sc(ui, 7), theme::BORDER);
-        p.text_center(ar, "\u{25be}", p.fonts.small, if ui.hovered(aidx) { theme::TEXT } else { theme::MUTED });
+        p.line(
+            ar.x,
+            field.y + sc(ui, 7),
+            ar.x,
+            field.bottom() - sc(ui, 7),
+            theme::BORDER,
+        );
+        p.text_center(
+            ar,
+            "\u{25be}",
+            p.fonts.small,
+            if ui.hovered(aidx) {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
+        );
         ui.push(ar, Act::RatePresets);
         ui.tip("Presets");
         let lw = p.text_width("Limit", p.fonts.text);
         right -= sc(ui, 8) + lw;
-        p.text(Rect::new(right, by, lw, bh), "Limit", p.fonts.text, theme::MUTED);
+        p.text(
+            Rect::new(right, by, lw, bh),
+            "Limit",
+            p.fonts.text,
+            theme::MUTED,
+        );
 
         // Focus switch.
         right -= sc(ui, 24);
@@ -161,13 +285,36 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     // Profile chip, when profiles exist: one click applies one.
     let mut left = r.x + pad;
     if !snap.profiles.is_empty() {
-        let label = if snap.active_profile.is_empty() { "Profile".to_string() } else { snap.active_profile.clone() };
+        let label = if snap.active_profile.is_empty() {
+            "Profile".to_string()
+        } else {
+            snap.active_profile.clone()
+        };
         let pw = p.text_width(&label, p.fonts.small) + sc(ui, 34);
         let pr = Rect::new(left, by, pw.min(sc(ui, 180)), bh);
         let pi = ui.next();
-        p.round(pr, sc(ui, 7), theme::SURFACE, Some(if ui.hovered(pi) { theme::BORDER_HI } else { theme::BORDER }));
-        p.text(Rect::new(pr.x + sc(ui, 10), pr.y, pr.w - sc(ui, 26), pr.h), &label, p.fonts.small, theme::TEXT);
-        p.text_center(Rect::new(pr.right() - sc(ui, 22), pr.y, sc(ui, 18), pr.h), "\u{25be}", p.fonts.small, theme::MUTED);
+        p.round(
+            pr,
+            sc(ui, 7),
+            theme::SURFACE,
+            Some(if ui.hovered(pi) {
+                theme::BORDER_HI
+            } else {
+                theme::BORDER
+            }),
+        );
+        p.text(
+            Rect::new(pr.x + sc(ui, 10), pr.y, pr.w - sc(ui, 26), pr.h),
+            &label,
+            p.fonts.small,
+            theme::TEXT,
+        );
+        p.text_center(
+            Rect::new(pr.right() - sc(ui, 22), pr.y, sc(ui, 18), pr.h),
+            "\u{25be}",
+            p.fonts.small,
+            theme::MUTED,
+        );
         ui.push(pr, Act::ProfileMenu);
         ui.tip("Apply a saved profile of rules, or save the current rules as one");
         left = pr.right() + sc(ui, 10);
@@ -180,16 +327,42 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let focused = ui.search_focus;
     let idx = ui.next();
     let hov = ui.hovered(idx);
-    p.round(br, sc(ui, 7), theme::SURFACE, Some(if focused { theme::ACCENT } else if hov { theme::BORDER_HI } else { theme::BORDER }));
+    p.round(
+        br,
+        sc(ui, 7),
+        theme::SURFACE,
+        Some(if focused {
+            theme::ACCENT
+        } else if hov {
+            theme::BORDER_HI
+        } else {
+            theme::BORDER
+        }),
+    );
     // Magnifier: a ring and a handle.
     let mx = br.x + sc(ui, 15);
     let my = br.y + br.h / 2;
     p.dot(mx, my, sc(ui, 5), theme::FAINT);
     p.dot(mx, my, sc(ui, 4), theme::SURFACE);
-    p.line(mx + sc(ui, 3), my + sc(ui, 3), mx + sc(ui, 7), my + sc(ui, 7), theme::FAINT);
-    let text_r = Rect::new(br.x + sc(ui, 30), br.y, br.w - sc(ui, 30) - sc(ui, 28), br.h);
+    p.line(
+        mx + sc(ui, 3),
+        my + sc(ui, 3),
+        mx + sc(ui, 7),
+        my + sc(ui, 7),
+        theme::FAINT,
+    );
+    let text_r = Rect::new(
+        br.x + sc(ui, 30),
+        br.y,
+        br.w - sc(ui, 30) - sc(ui, 28),
+        br.h,
+    );
     let q = ui.search().to_string();
-    let hint = if ui.tab == Tab::Conns { "Search app, name or address" } else { "Search apps" };
+    let hint = if ui.tab == Tab::Conns {
+        "Search app, name or address"
+    } else {
+        "Search apps"
+    };
     if q.is_empty() {
         p.text(text_r, hint, p.fonts.text, theme::FAINT);
     } else {
@@ -197,24 +370,49 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         // visible instead of typing blind past the box edge.
         let mut shown = q.as_str();
         while p.text_width(shown, p.fonts.text) > text_r.w && !shown.is_empty() {
-            shown = &shown[shown.char_indices().nth(1).map(|(i, _)| i).unwrap_or(shown.len())..];
+            shown = &shown[shown
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| i)
+                .unwrap_or(shown.len())..];
         }
         p.text(text_r, shown, p.fonts.text, theme::TEXT);
         if focused {
             let w = p.text_width(shown, p.fonts.text);
             let cx = (text_r.x + w + 1).min(text_r.right());
-            p.line(cx, br.y + sc(ui, 8), cx, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+            p.line(
+                cx,
+                br.y + sc(ui, 8),
+                cx,
+                br.bottom() - sc(ui, 8),
+                theme::ACCENT_SOFT,
+            );
         }
     }
     if focused && q.is_empty() {
-        p.line(text_r.x + 1, br.y + sc(ui, 8), text_r.x + 1, br.bottom() - sc(ui, 8), theme::ACCENT_SOFT);
+        p.line(
+            text_r.x + 1,
+            br.y + sc(ui, 8),
+            text_r.x + 1,
+            br.bottom() - sc(ui, 8),
+            theme::ACCENT_SOFT,
+        );
     }
     ui.push(br, Act::SearchFocus);
     ui.tip("Type anywhere to search (Ctrl+F). Esc clears.");
     if !q.is_empty() {
         let xr = Rect::new(br.right() - sc(ui, 28), br.y, sc(ui, 28), br.h);
         let xi = ui.next();
-        p.text_center(xr, "\u{2715}", p.fonts.small, if ui.hovered(xi) { theme::TEXT } else { theme::FAINT });
+        p.text_center(
+            xr,
+            "\u{2715}",
+            p.fonts.small,
+            if ui.hovered(xi) {
+                theme::TEXT
+            } else {
+                theme::FAINT
+            },
+        );
         ui.push(xr, Act::SearchClear);
     }
 
@@ -234,7 +432,12 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             if w > sc(ui, 60) {
                 let chip = Rect::new(after, r.y + (r.h - ch) / 2, w, ch);
                 p.round(chip, ch / 2, theme::ACCENT_BG, None);
-                p.text(Rect::new(chip.x + sc(ui, 12), chip.y, chip.w - sc(ui, 34), chip.h), &label, p.fonts.small, theme::ACCENT_SOFT);
+                p.text(
+                    Rect::new(chip.x + sc(ui, 12), chip.y, chip.w - sc(ui, 34), chip.h),
+                    &label,
+                    p.fonts.small,
+                    theme::ACCENT_SOFT,
+                );
                 let xr = Rect::new(chip.right() - sc(ui, 26), chip.y, sc(ui, 22), chip.h);
                 p.text_center(xr, "\u{2715}", p.fonts.small, theme::ACCENT_SOFT);
                 ui.push(chip, Act::ConnFilterClear);
@@ -247,13 +450,26 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let count = if ui.tab == Tab::Conns {
         plural(snap.conns.len(), "connection", "connections")
     } else {
-        let ruled = snap.apps.iter().filter(|a| a.blocked || a.mode != crate::core::settings::Mode::Free).count();
+        let ruled = snap
+            .apps
+            .iter()
+            .filter(|a| a.blocked || a.mode != crate::core::settings::Mode::Free)
+            .count();
         let base = plural(snap.apps.len(), "app", "apps");
-        if ruled > 0 { format!("{base} \u{b7} {ruled} with rules") } else { base }
+        if ruled > 0 {
+            format!("{base} \u{b7} {ruled} with rules")
+        } else {
+            base
+        }
     };
     let cw = p.text_width(&count, p.fonts.small);
     if after + cw <= right - sc(ui, 12) {
-        p.text(Rect::new(after, by, cw + 2, bh), &count, p.fonts.small, theme::FAINT);
+        p.text(
+            Rect::new(after, by, cw + 2, bh),
+            &count,
+            p.fonts.small,
+            theme::FAINT,
+        );
     }
 }
 
@@ -271,15 +487,33 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     // Right: version, then the two glyphs, then the session.
     let vw = p.text_width(VERSION, p.fonts.small) + 2;
     let mut x = r.right() - pad - vw;
-    p.text(Rect::new(x, r.y, vw, r.h), VERSION, p.fonts.small, theme::FAINT);
+    p.text(
+        Rect::new(x, r.y, vw, r.h),
+        VERSION,
+        p.fonts.small,
+        theme::FAINT,
+    );
     let gs = sc(ui, 20);
     let gy = r.y + (r.h - gs) / 2;
     for (path, act) in [(GITHUB_PATH, Act::Github), (TELEGRAM_PATH, Act::Telegram)] {
         x -= sc(ui, 8) + gs;
         let gr = Rect::new(x, gy, gs, gs);
         let idx = ui.next();
-        p.glyph(gr, path, sc(ui, 14), if ui.hovered(idx) { theme::ACCENT_SOFT } else { theme::FAINT });
-        let tip = if act == Act::Github { "Source code on GitHub" } else { "Telegram" };
+        p.glyph(
+            gr,
+            path,
+            sc(ui, 14),
+            if ui.hovered(idx) {
+                theme::ACCENT_SOFT
+            } else {
+                theme::FAINT
+            },
+        );
+        let tip = if act == Act::Github {
+            "Source code on GitHub"
+        } else {
+            "Telegram"
+        };
         ui.push(gr, act);
         ui.tip(tip);
     }
@@ -291,13 +525,29 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let session_x = x;
 
     // Left: one status line.
-    let (word, color): (String, COLORREF) = match &snap.engine {
-        EngineState::Unavailable(_) => ("Rate controls off".into(), theme::WARN),
+    let (word, color, tip): (String, COLORREF, &str) = match &snap.engine {
+        EngineState::Unavailable(_) => (
+            "Rate controls off".into(),
+            theme::WARN,
+            "Boost and Limit cannot work right now; the banner above says why. Block, Kill and speeds still work, and your rules are kept.",
+        ),
         _ if !snap.schedules_active.is_empty() => {
             let (n, mode) = &snap.schedules_active[0];
-            let what = if *mode == Mode::Boost { "boosted" } else { "limited" };
-            let extra = if snap.schedules_active.len() > 1 { format!(" +{}", snap.schedules_active.len() - 1) } else { String::new() };
-            (format!("Schedule: {n} {what}{extra}"), theme::ACCENT_SOFT)
+            let what = if *mode == Mode::Boost {
+                "boosted"
+            } else {
+                "limited"
+            };
+            let extra = if snap.schedules_active.len() > 1 {
+                format!(" +{}", snap.schedules_active.len() - 1)
+            } else {
+                String::new()
+            };
+            (
+                format!("Schedule: {n} {what}{extra}"),
+                theme::ACCENT_SOFT,
+                fmt::STATUS_SCHEDULE_TIP,
+            )
         }
         _ if snap.focus => {
             let protecting = snap
@@ -307,18 +557,49 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
                 .map(|a| a.name.clone());
             let (v, u) = fmt::rate(snap.limit_kb as f64 * 1000.0 * snap.latency.guard_mult as f64);
             match protecting {
-                Some(n) => (format!("Focus on {n} \u{b7} others share {v} {u}"), theme::ACCENT_SOFT),
-                None => (format!("Focus on \u{b7} background apps share {v} {u}"), theme::ACCENT_SOFT),
+                Some(n) => (
+                    format!("Focus on {n} \u{b7} others share {v} {u}"),
+                    theme::ACCENT_SOFT,
+                    fmt::STATUS_FOCUS_TIP,
+                ),
+                None => (
+                    format!("Focus on \u{b7} background apps share {v} {u}"),
+                    theme::ACCENT_SOFT,
+                    fmt::STATUS_FOCUS_TIP,
+                ),
             }
         }
-        EngineState::Running => ("Rate engine running".into(), theme::GOOD),
-        EngineState::Idle => ("Ready".into(), theme::GOOD),
+        EngineState::Running => (
+            "Rate engine running".into(),
+            theme::GOOD,
+            fmt::STATUS_RUNNING_TIP,
+        ),
+        EngineState::Idle => ("Ready".into(), theme::GOOD, fmt::STATUS_READY_TIP),
     };
-    p.dot(r.x + pad + sc(ui, 3), r.y + r.h / 2, sc(ui, 3), color);
+    // Bounding rect centered in the bar: center-plus-radius
+    // sat half a pixel high in the odd-height bar at 175%.
+    p.dot_rect(centered_dot(r, r.x + pad, sc(ui, 6)), color);
     let lw = (session_x - sc(ui, 16) - (r.x + pad + sc(ui, 14))).max(0);
-    p.text(Rect::new(r.x + pad + sc(ui, 14), r.y, lw, r.h), &word, p.fonts.small, theme::MUTED);
+    // Hovering the status word explains it in plain words;
+    // the region takes no clicks and no Tab stop, like the
+    // Latency tiles.
+    ui.push(Rect::new(r.x + pad, r.y, lw + sc(ui, 14), r.h), Act::None);
+    ui.tip(tip);
+    p.text(
+        Rect::new(r.x + pad + sc(ui, 14), r.y, lw, r.h),
+        &word,
+        p.fonts.small,
+        theme::MUTED,
+    );
     if session_x > r.x + pad + sc(ui, 160) {
-        p.text(Rect::new(session_x, r.y, sw, r.h), &session, p.fonts.small, theme::FAINT);
+        ui.push(Rect::new(session_x, r.y, sw, r.h), Act::None);
+        ui.tip(fmt::STATUS_SESSION_TIP);
+        p.text(
+            Rect::new(session_x, r.y, sw, r.h),
+            &session,
+            p.fonts.small,
+            theme::FAINT,
+        );
     }
 }
 
@@ -337,11 +618,23 @@ pub fn banner_height(p: &Paint, ui: &UiState, w: i32, msg: &str, right_pad: i32)
 }
 
 pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF, right_pad: i32) {
-    let inner = Rect::new(r.x + sc(ui, 20), r.y + sc(ui, 6), r.w - sc(ui, 40), r.h - sc(ui, 12));
+    let inner = Rect::new(
+        r.x + sc(ui, 20),
+        r.y + sc(ui, 6),
+        r.w - sc(ui, 40),
+        r.h - sc(ui, 12),
+    );
     p.round(inner, sc(ui, 7), theme::SURFACE, Some(theme::BORDER));
-    p.dot(inner.x + sc(ui, 14), inner.y + inner.h / 2, sc(ui, 3), color);
+    // Centered as a bounding rect, like the status dot: the
+    // two-line banner's inner height is odd at 125%.
+    p.dot_rect(centered_dot(inner, inner.x + sc(ui, 11), sc(ui, 6)), color);
     p.text_wrap_mid(
-        Rect::new(inner.x + sc(ui, 26), inner.y, inner.w - sc(ui, 36) - right_pad, inner.h),
+        Rect::new(
+            inner.x + sc(ui, 26),
+            inner.y,
+            inner.w - sc(ui, 36) - right_pad,
+            inner.h,
+        ),
         msg,
         p.fonts.small,
         theme::TEXT,
@@ -374,8 +667,20 @@ pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style
     let hov = ui.hovered(idx);
     let rad = sc(ui, 7);
     let (fill, border, text) = match style {
-        BtnStyle::On => (theme::ACCENT_BG, if hov { theme::ACCENT_SOFT } else { theme::ACCENT }, theme::ACCENT_SOFT),
-        BtnStyle::OnBad => (theme::BAD_BG, theme::BAD, if hov { theme::TEXT } else { theme::BAD }),
+        BtnStyle::On => (
+            theme::ACCENT_BG,
+            if hov {
+                theme::ACCENT_SOFT
+            } else {
+                theme::ACCENT
+            },
+            theme::ACCENT_SOFT,
+        ),
+        BtnStyle::OnBad => (
+            theme::BAD_BG,
+            theme::BAD,
+            if hov { theme::TEXT } else { theme::BAD },
+        ),
         BtnStyle::OnSched => (theme::SURFACE, theme::ACCENT, theme::ACCENT_SOFT),
         BtnStyle::Ghost => {
             if hov {
@@ -399,17 +704,26 @@ pub fn switch_labeled(p: &Paint, ui: &mut UiState, r: Rect, label: &str, on: boo
     let sr = Rect::new(r.right() - sw, r.y + (r.h - sh) / 2, sw, sh);
     draw_switch(p, ui, sr, on, hov);
     if !label.is_empty() {
-        p.text(Rect::new(r.x, r.y, (r.w - sw - sc(ui, 8)).max(0), r.h), label, p.fonts.text, if on || hov { theme::TEXT } else { theme::MUTED });
+        p.text(
+            Rect::new(r.x, r.y, (r.w - sw - sc(ui, 8)).max(0), r.h),
+            label,
+            p.fonts.text,
+            if on || hov { theme::TEXT } else { theme::MUTED },
+        );
     }
     ui.push(r, act);
 }
 
 pub fn draw_switch(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool) {
-    let (fill, knob) = if on { (theme::ACCENT, theme::TEXT) } else if hov { (theme::BORDER_HI, theme::TEXT) } else { (theme::BORDER, theme::MUTED) };
+    let (fill, knob) = if on {
+        (theme::ACCENT, theme::TEXT)
+    } else if hov {
+        (theme::BORDER_HI, theme::TEXT)
+    } else {
+        (theme::BORDER, theme::MUTED)
+    };
     p.round(sr, sr.h / 2, fill, None);
-    let kr = (sr.h - sc(ui, 6)) / 2;
-    let kx = if on { sr.right() - sc(ui, 3) - kr } else { sr.x + sc(ui, 3) + kr };
-    p.dot(kx, sr.y + sr.h / 2, kr, knob);
+    p.dot_rect(layout::switch_knob(sr, sc(ui, 3), on), knob);
 }
 
 /// Scrollbar thumb for a virtual list; drawn only when the
@@ -421,39 +735,89 @@ pub fn scrollbar(p: &Paint, ui: &mut UiState, list: Rect, total_h: i32, scroll: 
     }
     // The track lives in the gutter every view reserves at
     // its right edge; content never runs under the thumb.
-    let track = Rect::new(list.right() - sc(ui, 10), list.y + sc(ui, 2), sc(ui, 6), list.h - sc(ui, 4));
-    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32).max(sc(ui, 36) as f32).min(track.h as f32) as i32;
+    let track = Rect::new(
+        list.right() - sc(ui, 10),
+        list.y + sc(ui, 2),
+        sc(ui, 6),
+        list.h - sc(ui, 4),
+    );
+    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32)
+        .max(sc(ui, 36) as f32)
+        .min(track.h as f32) as i32;
     let max_s = (total_h - list.h).max(1);
     let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32) as i32;
     let thumb = Rect::new(track.x, ty, track.w, thumb_h);
-    let hot = ui.drag_scroll.is_some() || ui.mouse_in(Rect::new(track.x - sc(ui, 6), track.y, track.w + sc(ui, 12), track.h));
+    // The grab strip and the hot zone are the same rect,
+    // clamped to the gutter: neither reaches into the rows.
+    let grab = scrollbar_grab(track, list, ui.scale);
+    let hot = ui.drag_scroll.is_some() || ui.mouse_in(grab);
     p.round(track, track.w / 2, theme::SURFACE, None);
-    p.round(thumb, track.w / 2, if hot { theme::MUTED } else { theme::BORDER_HI }, None);
-    ui.scrollbar = Some((track, thumb, total_h, list.h, ui.tab_index()));
+    p.round(
+        thumb,
+        track.w / 2,
+        if hot { theme::MUTED } else { theme::BORDER_HI },
+        None,
+    );
+    ui.scrollbar = Some((track, thumb, grab, total_h, list.h, ui.tab_index()));
 }
 
 /// A centered empty-state message with an optional hint below.
 pub fn empty(p: &Paint, ui: &UiState, r: Rect, msg: &str, hint: &str) {
     let lh = sc(ui, 22);
-    let block_h = if hint.is_empty() { lh } else { lh * 2 + sc(ui, 4) };
+    let block_h = if hint.is_empty() {
+        lh
+    } else {
+        lh * 2 + sc(ui, 4)
+    };
     let cy = r.y + (r.h - block_h) / 2;
-    p.text_center(Rect::new(r.x, cy, r.w, lh), msg, p.fonts.title, theme::MUTED);
+    p.text_center(
+        Rect::new(r.x, cy, r.w, lh),
+        msg,
+        p.fonts.title,
+        theme::MUTED,
+    );
     if !hint.is_empty() {
-        p.text_center(Rect::new(r.x + sc(ui, 20), cy + lh + sc(ui, 4), r.w - sc(ui, 40), lh), hint, p.fonts.small, theme::FAINT);
+        p.text_center(
+            Rect::new(r.x + sc(ui, 20), cy + lh + sc(ui, 4), r.w - sc(ui, 40), lh),
+            hint,
+            p.fonts.small,
+            theme::FAINT,
+        );
     }
 }
 
 /// A sortable column heading; the active one carries an arrow.
-pub fn heading(p: &Paint, ui: &mut UiState, r: Rect, label: &str, key: Option<crate::core::settings::SortKey>, right: bool) {
+pub fn heading(
+    p: &Paint,
+    ui: &mut UiState,
+    r: Rect,
+    label: &str,
+    tip: &str,
+    key: Option<crate::core::settings::SortKey>,
+    right: bool,
+) {
     if r.w <= 0 {
         ui.push(Rect::default(), Act::None);
         return;
     }
     let active = key.map(|k| k == ui.sort).unwrap_or(false);
-    let text = if active { format!("{label} {}", if ui.sort_desc { "\u{25be}" } else { "\u{25b4}" }) } else { label.to_string() };
+    let text = if active {
+        format!(
+            "{label} {}",
+            if ui.sort_desc { "\u{25be}" } else { "\u{25b4}" }
+        )
+    } else {
+        label.to_string()
+    };
     let idx = ui.next();
     let hov = key.is_some() && ui.hovered(idx);
-    let color = if active { theme::MUTED } else if hov { theme::TEXT } else { theme::FAINT };
+    let color = if active {
+        theme::MUTED
+    } else if hov {
+        theme::TEXT
+    } else {
+        theme::FAINT
+    };
     if right {
         p.text_right(r, &text, p.fonts.small, color);
     } else {
@@ -461,7 +825,7 @@ pub fn heading(p: &Paint, ui: &mut UiState, r: Rect, label: &str, key: Option<cr
     }
     if let Some(k) = key {
         ui.push(r, Act::Sort(k));
-        ui.tip("Sort (click again to reverse)");
+        ui.tip(format!("{tip} Click to sort; click again to reverse."));
     }
 }
 
@@ -478,7 +842,11 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
-        let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        let trial = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
         if !cur.is_empty() && p.text_width(&trial, p.fonts.small) > max_w - pad * 2 {
             lines.push(std::mem::replace(&mut cur, word.to_string()));
         } else {
@@ -498,17 +866,36 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
         while p.text_width(rest, p.fonts.small) > max_w - pad * 2 && !rest.is_empty() {
             let mut cut = rest.len();
             while cut > 0 && p.text_width(&rest[..cut], p.fonts.small) > max_w - pad * 2 {
-                cut = rest[..cut].char_indices().last().map(|(i, _)| i).unwrap_or(0);
+                cut = rest[..cut]
+                    .char_indices()
+                    .last()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
             }
-            if cut == 0 { break; }
+            if cut == 0 {
+                break;
+            }
             broken.push(rest[..cut].to_string());
             rest = &rest[cut..];
         }
-        if !rest.is_empty() { broken.push(rest.to_string()); }
+        if !rest.is_empty() {
+            broken.push(rest.to_string());
+        }
     }
     let lines = broken;
-    let w = (lines.iter().map(|l| p.text_width(l, p.fonts.small)).max().unwrap_or(0) + pad * 2 + 2).min(hard_max);
+    // Symmetric margins: the +2 guard against a tight
+    // measure is split, one pixel each side, instead of
+    // all landing on the left (right pad read pad - 2).
+    let w = (lines
+        .iter()
+        .map(|l| p.text_width(l, p.fonts.small))
+        .max()
+        .unwrap_or(0)
+        + pad * 2
+        + 2)
+    .min(hard_max);
     let h = lines.len() as i32 * lh + pad;
+    let text_top = (h - lines.len() as i32 * lh) / 2;
     let mut x = mx + sc(ui, 12);
     let mut y = my + sc(ui, 22);
     if x + w > client.right() - sc(ui, 4) {
@@ -520,6 +907,16 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
     let r = Rect::new(x, y, w, h);
     p.round(r, sc(ui, 6), theme::SURFACE_HI, Some(theme::BORDER_HI));
     for (i, l) in lines.iter().enumerate() {
-        p.text(Rect::new(x + pad, y + pad / 2 + i as i32 * lh, w - pad * 2 + 2, lh), l, p.fonts.small, theme::TEXT);
+        p.text(
+            Rect::new(
+                x + pad + 1,
+                y + text_top + i as i32 * lh,
+                w - pad * 2 - 2,
+                lh,
+            ),
+            l,
+            p.fonts.small,
+            theme::TEXT,
+        );
     }
 }

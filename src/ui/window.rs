@@ -5,19 +5,25 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::Foundation::GlobalFree;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, Cmd};
+use crate::core::config::explorer_exe;
 use crate::core::confirm::{Confirm, ConfirmAction};
 use crate::core::diag::Report;
 use crate::core::layout::{self, Rect};
@@ -26,7 +32,7 @@ use crate::model::{EngineState, Snapshot, TweakPhase};
 use crate::sys::{single, tray, wide};
 
 use super::chrome;
-use super::state::{Act, Prompt, Tab, TextAct, UiState};
+use super::state::{ring_rect, Act, Prompt, Tab, TextAct, UiState};
 use super::theme::{self, Fonts};
 use super::views;
 
@@ -64,7 +70,12 @@ impl Ctx {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let mut ui = UiState::new();
         ui.dpi = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        ui.zoom = crate::sys::lock(&app.state).settings.zoom.clamp(80, 200) as f32 / 100.0;
+        {
+            let st = crate::sys::lock(&app.state);
+            ui.zoom = st.settings.zoom.clamp(80, 200) as f32 / 100.0;
+            ui.sort = st.settings.sort;
+            ui.sort_desc = st.settings.sort_desc;
+        }
         ui.rescale();
         let scale = ui.scale;
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
@@ -155,8 +166,18 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
         }
         // Dark title bar and rounded corners where supported.
         let on: i32 = 1;
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &on as *const _ as *const _, 4);
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as *const _, 4);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &on as *const _ as *const _,
+            4,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_ROUND as *const _ as *const _,
+            4,
+        );
         tray::add(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TIMER_TICK, 500, None);
@@ -169,7 +190,10 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
             // A bounded wait so the thread can notice the window
             // is gone: a second launch after quit used to post to
             // a destroyed handle forever.
-            let r = windows_sys::Win32::System::Threading::WaitForSingleObject(show_handle as *mut _, 500);
+            let r = windows_sys::Win32::System::Threading::WaitForSingleObject(
+                show_handle as *mut _,
+                500,
+            );
             if r != 0 {
                 continue;
             }
@@ -202,7 +226,14 @@ fn load_exe_icon(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> HICON {
     // pixels the tray already uses, so the title bar is never
     // blank.
     unsafe {
-        let h = LoadImageW(hinst, std::ptr::null::<u16>().wrapping_add(1), IMAGE_ICON, 32, 32, 0) as HICON;
+        let h = LoadImageW(
+            hinst,
+            std::ptr::null::<u16>().wrapping_add(1),
+            IMAGE_ICON,
+            32,
+            32,
+            0,
+        ) as HICON;
         if !h.is_null() {
             h
         } else {
@@ -212,7 +243,10 @@ fn load_exe_icon(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> HICON {
 }
 
 fn xy(lparam: LPARAM) -> (i32, i32) {
-    ((lparam as u32 & 0xffff) as i16 as i32, ((lparam as u32 >> 16) & 0xffff) as i16 as i32)
+    (
+        (lparam as u32 & 0xffff) as i16 as i32,
+        ((lparam as u32 >> 16) & 0xffff) as i16 as i32,
+    )
 }
 
 fn invalidate(hwnd: HWND) {
@@ -269,7 +303,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ctx.ui.rescale();
                 ctx.fonts = Fonts::new(ctx.ui.scale);
                 let rc = &*(lparam as *const RECT);
-                SetWindowPos(hwnd, std::ptr::null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 0
             }
             WM_TIMER => {
@@ -292,7 +334,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
-                    let cur = match ctx.ui.hit(pt.x, pt.y).and_then(|i| ctx.ui.regions.get(i)) {
+                    let cur = match ctx
+                        .ui
+                        .hit_top(pt.x, pt.y)
+                        .and_then(|i| ctx.ui.regions.get(i))
+                    {
                         Some(r) => match r.act {
                             Act::SearchFocus | Act::RateEdit => IDC_IBEAM,
                             Act::None => IDC_ARROW,
@@ -324,18 +370,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     invalidate(hwnd);
                     return 0;
                 }
-                // No hover or tooltips for controls buried under
-                // a modal, the schedule editor or the detail
-                // panel: only their own regions (painted last)
-                // may light up.
-                let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
-                let h = ctx
-                    .ui
-                    .hit(x, y)
-                    .filter(|&i| !covered || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to));
+                // No hover or tooltips for controls buried
+                // under an overlay: only the topmost open
+                // layer's regions may light up (the detail
+                // buttons stay dark behind the schedule
+                // editor, the editor's behind the prompt).
+                let h = ctx.ui.hit_top(x, y);
                 if ctx.ui.set_hover(h) {
                     invalidate(hwnd);
-                    SetTimer(hwnd, TIMER_TIP, (super::state::TIP_DELAY.as_millis() + 50) as u32, None);
+                    SetTimer(
+                        hwnd,
+                        TIMER_TIP,
+                        (super::state::TIP_DELAY.as_millis() + 50) as u32,
+                        None,
+                    );
                 } else if moved && ctx.ui.active_tip().is_some() {
                     invalidate(hwnd); // the bubble follows the pointer
                 }
@@ -353,10 +401,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (x, y) = xy(lparam);
                 // Scrollbar first: thumb drag, track click jumps.
                 if !ctx.ui.modal() && ctx.ui.sched_edit.is_none() && ctx.ui.detail.is_none() {
-                    if let Some((track, thumb, total_h, list_h, slot)) = ctx.ui.scrollbar {
-                        let grab = Rect::new(track.x - ctx.fonts.s(8), track.y, track.w + ctx.fonts.s(16), track.h);
+                    if let Some((track, thumb, grab, total_h, list_h, slot)) = ctx.ui.scrollbar {
+                        // The grab strip is clamped to the
+                        // gutter when painted: it never eats
+                        // into the rows beside it.
                         if grab.contains(x, y) {
-                            let grab_dy = if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2 };
+                            let grab_dy = if thumb.contains(x, y) {
+                                y - thumb.y
+                            } else {
+                                thumb.h / 2
+                            };
                             ctx.ui.drag_scroll = Some((slot, grab_dy, track, total_h, list_h));
                             drag_to(ctx, y);
                             SetCapture(hwnd);
@@ -392,6 +446,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (x, y) = xy(lparam);
                 if let Some(i) = ctx.ui.hit(x, y) {
                     if let Some(act) = ctx.ui.regions[i].ctx.clone() {
+                        ctx.ui.menu_at = Some((x, y));
                         dispatch(ctx, hwnd, act);
                         invalidate(hwnd);
                     }
@@ -424,7 +479,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_KEYDOWN => {
-                key_down(ctx, hwnd, wparam as u32);
+                key_down(ctx, hwnd, wparam as u32, lparam & (1 << 30) != 0);
+                0
+            }
+            // F10 arrives as a system key; only Shift+F10 (and
+            // the Menu key, if it lands here) is ours. Alt+F4
+            // and friends keep their default handling.
+            WM_SYSKEYDOWN if layout::is_context_menu_key(wparam as u32, GetKeyState(0x10) < 0) => {
+                key_down(ctx, hwnd, wparam as u32, lparam & (1 << 30) != 0);
                 0
             }
             WM_SYSCOMMAND => {
@@ -436,6 +498,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                // Windows is ending the session: restore and
+                // save now, inside the handler. Once it
+                // returns the process may be terminated at
+                // any moment, so posting a quit and cleaning
+                // up in main would race the kill — the power
+                // plan and NIC tweaks would stay applied
+                // across the reboot. wParam FALSE means the
+                // shutdown was cancelled: carry on untouched.
+                if crate::core::policy::session_end_step(false, wparam)
+                    == crate::core::policy::SessionEnd::CleanupNow
+                {
+                    ctx.app.stop.store(true, Ordering::Relaxed);
+                    crate::app::save_and_restore(&ctx.app);
+                    ctx.app
+                        .store
+                        .log_line("Windows session ending; restored and saved");
+                }
+                0
             }
             WM_CLOSE => {
                 let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
@@ -496,14 +579,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// One scroll step, clamped at the top. Saturating: End
+/// steps by i32::MAX / 4 and key repeat fires it again and
+/// again while held, so plain addition wrapped past
+/// i32::MAX into a negative scroll the views then clamped
+/// to the top — holding End jumped back to the start.
+fn scroll_add(current: i32, dy: i32) -> i32 {
+    current.saturating_add(dy).max(0)
+}
+
 fn scroll_by(ctx: &mut Ctx, hwnd: HWND, dy: i32) {
     let ti = ctx.ui.tab_index();
     // Views clamp to their own maximum when they paint.
-    ctx.ui.scroll[ti] = (ctx.ui.scroll[ti] + dy).max(0);
+    ctx.ui.scroll[ti] = scroll_add(ctx.ui.scroll[ti], dy);
     invalidate(hwnd);
 }
 
-fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
+fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     // A modal prompt handles its own keys through WM_CHAR.
     if ctx.ui.modal() {
         if vk == 0x1B {
@@ -513,14 +605,21 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
         return;
     }
     // The schedule editor is a dialog: no tab switches, no
-    // scrolling behind it. Esc closes it.
+    // scrolling behind it. Esc closes it; Tab / Shift+Tab
+    // and Enter / Space fall through to the focus handling
+    // below, confined to the editor's own controls — it was
+    // mouse-only, so a keyboard user could open it and then
+    // do nothing but Esc back out.
     if ctx.ui.sched_edit.is_some() {
         if vk == 0x1B {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
             invalidate(hwnd);
+            return;
         }
-        return;
+        if !layout::is_dialog_key(vk, unsafe { GetKeyState(VK_CONTROL) } < 0) {
+            return;
+        }
     }
     let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
     if ctrl {
@@ -540,16 +639,34 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
             0x30 | 0x60 => apply_zoom(ctx, hwnd, 1.0),               // Ctrl+0
             0x09 => {
                 // Ctrl+Tab cycles views (plain Tab moves focus).
-                let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
+                let tabs = [
+                    Tab::Apps,
+                    Tab::Conns,
+                    Tab::Latency,
+                    Tab::Boost,
+                    Tab::Usage,
+                    Tab::Diag,
+                ];
                 let cur = tabs.iter().position(|t| *t == ctx.ui.tab).unwrap_or(0);
                 let back = unsafe { GetKeyState(0x10) } < 0;
-                let next = if back { (cur + tabs.len() - 1) % tabs.len() } else { (cur + 1) % tabs.len() };
+                let next = if back {
+                    (cur + tabs.len() - 1) % tabs.len()
+                } else {
+                    (cur + 1) % tabs.len()
+                };
                 ctx.ui.set_tab(tabs[next]);
                 invalidate(hwnd);
             }
             0x31..=0x36 => {
                 // Ctrl+1..6 jump to a view.
-                let tabs = [Tab::Apps, Tab::Conns, Tab::Latency, Tab::Boost, Tab::Usage, Tab::Diag];
+                let tabs = [
+                    Tab::Apps,
+                    Tab::Conns,
+                    Tab::Latency,
+                    Tab::Boost,
+                    Tab::Usage,
+                    Tab::Diag,
+                ];
                 ctx.ui.set_tab(tabs[(vk - 0x31) as usize]);
                 invalidate(hwnd);
             }
@@ -557,8 +674,16 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
         }
         return;
     }
-    if ctx.ui.search_focus || ctx.ui.rate_edit.is_some() {
+    if ctx.ui.sched_edit.is_none() && (ctx.ui.search_focus || ctx.ui.rate_edit.is_some()) {
         return; // the editor takes its keys through WM_CHAR
+    }
+    // Shift+F10 / Menu key: the focused control's context
+    // menu, at the control. DefWindowProc would generate
+    // WM_CONTEXTMENU for these, but this window handles its
+    // own keys and right-clicks, so it never saw them.
+    if layout::is_context_menu_key(vk, unsafe { GetKeyState(0x10) } < 0) {
+        open_context_menu(ctx, hwnd);
+        return;
     }
     // Esc closes the detail panel or the schedule editor first.
     if vk == 0x1B {
@@ -575,7 +700,11 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
         }
     }
     let ti = ctx.ui.tab_index();
-    let rh = if ti == 1 { layout::conn_row_height(ctx.ui.scale) } else { layout::row_height(ctx.ui.scale) };
+    let rh = if ti == 1 {
+        layout::conn_row_height(ctx.ui.scale)
+    } else {
+        layout::row_height(ctx.ui.scale)
+    };
     let page = (ctx.h - layout::row_height(ctx.ui.scale) * 4).max(rh);
     match vk {
         0x09 => {
@@ -584,62 +713,74 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
             // Ctrl+Tab cycles views). Only real actions focus.
             let back = unsafe { GetKeyState(0x10) } < 0;
             ctx.ui.eat_char = true;
-            // With an overlay up, only its controls focus; the
-            // buried list is not reachable by keyboard either.
-            let from = if ctx.ui.detail.is_some() { ctx.ui.overlay_from } else { 0 };
-            let mut seen: Vec<Act> = Vec::new();
-            let focusable: Vec<usize> = ctx
-                .ui
-                .regions
-                .iter()
-                .enumerate()
-                .filter(|(i, r)| *i >= from && (from == 0 || *i < ctx.ui.overlay_to) && r.act != Act::None && r.rect.w > 0 && r.rect.h > 0)
-                .filter(|(_, r)| {
-                    // One Tab stop per control: row and name
-                    // regions share an act.
-                    if seen.contains(&r.act) {
-                        false
-                    } else {
-                        seen.push(r.act.clone());
-                        true
-                    }
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !focusable.is_empty() {
-                let cur = ctx.ui.focus.and_then(|f| focusable.iter().position(|&i| i == f));
-                let next = match cur {
-                    Some(c) if back => focusable[(c + focusable.len() - 1) % focusable.len()],
-                    Some(c) => focusable[(c + 1) % focusable.len()],
-                    None if back => *focusable.last().unwrap(),
-                    None => focusable[0],
-                };
+            // Only the topmost open layer's controls focus:
+            // the detail buttons are not reachable behind the
+            // schedule editor, nor the editor's behind the
+            // prompt. One Tab stop per control, at its last
+            // region (the name, not the full-width row).
+            let focusable: Vec<usize> = ctx.ui.focusable();
+            // Resolve the current stop by identity, like
+            // Enter does: rows reorder under a bare index,
+            // and a focused control scrolled off screen is
+            // simply not in the list — Tab then starts at an
+            // end while its identity stays kept for the
+            // scroll back.
+            let cur = ctx.ui.focus_act.as_ref().and_then(|act| {
+                focusable
+                    .iter()
+                    .position(|&i| ctx.ui.regions[i].act == *act)
+            });
+            if let Some(step) = layout::tab_step(focusable.len(), cur, back) {
+                let next = focusable[step];
                 ctx.ui.focus = Some(next);
                 ctx.ui.focus_act = Some(ctx.ui.regions[next].act.clone());
+                ctx.ui.focus_visible = true;
+                ctx.ui.focus_since = std::time::Instant::now();
+                // Wake when the focused control's tip has
+                // rested long enough to show, like hover.
+                unsafe {
+                    SetTimer(
+                        hwnd,
+                        TIMER_TIP,
+                        (super::state::TIP_DELAY.as_millis() + 50) as u32,
+                        None,
+                    );
+                }
                 invalidate(hwnd);
             }
         }
-        0x0D | 0x20 => {
+        0x0D | 0x20 if layout::may_press(vk, repeat) => {
             // Enter / Space activates the focused control,
             // resolved by identity against the current regions
             // (rows reorder; a bare index could act on the
             // wrong app).
             ctx.ui.eat_char = true;
-            let act = ctx.ui.focus_act.clone().filter(|a| {
-                *a != Act::None
-                    && ctx.ui.regions.iter().enumerate().any(|(i, r)| {
-                        r.act == *a && (ctx.ui.detail.is_none() || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to))
-                    })
-            });
+            // Present in the topmost open layer, or it does
+            // not fire: a buried detail button must not
+            // dispatch from behind the schedule editor.
+            let act = ctx
+                .ui
+                .focus_act
+                .clone()
+                .filter(|a| *a != Act::None && ctx.ui.region_for_act(a).is_some());
             if let Some(act) = act {
+                // A menu opened from the keyboard belongs at
+                // the focused control (the name region, not
+                // the full-width row), not wherever the mouse
+                // was last parked.
+                ctx.ui.menu_at = ctx
+                    .ui
+                    .region_for_act(&act)
+                    .map(|i| layout::menu_anchor(ctx.ui.regions[i].rect));
                 dispatch(ctx, hwnd, act);
                 invalidate(hwnd);
             }
         }
-        0x26 => scroll_by(ctx, hwnd, -rh),   // Up
-        0x28 => scroll_by(ctx, hwnd, rh),    // Down
-        0x21 => scroll_by(ctx, hwnd, -page), // Page Up
-        0x22 => scroll_by(ctx, hwnd, page),  // Page Down
+        0x0D | 0x20 => ctx.ui.eat_char = true, // held: no re-press, no stray char
+        0x26 => scroll_by(ctx, hwnd, -rh),     // Up
+        0x28 => scroll_by(ctx, hwnd, rh),      // Down
+        0x21 => scroll_by(ctx, hwnd, -page),   // Page Up
+        0x22 => scroll_by(ctx, hwnd, page),    // Page Down
         0x24 => {
             ctx.ui.scroll[ti] = 0; // Home
             invalidate(hwnd);
@@ -656,6 +797,51 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32) {
         }
         _ => {}
     }
+}
+
+/// Shift+F10 / Menu key on the focused control: its
+/// right-click menu where it has one, else the menu the
+/// control itself opens. No focus, no menu — Tab first,
+/// the standard Windows order.
+fn open_context_menu(ctx: &mut Ctx, hwnd: HWND) {
+    if ctx.ui.detail.is_some() {
+        return; // right-click is closed there too
+    }
+    let Some(fa) = ctx.ui.focus_act.clone() else {
+        return;
+    };
+    // The last region carrying the act, in the topmost
+    // layer: the menu anchors at the app name, not at the
+    // full-width row's left edge.
+    let Some(region) = ctx
+        .ui
+        .region_for_act(&fa)
+        .map(|i| ctx.ui.regions[i].clone())
+    else {
+        return;
+    };
+    let act = match &region.ctx {
+        Some(ctx_act) => ctx_act.clone(),
+        None if matches!(
+            region.act,
+            Act::AppMenu(_)
+                | Act::ConnMenu(_)
+                | Act::AppMenuMain
+                | Act::ProfileMenu
+                | Act::RatePresets
+        ) =>
+        {
+            region.act.clone()
+        }
+        None => return,
+    };
+    ctx.ui.menu_at = Some(layout::menu_anchor(region.rect));
+    ctx.ui.focus_visible = true;
+    dispatch(ctx, hwnd, act);
+    // The menu held the keyboard; the tip's rest starts now,
+    // not while the menu was up.
+    ctx.ui.focus_since = std::time::Instant::now();
+    invalidate(hwnd);
 }
 
 /// Apply a new user zoom: rescale the layout, rebuild the
@@ -681,7 +867,15 @@ fn apply_zoom(ctx: &mut Ctx, hwnd: HWND, zoom: f32) {
                 let (ww, wh) = work_area();
                 let nw = (((rc.right - rc.left) as f32 * ratio) as i32).clamp(320, ww);
                 let nh = (((rc.bottom - rc.top) as f32 * ratio) as i32).clamp(240, wh);
-                SetWindowPos(hwnd, std::ptr::null_mut(), rc.left, rc.top, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    rc.left,
+                    rc.top,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -738,32 +932,61 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             // consequential truth wins: a filter engine that is
             // not enforcing saved blocks comes before anything.
             let notice = crate::sys::lock(&ctx.app.notice).clone();
-            let banner_msg: Option<(String, windows_sys::Win32::Foundation::COLORREF)> = if let Some(e) = &snap.traffic_error {
-                Some((e.clone(), theme::BAD))
-            } else if let Some(e) = &snap.filter_error {
-                Some((e.clone(), theme::BAD))
-            } else if !snap.folder_writable {
-                Some(("Airo's folder is read-only, so settings will not be saved. Move Airo.exe to a folder you can write to.".into(), theme::WARN))
-            } else if let EngineState::Unavailable(e) = &snap.engine {
-                Some((format!("{e} Block, Kill and monitoring still work."), theme::WARN))
-            } else if let Some(n) = &notice {
-                Some((n.clone(), theme::ACCENT_SOFT))
-            } else if snap.lost_events {
-                Some(("Some traffic events were dropped under heavy load, so speeds may read a little low.".into(), theme::WARN))
-            } else {
-                None
-            };
+            let banner_msg: Option<(String, windows_sys::Win32::Foundation::COLORREF)> =
+                if let Some(e) = &snap.traffic_error {
+                    Some((e.clone(), theme::BAD))
+                } else if let Some(e) = &snap.filter_error {
+                    Some((e.clone(), theme::BAD))
+                } else if !snap.folder_writable {
+                    Some(("Airo's folder is read-only, so settings will not be saved. Move Airo.exe to a folder you can write to.".into(), theme::WARN))
+                } else if let EngineState::Unavailable(e) = &snap.engine {
+                    Some((
+                        format!("{e} Block, Kill and monitoring still work."),
+                        theme::WARN,
+                    ))
+                } else if let Some(n) = &notice {
+                    Some((n.clone(), theme::ACCENT_SOFT))
+                } else if snap.lost_events {
+                    Some(("Some traffic events were dropped under heavy load, so speeds may read a little low.".into(), theme::WARN))
+                } else {
+                    None
+                };
             let mut body = f.body;
             if let Some((msg, color)) = banner_msg {
-                let dismissible = notice.is_some() && snap.traffic_error.is_none() && snap.filter_error.is_none() && snap.folder_writable && !matches!(snap.engine, EngineState::Unavailable(_));
+                let dismissible = notice.is_some()
+                    && snap.traffic_error.is_none()
+                    && snap.filter_error.is_none()
+                    && snap.folder_writable
+                    && !matches!(snap.engine, EngineState::Unavailable(_));
                 let right_pad = if dismissible { ctx.fonts.s(36) } else { 0 };
                 let bh = chrome::banner_height(&p, &ctx.ui, body.w, &msg, right_pad);
-                chrome::banner(&p, &ctx.ui, Rect::new(body.x, body.y, body.w, bh), &msg, color, right_pad);
+                chrome::banner(
+                    &p,
+                    &ctx.ui,
+                    Rect::new(body.x, body.y, body.w, bh),
+                    &msg,
+                    color,
+                    right_pad,
+                );
                 if dismissible {
                     // The notice has a dismiss button.
-                    let xr = Rect::new(body.right() - ctx.fonts.s(48), body.y + ctx.fonts.s(6) + (bh - ctx.fonts.s(12) - ctx.fonts.s(24)) / 2, ctx.fonts.s(24), ctx.fonts.s(24));
+                    let xr = Rect::new(
+                        body.right() - ctx.fonts.s(48),
+                        body.y + ctx.fonts.s(6) + (bh - ctx.fonts.s(12) - ctx.fonts.s(24)) / 2,
+                        ctx.fonts.s(24),
+                        ctx.fonts.s(24),
+                    );
                     let xi = ctx.ui.next();
-                    p.text_center(xr, "\u{2715}", p.fonts.small, if ctx.ui.hovered(xi) { theme::TEXT } else { theme::MUTED });
+                    p.text_center(
+                        xr,
+                        "\u{2715}",
+                        p.fonts.small,
+                        if ctx.ui.hovered(xi) {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
                     ctx.ui.push(xr, Act::NoticeDismiss);
                     ctx.ui.tip("Dismiss");
                 }
@@ -787,45 +1010,75 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                     views::diag::draw(&p, &mut ctx.ui, &snap, body, &ctx.report);
                 }
             }
-            ctx.ui.overlay_from = ctx.ui.regions.len();
+            // Each overlay layer records its own region
+            // range, in paint order. Only the topmost open
+            // layer answers hover, Tab, Enter, the ring and
+            // tooltips; one shared band let the buried
+            // detail controls answer behind the editor.
             // The app detail panel sits over the list it came from.
             if let Some(path) = ctx.ui.detail.clone() {
                 if let Some(row) = snap.apps.iter().find(|a| a.path == path) {
+                    let from = ctx.ui.regions.len();
                     views::detail::draw(&p, &mut ctx.ui, &snap, body, row);
+                    ctx.ui.detail_range = Some((from, ctx.ui.regions.len()));
                 } else {
                     ctx.ui.detail = None;
                 }
             }
             // The schedule editor, when open.
-            if let (Some(path), Some(draft)) = (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone()) {
-                let has_existing = crate::sys::lock(&ctx.app.state).schedules.iter().any(|s| s.path == path);
+            if let (Some(path), Some(draft)) =
+                (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone())
+            {
+                let has_existing = crate::sys::lock(&ctx.app.state)
+                    .schedules
+                    .iter()
+                    .any(|s| s.path == path);
+                let from = ctx.ui.regions.len();
                 views::sched::draw(&p, &mut ctx.ui, body, &path, &draft, has_existing);
+                ctx.ui.sched_range = Some((from, ctx.ui.regions.len()));
             }
             // A modal prompt is the only thing that takes clicks.
             if let Some(prompt) = ctx.ui.prompt.clone() {
+                let from = ctx.ui.regions.len();
                 views::prompt::draw(&p, &mut ctx.ui, body, &prompt);
+                ctx.ui.prompt_range = Some((from, ctx.ui.regions.len()));
             }
-            ctx.ui.overlay_to = ctx.ui.regions.len();
             chrome::status(&p, &mut ctx.ui, &snap, f.status);
             // Keyboard focus ring on the exact control,
             // re-anchored by identity each paint: rows reorder
             // under a bare index.
             if let Some(act) = ctx.ui.focus_act.clone() {
-                let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
-                let found = ctx.ui.regions.iter().enumerate().find(|(i, r)| {
-                    r.act == act && r.rect.w > 0 && (!covered || (*i >= ctx.ui.overlay_from && *i < ctx.ui.overlay_to))
-                });
-                match found {
-                    Some((i, r)) => {
+                // The last region carrying the act in the
+                // topmost layer: the name, not the full-width
+                // row, and never a buried control's ring
+                // drawn over the layer above it.
+                match ctx.ui.region_for_act(&act) {
+                    Some(i) => {
                         ctx.ui.focus = Some(i);
-                        let r = r.rect;
-                        p.outline(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ctx.fonts.s(8), theme::ACCENT);
+                        let region = ctx.ui.regions[i].clone();
+                        if ctx.ui.focus_visible {
+                            p.outline(
+                                ring_rect(
+                                    region.rect,
+                                    region.clip,
+                                    Rect::new(0, 0, rc.right, rc.bottom),
+                                    ctx.ui.scale,
+                                ),
+                                ctx.fonts.s(8),
+                                theme::ACCENT,
+                            );
+                        }
                     }
                     None => {
+                        // Not on screen right now: scrolled
+                        // off, filtered out, or under an
+                        // overlay. Keep the identity — the
+                        // ring returns when the control does,
+                        // instead of keyboard focus being lost
+                        // for good. Nothing can fire blind:
+                        // Enter, the menu key and the tip all
+                        // require the control to be present.
                         ctx.ui.focus = None;
-                        if !covered {
-                            ctx.ui.focus_act = None;
-                        }
                     }
                 }
             }
@@ -837,13 +1090,9 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
         EndPaint(hwnd, &ps);
     }
     // Regions moved (rows reorder, values change width): refresh
-    // the hover so it always names what is under the pointer.
-    let covered = ctx.ui.modal() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some();
-    let h = ctx
-        .ui
-        .mouse
-        .and_then(|(x, y)| ctx.ui.hit(x, y))
-        .filter(|&i| !covered || (i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to));
+    // the hover so it always names what is under the pointer,
+    // in the topmost open layer only.
+    let h = ctx.ui.mouse.and_then(|(x, y)| ctx.ui.hit_top(x, y));
     if ctx.ui.set_hover(h) {
         invalidate(hwnd);
     }
@@ -852,32 +1101,52 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
 /// The diagnostics report, built from what is true right now.
 fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
     let st = crate::sys::lock(&app.state);
-    let (weekday, minute) = crate::core::sched::local_parts(unix_now(), *crate::sys::lock(&app.tz_offset_min));
-    let active = st.schedules.iter().filter(|s| s.active(weekday, minute)).count();
+    let now = unix_now();
     let engine = match &snap.engine {
         EngineState::Running => "running".to_string(),
         EngineState::Idle => "idle".to_string(),
-        EngineState::Unavailable(e) => format!("unavailable: {e}"),
+        EngineState::Unavailable(e) => format!("unavailable: {}", redact_paths(e)),
     };
-    let tweaks_on: Vec<String> = snap.tweaks.iter().filter(|t| t.phase == TweakPhase::On).map(|t| t.id.label().to_string()).collect();
-    let tweaks_failed: Vec<String> = snap.tweaks.iter().filter(|t| t.phase == TweakPhase::Failed).map(|t| format!("{} ({})", t.id.label(), t.detail)).collect();
+    let tweaks_on: Vec<String> = snap
+        .tweaks
+        .iter()
+        .filter(|t| t.phase == TweakPhase::On)
+        .map(|t| t.id.label().to_string())
+        .collect();
+    let tweaks_failed: Vec<String> = snap
+        .tweaks
+        .iter()
+        .filter(|t| t.phase == TweakPhase::Failed)
+        .map(|t| format!("{} ({})", t.id.label(), redact_paths(&t.detail)))
+        .collect();
+    // Notes fold the notice in, and notices name full paths
+    // ("Diagnostics saved to C:\Users\..."): the report is
+    // made to be shared, so report-bound strings keep only
+    // the file name. The banner on screen keeps the path.
     let mut notes = Vec::new();
     if let Some(e) = &snap.traffic_error {
-        notes.push(e.clone());
+        notes.push(redact_paths(e));
     }
     if let Some(e) = &snap.filter_error {
-        notes.push(e.clone());
+        notes.push(redact_paths(e));
     }
     if let Some(e) = &crate::sys::lock(&app.notice).clone() {
-        notes.push(e.clone());
+        notes.push(redact_paths(e));
     }
     Report {
+        generated_unix: now,
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: os_label(),
         elevated: crate::sys::proc::is_elevated(),
         engine,
-        traffic: if snap.traffic_error.is_some() { "off".into() } else { "running".into() },
-        names: "running".into(),
+        traffic: if snap.traffic_error.is_some() {
+            "off".into()
+        } else {
+            "running".into()
+        },
+        traffic_dropped: app.traffic.loss().map(|r| (r.events_lost, r.buffers_lost)),
+        traffic_dropped_recently: snap.lost_events,
+        names: app.names.status(),
         folder_writable: snap.folder_writable,
         rules_boost: st.modes.values().filter(|m| **m == Mode::Boost).count(),
         rules_limit: st.modes.values().filter(|m| **m == Mode::Limit).count(),
@@ -887,19 +1156,111 @@ fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
         limit_kb: snap.limit_kb,
         autoboost: snap.autoboost,
         budget_mb: snap.budget_mb,
+        today_bytes: snap.today_bytes,
+        month_bytes: snap.month_bytes,
         profiles: st.profiles.len(),
+        active_profile: snap.active_profile.clone(),
         schedules: st.schedules.len(),
-        schedule_active: active,
+        schedules_firing: snap.schedules_active.clone(),
+        focus_protected: snap.protected.clone(),
         apps_listed: snap.apps.len(),
         conns_listed: snap.conns.len(),
         latency_alive: snap.latency.probe_alive,
         latency_ms: snap.latency.now_ms,
+        latency_idle_ms: snap.latency.idle_ms,
+        latency_extra_ms: snap.latency.extra_ms,
+        latency_jitter_ms: snap.latency.jitter_ms,
+        latency_loss_pct: snap.latency.loss_pct,
+        latency_router_ms: snap.latency.gateway_ms,
+        guard_mult: snap.latency.guard_mult,
         tweaks_on,
         tweaks_failed,
-        drift: snap.drift.clone(),
+        drift: snap.drift.iter().map(|d| redact_paths(d)).collect(),
         thread_restarts: app.thread_restarts.load(Ordering::Relaxed),
         notes,
     }
+}
+
+/// Replace every full Windows path in a report-bound string
+/// with its file name: drive paths (`C:\Users\name\...`)
+/// and UNC paths (`\\server\share\...`). A path may contain
+/// spaces, so it is consumed to a delimiter or the end of
+/// the string, then trailing sentence punctuation is kept.
+fn redact_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let drive = i + 2 < text.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        let unc = text[i..].starts_with("\\\\");
+        if !drive && !unc {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Consume the path: everything up to a delimiter
+        // that cannot be in one. A ": " after the last
+        // separator is an error suffix, not part of it.
+        let mut end = i;
+        while end < text.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | '|' | ')' | ']' | '}' | '\n' | '\r'
+            ) {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        let mut path = &text[i..end];
+        if let Some(sep) = path.rfind(['\\', '/']) {
+            if let Some(colon) = path[sep..].find(": ") {
+                path = &path[..sep + colon];
+                end = i + path.len();
+            }
+        }
+        // A path with spaces followed by more sentence
+        // ("...\\one.txt and C:\\b\\two.txt"): the file
+        // name ends at its extension and the sentence
+        // resumes. A dot in a directory name ("a.b c\\...")
+        // does not count: what follows it still contains a
+        // separator before the next space.
+        for (dot, _) in path.match_indices('.') {
+            let rest = &path[dot + 1..];
+            let ext_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if !(1..=8).contains(&ext_len) || !rest[ext_len..].starts_with(' ') {
+                continue;
+            }
+            let after = &rest[ext_len + 1..];
+            let first_word = after.split(' ').next().unwrap_or("");
+            if first_word.contains(['\\', '/']) {
+                continue;
+            }
+            path = &path[..dot + 1 + ext_len];
+            end = i + path.len();
+            break;
+        }
+        let trimmed = path.trim_end_matches([' ', '.', ',', '!', '?', ';']);
+        let tail = &path[trimmed.len()..];
+        let base = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|b| !b.is_empty())
+            .unwrap_or("[path]");
+        out.push_str(base);
+        out.push_str(tail);
+        i = end;
+    }
+    out
 }
 
 fn unix_now() -> u64 {
@@ -911,18 +1272,25 @@ fn unix_now() -> u64 {
 
 fn os_label() -> String {
     // GetVersionEx is shimmed; RtlGetVersion is the honest one.
-    let mut v: windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW = unsafe { std::mem::zeroed() };
-    v.dwOSVersionInfoSize = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW>() as u32;
+    let mut v: windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW =
+        unsafe { std::mem::zeroed() };
+    v.dwOSVersionInfoSize =
+        std::mem::size_of::<windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW>() as u32;
     let ok = unsafe {
-        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        let ntdll =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide("ntdll.dll").as_ptr());
         if ntdll.is_null() {
             false
         } else {
-            let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, c"RtlGetVersion".as_ptr() as *const u8);
+            let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                ntdll,
+                c"RtlGetVersion".as_ptr() as *const u8,
+            );
             match f {
                 Some(f) => {
-                    let f: unsafe extern "system" fn(*mut windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW) -> i32 =
-                        std::mem::transmute(f);
+                    let f: unsafe extern "system" fn(
+                        *mut windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW,
+                    ) -> i32 = std::mem::transmute(f);
                     f(&mut v) == 0
                 }
                 None => false,
@@ -930,7 +1298,10 @@ fn os_label() -> String {
         }
     };
     if ok {
-        format!("Windows {}.{} build {}", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
+        format!(
+            "Windows {}.{} build {}",
+            v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber
+        )
     } else {
         "Windows".to_string()
     }
@@ -940,7 +1311,7 @@ fn os_label() -> String {
 /// grab offset, mapped onto the scroll range.
 fn drag_to(ctx: &mut Ctx, y: i32) {
     if let Some((slot, grab_dy, track, total_h, list_h)) = ctx.ui.drag_scroll {
-        let thumb_h = ctx.ui.scrollbar.map(|(_, t, _, _, _)| t.h).unwrap_or(28);
+        let thumb_h = ctx.ui.scrollbar.map(|(_, t, _, _, _, _)| t.h).unwrap_or(28);
         let travel = (track.h - thumb_h).max(1);
         let max_s = (total_h - list_h).max(0);
         let frac = ((y - grab_dy - track.y) as f32 / travel as f32).clamp(0.0, 1.0);
@@ -949,13 +1320,20 @@ fn drag_to(ctx: &mut Ctx, y: i32) {
 }
 
 fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
+    ctx.ui.menu_at = Some((x, y));
     // A click dismisses the tooltip until the pointer rests again.
     ctx.ui.hover_since = std::time::Instant::now();
-    let hit = ctx.ui.hit(x, y);
-    let act = hit.map(|i| ctx.ui.regions[i].act.clone()).unwrap_or(Act::None);
+    // Only the topmost open layer takes the click: a click
+    // outside the prompt panel used to land on the schedule
+    // editor's Save underneath and dispatch it.
+    let hit = ctx.ui.hit_top(x, y);
+    let act = hit
+        .map(|i| ctx.ui.regions[i].act.clone())
+        .unwrap_or(Act::None);
     // A modal prompt is the only thing that takes clicks.
     if ctx.ui.modal() {
         if matches!(act, Act::ConfirmAccept | Act::ConfirmCancel) {
+            ctx.ui.focus_from_click(hit, &act);
             dispatch(ctx, hwnd, act);
             invalidate(hwnd);
         }
@@ -973,8 +1351,11 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
                 | Act::SchedTime(_)
                 | Act::ScheduleClear(_)
         );
-        let in_panel = hit.map(|i| i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to).unwrap_or(false);
+        // In the editor's own layer (its panel swallows
+        // padding clicks), or outside it entirely.
+        let in_panel = hit.is_some();
         if editor_act {
+            ctx.ui.focus_from_click(hit, &act);
             dispatch(ctx, hwnd, act);
         } else if !in_panel {
             ctx.ui.sched_edit = None;
@@ -987,8 +1368,9 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
         // Only the panel's own controls answer. Its interior
         // swallows the click; anything outside closes it —
         // buried list buttons never dispatch under the panel.
-        let in_panel = hit.map(|i| i >= ctx.ui.overlay_from && i < ctx.ui.overlay_to).unwrap_or(false);
+        let in_panel = hit.is_some();
         if in_panel && !matches!(act, Act::None) {
+            ctx.ui.focus_from_click(hit, &act);
             dispatch(ctx, hwnd, act);
         } else if !in_panel {
             ctx.ui.detail = None;
@@ -1004,11 +1386,13 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     if !matches!(act, Act::RateEdit) && ctx.ui.rate_edit.is_some() {
         commit_rate(ctx);
     }
+    ctx.ui.focus_from_click(hit, &act);
     dispatch(ctx, hwnd, act);
     invalidate(hwnd);
 }
 
 fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
+    let menu_at = ctx.ui.menu_at.take();
     let snap = ctx.snap();
     let engine_ok = chrome::engine_ok(&snap);
     match act {
@@ -1022,8 +1406,8 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             let blocked = crate::sys::lock(&ctx.app.state).blocked.contains_key(&path);
             ctx.app.send(Cmd::Block(path, !blocked));
         }
-        Act::AppMenu(path) => app_menu(ctx, hwnd, &path, &snap),
-        Act::ConnMenu(i) => conn_menu(ctx, hwnd, i),
+        Act::AppMenu(path) => app_menu(ctx, hwnd, &path, &snap, menu_at),
+        Act::ConnMenu(i) => conn_menu(ctx, hwnd, i, menu_at),
         Act::Focus => {
             // Live state, not the snapshot: two clicks inside
             // one tick used to send the same value and swallow
@@ -1045,7 +1429,7 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         }
         Act::RatePresets => {
             ctx.ui.rate_edit = None;
-            if let Some(v) = presets_menu(hwnd, snap.limit_kb) {
+            if let Some(v) = presets_menu(hwnd, snap.limit_kb, menu_at) {
                 ctx.app.send(Cmd::LimitRate(v));
             }
         }
@@ -1064,6 +1448,7 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 // Names read A to Z first; numbers biggest first.
                 ctx.ui.sort_desc = k != crate::core::settings::SortKey::Name;
             }
+            ctx.app.send(Cmd::Sort(ctx.ui.sort, ctx.ui.sort_desc));
             ctx.ui.frozen = None;
             ctx.ui.scroll[0] = 0;
         }
@@ -1077,12 +1462,17 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             ctx.ui.scroll[1] = 0;
         }
         Act::Tweak(id) => {
-            let phase = snap.tweaks.iter().find(|r| r.id == id).map(|r| r.phase).unwrap_or(TweakPhase::Off);
+            let phase = snap
+                .tweaks
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.phase)
+                .unwrap_or(TweakPhase::Off);
             if phase != TweakPhase::Working {
                 ctx.app.send(Cmd::Tweak(id, phase != TweakPhase::On));
             }
         }
-        Act::AppMenuMain => main_menu(ctx, hwnd),
+        Act::AppMenuMain => main_menu(ctx, hwnd, menu_at),
         Act::Telegram => open_url("https://t.me/iK4w4"),
         Act::Github => open_url("https://github.com/iK4w4/Airo"),
         Act::AppDetail(path) => {
@@ -1091,11 +1481,12 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::AppDetailClose => {
             ctx.ui.detail = None;
         }
-        Act::ProfileMenu => profile_menu(ctx, hwnd, &snap),
+        Act::ProfileMenu => profile_menu(ctx, hwnd, &snap, menu_at),
         Act::ProfileSave => {
             ctx.ui.prompt = Some(Prompt::Text {
                 title: "Save profile".into(),
-                hint: "A name for this set of rules. Saving replaces a profile with the same name.".into(),
+                hint: "A name for this set of rules. Saving replaces a profile with the same name."
+                    .into(),
                 value: String::new(),
                 act: TextAct::SaveProfile,
                 error: None,
@@ -1135,26 +1526,39 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 .map(|d| if start { d.start_min } else { d.end_min })
                 .unwrap_or(0);
             ctx.ui.prompt = Some(Prompt::Text {
-                title: if start { "Start time".into() } else { "End time".into() },
-                hint: "24-hour time, HH:MM. A window that ends before it starts runs past midnight.".into(),
+                title: if start {
+                    "Start time".into()
+                } else {
+                    "End time".into()
+                },
+                hint:
+                    "24-hour time, HH:MM. A window that ends before it starts runs past midnight."
+                        .into(),
                 value: views::sched::min_label(cur),
-                act: if start { TextAct::ScheduleStart } else { TextAct::ScheduleEnd },
+                act: if start {
+                    TextAct::ScheduleStart
+                } else {
+                    TextAct::ScheduleEnd
+                },
                 error: None,
             });
         }
 
-
         Act::BudgetEdit => {
             ctx.ui.prompt = Some(Prompt::Text {
-                title: "Monthly download budget".into(),
-                hint: "In MB. 0 turns the budget bar off.".into(),
+                title: "Monthly budget".into(),
+                hint: "In MB, download and upload together. 0 turns the budget bar off.".into(),
                 value: snap.budget_mb.to_string(),
                 act: TextAct::Budget,
                 error: None,
             });
         }
         Act::AppLimitEdit(path) => {
-            let cur = crate::sys::lock(&ctx.app.state).limits.get(&path).copied().unwrap_or(0);
+            let cur = crate::sys::lock(&ctx.app.state)
+                .limits
+                .get(&path)
+                .copied()
+                .unwrap_or(0);
             ctx.ui.prompt = Some(Prompt::Text {
                 title: "This app's Limit rate".into(),
                 hint: "In KB/s, each way. 0 uses the shared toolbar rate.".into(),
@@ -1168,18 +1572,30 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         }
         Act::DiagCopy => {
             let report = build_report(&ctx.app, &snap);
-            copy_text(&report.to_text());
-            *crate::sys::lock(&ctx.app.notice) = Some("Diagnostics copied to the clipboard.".into());
+            *crate::sys::lock(&ctx.app.notice) = Some(
+                if copy_text(hwnd, &report.to_text()) {
+                    "Diagnostics copied to the clipboard."
+                } else {
+                    "Diagnostics copy failed. Use Save report instead."
+                }
+                .into(),
+            );
         }
         Act::DiagSave => {
             let report = build_report(&ctx.app, &snap);
-            match ctx.app.store.write("airo-diagnostics.txt", &report.to_text()) {
+            match ctx
+                .app
+                .store
+                .write("airo-diagnostics.txt", &report.to_text())
+            {
                 Ok(()) => {
                     let p = ctx.app.store.path("airo-diagnostics.txt");
-                    *crate::sys::lock(&ctx.app.notice) = Some(format!("Diagnostics saved to {}", p.display()));
+                    *crate::sys::lock(&ctx.app.notice) =
+                        Some(format!("Diagnostics saved to {}", p.display()));
                 }
                 Err(e) => {
-                    *crate::sys::lock(&ctx.app.notice) = Some(format!("Diagnostics save failed: {e}"));
+                    *crate::sys::lock(&ctx.app.notice) =
+                        Some(format!("Diagnostics save failed: {e}"));
                 }
             }
         }
@@ -1189,7 +1605,9 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::ConfirmAccept => {
             let Some(prompt) = ctx.ui.prompt.clone() else {
                 // Not a prompt: this is the schedule editor's Save.
-                if let (Some(path), Some(draft)) = (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone()) {
+                if let (Some(path), Some(draft)) =
+                    (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone())
+                {
                     // Never save a schedule that cannot run or
                     // that config reload would reject.
                     if draft.days == 0 || draft.start_min == draft.end_min {
@@ -1208,7 +1626,9 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                         match c.action {
                             ConfirmAction::RemoveAll => ctx.app.send(Cmd::RemoveAll),
                             ConfirmAction::Kill(path) => ctx.app.send(Cmd::Kill(path)),
-                            ConfirmAction::DeleteProfile(name) => ctx.app.send(Cmd::DeleteProfile(name)),
+                            ConfirmAction::DeleteProfile(name) => {
+                                ctx.app.send(Cmd::DeleteProfile(name))
+                            }
                             ConfirmAction::None => {}
                         }
                         ctx.ui.prompt = None;
@@ -1294,6 +1714,35 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
         if matches!(ch, 9 | 13 | 32) {
             return;
         }
+    }
+    // Ctrl+V pastes into the editor that has the keyboard,
+    // like every Windows text box. The type-to-confirm
+    // prompt is the one exception: its word must be typed.
+    if ch == 22 {
+        paste_input(ctx, hwnd);
+        invalidate(hwnd);
+        return;
+    }
+    // Ctrl+Backspace (WM_CHAR 127) deletes the previous
+    // word in the editor that has the keyboard, like every
+    // Windows text box. The type-to-confirm prompt is
+    // exempt, as with paste: its word is typed and erased
+    // letter by letter.
+    if ch == 127 {
+        if matches!(ctx.ui.prompt, Some(Prompt::Confirm(_))) || ctx.ui.sched_edit.is_some() {
+            return;
+        }
+        if let Some(Prompt::Text { value, .. }) = &mut ctx.ui.prompt {
+            layout::delete_previous_word(value);
+        } else if let Some(t) = &mut ctx.ui.rate_edit {
+            layout::delete_previous_word(t);
+        } else if ctx.ui.search_focus {
+            layout::delete_previous_word(ctx.ui.search_mut());
+        } else {
+            return;
+        }
+        invalidate(hwnd);
+        return;
     }
     let c = char::from_u32(ch);
     let mut changed = true;
@@ -1392,9 +1841,11 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     }
 }
 
-/// Popup menu at the cursor; returns the chosen item id (1-based)
-/// or 0. `items` are (label, checked, enabled); None = separator.
-fn popup(hwnd: HWND, items: &[Option<(&str, bool, bool)>]) -> usize {
+/// Popup menu at `at` (client coordinates: the click point,
+/// or the focused control for keyboard use), falling back to
+/// the cursor; returns the chosen item id (1-based) or 0.
+/// `items` are (label, checked, enabled); None = separator.
+fn popup(hwnd: HWND, items: &[Option<(&str, bool, bool)>], at: Option<(i32, i32)>) -> usize {
     unsafe {
         let m = CreatePopupMenu();
         if m.is_null() {
@@ -1418,38 +1869,63 @@ fn popup(hwnd: HWND, items: &[Option<(&str, bool, bool)>]) -> usize {
             }
         }
         let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
+        match at {
+            Some((x, y)) => {
+                pt = POINT { x, y };
+                ClientToScreen(hwnd, &mut pt);
+            }
+            None => {
+                GetCursorPos(&mut pt);
+            }
+        }
         SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        let cmd = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
         DestroyMenu(m);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         cmd.max(0) as usize
     }
 }
 
-fn presets_menu(hwnd: HWND, current: u32) -> Option<u32> {
+fn presets_menu(hwnd: HWND, current: u32, at: Option<(i32, i32)>) -> Option<u32> {
     let labels: Vec<String> = RATE_PRESETS
         .iter()
-        .map(|&v| {
-            let (n, u) = crate::core::fmt::rate(v as f64 * 1000.0);
-            format!("{v} KB/s   ({n} {u})")
-        })
+        .map(|&v| crate::core::fmt::preset_label(v))
         .collect();
-    let items: Vec<Option<(&str, bool, bool)>> =
-        RATE_PRESETS.iter().zip(&labels).map(|(&v, l)| Some((l.as_str(), v == current, true))).collect();
-    let pick = popup(hwnd, &items);
-    if pick >= 1 { RATE_PRESETS.get(pick - 1).copied() } else { None }
+    let items: Vec<Option<(&str, bool, bool)>> = RATE_PRESETS
+        .iter()
+        .zip(&labels)
+        .map(|(&v, l)| Some((l.as_str(), v == current, true)))
+        .collect();
+    let pick = popup(hwnd, &items, at);
+    if pick >= 1 {
+        RATE_PRESETS.get(pick - 1).copied()
+    } else {
+        None
+    }
 }
 
-fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
+fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot, at: Option<(i32, i32)>) {
     let engine_ok = chrome::engine_ok(snap);
     let row = snap.apps.iter().find(|a| a.path == path);
-    let name = row.map(|a| a.name.clone()).unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path).to_string());
+    let name = row
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path).to_string());
     let mode = crate::sys::lock(&ctx.app.state).modes.get(path).copied();
     let blocked = crate::sys::lock(&ctx.app.state).blocked.contains_key(path);
     let running = row.map(|a| a.running).unwrap_or(false);
     let file = path.contains('\\');
-    let has_sched = crate::sys::lock(&ctx.app.state).schedules.iter().any(|s| s.path == path);
+    let has_sched = crate::sys::lock(&ctx.app.state)
+        .schedules
+        .iter()
+        .any(|s| s.path == path);
     let items = [
         Some(("Details", false, file)),
         None,
@@ -1457,15 +1933,23 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
         Some(("Limit", mode == Some(Mode::Limit), engine_ok && file)),
         Some(("Block", blocked, file)),
         Some(("Schedule\u{2026}", has_sched, file)),
-        Some(("Limit rate\u{2026}", crate::sys::lock(&ctx.app.state).limits.contains_key(path), engine_ok && file)),
+        Some((
+            "Limit rate\u{2026}",
+            crate::sys::lock(&ctx.app.state).limits.contains_key(path),
+            engine_ok && file,
+        )),
         None,
         Some(("Show connections", false, true)),
         Some(("Open file location", false, file)),
         Some(("Copy path", false, file)),
         None,
-        Some(("End process\u{2026}", false, running && file)),
+        Some((
+            "End process\u{2026}",
+            false,
+            running && file && !crate::core::attrib::never_kill(path),
+        )),
     ];
-    match popup(hwnd, &items) {
+    match popup(hwnd, &items, at) {
         1 => dispatch(ctx, hwnd, Act::AppDetail(path.into())),
         3 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Boost)),
         4 => dispatch(ctx, hwnd, Act::Mode(path.into(), Mode::Limit)),
@@ -1474,10 +1958,22 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
         7 => dispatch(ctx, hwnd, Act::AppLimitEdit(path.into())),
         9 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
         10 => reveal(path),
-        11 => copy_text(path),
+        11 => {
+            copy_text(hwnd, path);
+        }
         13 => {
+            // The shell's children are the apps it launched,
+            // and they are not ended with it; say so instead
+            // of promising a tree kill that will not happen.
+            let tail = if crate::core::attrib::kill_expands_to_children(path) {
+                "Its child processes end too."
+            } else {
+                "Apps it opened stay running."
+            };
             ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
-                format!("End every {name} process? Anything unsaved in {name} will be lost. Its child processes end too."),
+                format!(
+                    "End every {name} process? Anything unsaved in {name} will be lost. {tail}"
+                ),
                 ConfirmAction::Kill(path.into()),
             )));
         }
@@ -1485,22 +1981,28 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot) {
     }
 }
 
-fn conn_menu(ctx: &mut Ctx, hwnd: HWND, i: usize) {
+fn conn_menu(ctx: &mut Ctx, hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
     let Some((path, ip, name, port)) = ctx.ui.conn_rows.get(i).cloned() else {
         return;
     };
-    let addr = if ip.contains(':') { format!("[{ip}]:{port}") } else { format!("{ip}:{port}") };
+    let addr = if ip.contains(':') {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
+    };
     let items = [
         Some(("Copy address", false, true)),
         Some(("Copy host name", false, name.is_some())),
         None,
         Some(("Show only this app", false, ctx.ui.conn_filter.is_none())),
     ];
-    match popup(hwnd, &items) {
-        1 => copy_text(&addr),
+    match popup(hwnd, &items, at) {
+        1 => {
+            copy_text(hwnd, &addr);
+        }
         2 => {
             if let Some(n) = name {
-                copy_text(&n);
+                copy_text(hwnd, &n);
             }
         }
         4 => dispatch(ctx, hwnd, Act::ConnFilter(path)),
@@ -1515,14 +2017,25 @@ fn quit(ctx: &mut Ctx, hwnd: HWND) {
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
-fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
+fn main_menu(ctx: &mut Ctx, hwnd: HWND, at: Option<(i32, i32)>) {
     let snap = ctx.snap();
     let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
     let zoom = format!("Reset zoom ({}%)", (ctx.ui.zoom * 100.0).round() as i32);
-    let budget = format!("Monthly budget ({} MB)\u{2026}", if snap.budget_mb == 0 { "off".to_string() } else { snap.budget_mb.to_string() });
+    let budget = format!(
+        "Monthly budget ({} MB)\u{2026}",
+        if snap.budget_mb == 0 {
+            "off".to_string()
+        } else {
+            snap.budget_mb.to_string()
+        }
+    );
     let items = [
         Some(("Keep running in the tray when closed", tray_on, true)),
-        Some(("Boost a foreground game automatically", snap.autoboost, true)),
+        Some((
+            "Boost a foreground game automatically",
+            snap.autoboost,
+            true,
+        )),
         Some((budget.as_str(), false, true)),
         Some((zoom.as_str(), false, (ctx.ui.zoom - 1.0).abs() > 0.001)),
         Some(("Open Airo's folder", false, true)),
@@ -1533,7 +2046,7 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
         None,
         Some(("Quit Airo", false, true)),
     ];
-    match popup(hwnd, &items) {
+    match popup(hwnd, &items, at) {
         1 => ctx.app.send(Cmd::Tray(!tray_on)),
         2 => {
             let on = crate::sys::lock(&ctx.app.state).settings.autoboost;
@@ -1554,7 +2067,7 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND) {
 
 /// The profile menu: apply one, save the current rules as one,
 /// or delete one (type-to-confirm).
-fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot) {
+fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot, at: Option<(i32, i32)>) {
     let mut items: Vec<Option<(String, bool, bool)>> = Vec::new();
     for p in &snap.profiles {
         items.push(Some((p.clone(), *p == snap.active_profile, true)));
@@ -1562,12 +2075,19 @@ fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot) {
     if !items.is_empty() {
         items.push(None);
     }
-    items.push(Some(("Save current rules as profile\u{2026}".into(), false, true)));
+    items.push(Some((
+        "Save current rules as profile\u{2026}".into(),
+        false,
+        true,
+    )));
     if !snap.profiles.is_empty() {
         items.push(Some(("Delete a profile\u{2026}".into(), false, true)));
     }
-    let refs: Vec<Option<(&str, bool, bool)>> = items.iter().map(|o| o.as_ref().map(|(l, c, e)| (l.as_str(), *c, *e))).collect();
-    let pick = popup(hwnd, &refs);
+    let refs: Vec<Option<(&str, bool, bool)>> = items
+        .iter()
+        .map(|o| o.as_ref().map(|(l, c, e)| (l.as_str(), *c, *e)))
+        .collect();
+    let pick = popup(hwnd, &refs, at);
     if pick == 0 {
         return;
     }
@@ -1577,15 +2097,24 @@ fn profile_menu(ctx: &mut Ctx, hwnd: HWND, snap: &Snapshot) {
     // there are no profiles and no separator).
     let save_id = n + if n > 0 { 2 } else { 1 };
     if pick <= n {
-        ctx.app.send(Cmd::ApplyProfile(snap.profiles[pick - 1].clone()));
+        ctx.app
+            .send(Cmd::ApplyProfile(snap.profiles[pick - 1].clone()));
     } else if pick == save_id {
         dispatch(ctx, hwnd, Act::ProfileSave);
     } else if pick == save_id + 1 {
         // Pick which one to delete, then confirm by typing.
-        let refs: Vec<Option<(&str, bool, bool)>> = snap.profiles.iter().map(|p| Some((p.as_str(), false, true))).collect();
-        let which = popup(hwnd, &refs);
+        let refs: Vec<Option<(&str, bool, bool)>> = snap
+            .profiles
+            .iter()
+            .map(|p| Some((p.as_str(), false, true)))
+            .collect();
+        let which = popup(hwnd, &refs, at);
         if which >= 1 && which <= n {
-            dispatch(ctx, hwnd, Act::ProfileDelete(snap.profiles[which - 1].clone()));
+            dispatch(
+                ctx,
+                hwnd,
+                Act::ProfileDelete(snap.profiles[which - 1].clone()),
+            );
         }
     }
 }
@@ -1598,46 +2127,143 @@ fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
         return;
     }
     ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
-        "Remove every Boost, Limit and Block rule, every schedule, and turn Focus off?",
+        "Remove every Boost, Limit and Block rule, every schedule, and turn Focus and auto-boost off?",
         ConfirmAction::RemoveAll,
     )));
 }
 
-fn copy_text(text: &str) {
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
+/// Ctrl+V: paste into whichever editor has the keyboard —
+/// the text prompt, the rate box, the search — or, on a view
+/// with a search box and no editor open, start searching
+/// for the pasted text, the paste twin of type-to-search.
+/// A confirm prompt never takes a paste.
+fn paste_input(ctx: &mut Ctx, hwnd: HWND) {
+    if matches!(ctx.ui.prompt, Some(Prompt::Confirm(_))) || ctx.ui.sched_edit.is_some() {
+        return;
+    }
+    let Some(clip) = clipboard_text(hwnd) else {
+        return;
+    };
+    if let Some(Prompt::Text { value, .. }) = &mut ctx.ui.prompt {
+        let room = 48usize.saturating_sub(value.chars().count());
+        value.push_str(&layout::pasted_text(&clip, room, false));
+    } else if let Some(t) = &mut ctx.ui.rate_edit {
+        let room = 6usize.saturating_sub(t.len());
+        t.push_str(&layout::pasted_text(&clip, room, true));
+    } else if ctx.ui.search_focus {
+        let room = 64usize.saturating_sub(ctx.ui.search().chars().count());
+        let add = layout::pasted_text(&clip, room, false);
+        if !add.is_empty() {
+            ctx.ui.search_mut().push_str(&add);
+            let ti = ctx.ui.tab_index();
+            ctx.ui.scroll[ti] = 0;
         }
-        EmptyClipboard();
-        let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = w.len() * 2;
-        let h = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
-        if !h.is_null() {
-            let p = GlobalLock(h);
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p as *mut u8, bytes);
-                GlobalUnlock(h);
-                // On success the clipboard owns the memory; on
-                // failure it is still ours to free.
-                if SetClipboardData(13, h).is_null() {
-                    GlobalFree(h);
-                }
-            } else {
-                GlobalFree(h);
-            }
+    } else if ctx.ui.has_search() {
+        let add = layout::pasted_text(&clip, 64, false);
+        if !add.is_empty() {
+            ctx.ui.search_focus = true;
+            ctx.ui.search_mut().clear();
+            ctx.ui.search_mut().push_str(&add);
+            let ti = ctx.ui.tab_index();
+            ctx.ui.scroll[ti] = 0;
         }
-        CloseClipboard();
     }
 }
 
-/// Open Explorer with the file selected.
+/// The clipboard's text, if it holds any. Capped: an editor
+/// here takes at most 64 characters, so a huge clipboard is
+/// never copied whole just to keep its first line.
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(13); // CF_UNICODETEXT
+        if !h.is_null() {
+            // Cap by the block's real size: a malformed
+            // clipboard block without a NUL inside it must
+            // not be read past its end into the heap.
+            let cap = (GlobalSize(h) / 2).min(4096);
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                if cap > 0 {
+                    let block = std::slice::from_raw_parts(p, cap);
+                    let mut units = Vec::new();
+                    for &u in block {
+                        if u == 0 {
+                            break;
+                        }
+                        units.push(u);
+                    }
+                    out = Some(String::from_utf16_lossy(&units));
+                }
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+fn copy_text(hwnd: HWND, text: &str) -> bool {
+    // Fill the block before touching the clipboard, so an
+    // allocation failure leaves what the user had copied
+    // alone instead of emptying it for nothing.
+    let w = crate::core::diag::clipboard_units(text);
+    let bytes = w.len() * 2;
+    unsafe {
+        let h = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            GlobalFree(h);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p as *mut u8, bytes);
+        GlobalUnlock(h);
+        // The owner must be a real window: OpenClipboard(NULL)
+        // plus EmptyClipboard sets the owner to NULL, which
+        // makes SetClipboardData fail every time — the copy
+        // used to empty the clipboard, put nothing back, and
+        // still report success.
+        if OpenClipboard(hwnd) == 0 {
+            GlobalFree(h);
+            return false;
+        }
+        // On success the clipboard owns the memory; on any
+        // failure it is still ours to free.
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(13, h).is_null();
+        if !ok {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Open Explorer with the file selected. Only the Explorer
+/// inside the Windows directory Windows reports: a bare name
+/// would let the shell search default locations and run a
+/// planted copy with Airo's rights. If Windows will not say
+/// where it lives, nothing opens.
 fn reveal(path: &str) {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return;
+    }
+    let Some(explorer) = explorer_exe(&String::from_utf16_lossy(&buf[..n])) else {
+        return;
+    };
     let args = format!("/select,\"{path}\"");
     unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             wide("open").as_ptr(),
-            wide("explorer.exe").as_ptr(),
+            wide(&explorer).as_ptr(),
             wide(&args).as_ptr(),
             std::ptr::null(),
             SW_SHOWNORMAL,
@@ -1647,6 +2273,69 @@ fn reveal(path: &str) {
 
 fn open_url(url: &str) {
     unsafe {
-        ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(url).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{redact_paths, scroll_add};
+
+    #[test]
+    fn holding_end_never_wraps_the_scroll() {
+        // Ordinary steps, clamped at the top.
+        assert_eq!(scroll_add(100, 28), 128);
+        assert_eq!(scroll_add(100, -28), 72);
+        assert_eq!(scroll_add(10, -28), 0);
+        assert_eq!(scroll_add(0, -1), 0);
+        // End steps by i32::MAX / 4; repeats saturate at
+        // i32::MAX instead of wrapping negative (which the
+        // top clamp then turned into a jump to the start).
+        let end = i32::MAX / 4;
+        assert_eq!(scroll_add(0, end), end);
+        assert_eq!(scroll_add(end, end), end * 2);
+        assert_eq!(scroll_add(end * 3, end), i32::MAX - 3);
+        assert_eq!(scroll_add(i32::MAX - 3, end), i32::MAX);
+        assert_eq!(scroll_add(i32::MAX, end), i32::MAX);
+        // And back up from the saturated value still works.
+        assert_eq!(scroll_add(i32::MAX, -28), i32::MAX - 28);
+    }
+
+    #[test]
+    fn report_strings_keep_only_the_file_name() {
+        // The notice that folds into the report verbatim.
+        assert_eq!(
+            redact_paths("Diagnostics saved to C:\\Users\\someone\\Airo\\airo-diagnostics.txt"),
+            "Diagnostics saved to airo-diagnostics.txt"
+        );
+        assert_eq!(
+            redact_paths("Usage exported to D:\\My Docs\\airo-usage.csv"),
+            "Usage exported to airo-usage.csv"
+        );
+        // UNC, quoted, parenthesized, error suffix, sentence end.
+        assert_eq!(
+            redact_paths("failed: \\\\server\\share\\dir\\file.txt: access denied"),
+            "failed: file.txt: access denied"
+        );
+        assert_eq!(
+            redact_paths("could not open \"C:\\a b\\c.txt\" today"),
+            "could not open \"c.txt\" today"
+        );
+        assert_eq!(redact_paths("saved (C:\\a\\b.txt)"), "saved (b.txt)");
+        assert_eq!(redact_paths("saved to C:\\a\\b.txt."), "saved to b.txt.");
+        // No path, no change; a time is not a drive path.
+        assert_eq!(redact_paths("engine unavailable"), "engine unavailable");
+        assert_eq!(redact_paths("at 18:30 daily"), "at 18:30 daily");
+        assert_eq!(
+            redact_paths("two: C:\\a\\one.txt and C:\\b\\two.txt"),
+            "two: one.txt and two.txt"
+        );
     }
 }

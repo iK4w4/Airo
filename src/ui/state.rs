@@ -3,7 +3,7 @@
 //! against them. Every region is a computed rect.
 
 use crate::core::confirm::Confirm;
-use crate::core::layout::Rect;
+use crate::core::layout::{tip_source, Rect, TipSource};
 use crate::core::settings::{Mode, SortKey};
 use crate::model::TweakId;
 
@@ -96,6 +96,10 @@ pub struct Region {
     pub ctx: Option<Act>,
     /// Shown after the pointer rests on the region.
     pub tip: Option<String>,
+    /// The list clip the region was pushed under, if any. The
+    /// focus ring stays inside it: a half-scrolled row's ring
+    /// must not paint over the headings or the status bar.
+    pub clip: Option<Rect>,
 }
 
 /// A modal prompt the window draws over everything else.
@@ -141,8 +145,6 @@ pub struct UiState {
     /// rows hold still under the cursor so a click never lands
     /// on an app that just moved into that spot.
     pub frozen: Option<Vec<String>>,
-    /// The Apps list rect from the last paint.
-    pub list_rect: Rect,
     /// Effective scale: system DPI scale times the user zoom.
     pub scale: f32,
     /// System DPI scale (1.0 at 96 DPI).
@@ -167,13 +169,17 @@ pub struct UiState {
     pub sched_edit: Option<String>,
     /// The schedule editor's draft.
     pub sched_draft: Option<crate::core::settings::Schedule>,
-    /// First region index belonging to an overlay (detail,
-    /// schedule editor, prompt) in the last paint. While an
-    /// overlay is up, only regions from here may hover.
-    pub overlay_from: usize,
-    /// End of the overlay's regions (status bar paints after
-    /// and is not part of the overlay).
-    pub overlay_to: usize,
+    /// Region range each overlay layer owned in the last
+    /// paint, in paint order: detail, then the schedule
+    /// editor over it, then a modal prompt over both. Only
+    /// the topmost open layer may hover, Tab, Enter, ring or
+    /// tooltip — one shared band let Tab cycle the buried
+    /// detail buttons behind the schedule editor and drew
+    /// their ring over the prompt. The status bar paints
+    /// after every layer and belongs to none of them.
+    pub detail_range: Option<(usize, usize)>,
+    pub sched_range: Option<(usize, usize)>,
+    pub prompt_range: Option<(usize, usize)>,
     /// Keyboard focus: index into regions, Tab moves it,
     /// Enter/Space activates. None until the first Tab. The
     /// act is the identity: regions rebuild every paint and
@@ -181,16 +187,31 @@ pub struct UiState {
     /// control each paint or cleared.
     pub focus: Option<usize>,
     pub focus_act: Option<Act>,
+    /// Draw the focus ring only while the keyboard is the
+    /// input in use (the UISF_HIDEFOCUS convention): a click
+    /// moves focus silently, Tab shows the ring again.
+    pub focus_visible: bool,
+    /// When keyboard focus last moved, so the focused
+    /// control's tooltip rests the same delay as a hovered
+    /// one before it shows.
+    pub focus_since: std::time::Instant,
     /// Swallow the WM_CHAR that follows a handled Enter/Space/
     /// Tab keydown, or it replays into whatever just opened.
     pub eat_char: bool,
-    /// Last painted scrollbar: (track, thumb, total_h, list_h,
-    /// scroll slot). The thumb is draggable; clicks on the
-    /// track page toward the pointer.
-    pub scrollbar: Option<(Rect, Rect, i32, i32, usize)>,
+    /// Last painted scrollbar: (track, thumb, grab, total_h,
+    /// list_h, scroll slot). The thumb is draggable; clicks
+    /// on the track page toward the pointer. The grab strip
+    /// is wider than the track but clamped to the gutter:
+    /// it used to reach sc(4) into the Usage rows, so a
+    /// click on a row's right edge started a drag instead.
+    pub scrollbar: Option<(Rect, Rect, Rect, i32, i32, usize)>,
     /// Active thumb drag: (scroll slot, grab offset in thumb,
     /// track, total_h, list_h).
     pub drag_scroll: Option<(usize, i32, Rect, i32, i32)>,
+    /// Client-area point the next popup menu opens at: the
+    /// click point for the mouse, the focused control for
+    /// the keyboard. Consumed by the menu that opens.
+    pub menu_at: Option<(i32, i32)>,
 }
 
 impl UiState {
@@ -206,7 +227,6 @@ impl UiState {
             conn_filter: None,
             mouse: None,
             frozen: None,
-            list_rect: Rect::default(),
             scale: 1.0,
             dpi: 1.0,
             zoom: 1.0,
@@ -219,13 +239,17 @@ impl UiState {
             prompt: None,
             sched_edit: None,
             sched_draft: None,
-            overlay_from: usize::MAX,
-            overlay_to: usize::MAX,
+            detail_range: None,
+            sched_range: None,
+            prompt_range: None,
             focus: None,
             focus_act: None,
+            focus_visible: false,
+            focus_since: std::time::Instant::now(),
             eat_char: false,
             scrollbar: None,
             drag_scroll: None,
+            menu_at: None,
         }
     }
 
@@ -264,6 +288,7 @@ impl UiState {
             self.hover = None;
             self.focus = None;
             self.focus_act = None;
+            self.focus_visible = false;
             self.search_focus = false;
             // A rate edit belongs to the Apps view. Leaving it
             // open across a switch hid it: nav keys died and
@@ -279,14 +304,99 @@ impl UiState {
         }
     }
 
+    /// A click gives the clicked control keyboard focus, the
+    /// way a Win32 button takes focus when clicked, but hides
+    /// the ring until Tab is used again. Without this, focus
+    /// stayed on whatever Tab last touched, so Enter/Space
+    /// after clicking elsewhere re-fired that stale control.
+    /// Clicking empty space moves nothing, only hides the ring.
+    pub fn focus_from_click(&mut self, hit: Option<usize>, act: &Act) {
+        self.focus_visible = false;
+        if *act != Act::None {
+            self.focus = hit;
+            self.focus_act = Some(act.clone());
+        }
+    }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
         // Later regions are painted on top: they win.
         self.regions.iter().rposition(|r| r.rect.contains(x, y))
     }
 
+    /// The region range of the topmost open overlay layer,
+    /// or None when no overlay is up (every region answers).
+    /// A layer that just opened has no range until the next
+    /// paint; it answers with an empty range meanwhile, so
+    /// nothing buried can fire in the gap.
+    pub fn top_range(&self) -> Option<(usize, usize)> {
+        let empty = Some((usize::MAX, usize::MAX));
+        if self.prompt.is_some() {
+            self.prompt_range.or(empty)
+        } else if self.sched_edit.is_some() {
+            self.sched_range.or(empty)
+        } else if self.detail.is_some() {
+            self.detail_range.or(empty)
+        } else {
+            None
+        }
+    }
+
+    /// Is region `i` in the topmost open layer (or is no
+    /// overlay up, so everything is reachable)?
+    pub fn in_top(&self, i: usize) -> bool {
+        match self.top_range() {
+            Some((from, to)) => i >= from && i < to,
+            None => true,
+        }
+    }
+
+    /// Hit test confined to the topmost open layer: a click
+    /// or hover over a buried control answers nothing, even
+    /// where the layer above has no region of its own (the
+    /// prompt's padding, the space around the schedule
+    /// panel over the detail buttons).
+    pub fn hit_top(&self, x: i32, y: i32) -> Option<usize> {
+        self.regions
+            .iter()
+            .enumerate()
+            .rposition(|(i, r)| self.in_top(i) && r.rect.contains(x, y))
+    }
+
+    /// The Tab stops on screen: real actions in the topmost
+    /// open layer, one per control. When two regions share
+    /// an act (an Apps row and its name), the LAST one is
+    /// the stop — the name, not the full-width row whose
+    /// ring ran off both window edges.
+    pub fn focusable(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for (i, r) in self.regions.iter().enumerate() {
+            if !self.in_top(i) || r.act == Act::None || r.rect.w <= 0 || r.rect.h <= 0 {
+                continue;
+            }
+            if let Some(prev) = out.iter().position(|&j| self.regions[j].act == r.act) {
+                out.remove(prev);
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    /// The region a focused act rings, anchors its menu at
+    /// and answers Enter from: the last region carrying it
+    /// in the topmost open layer (the name, not the row).
+    pub fn region_for_act(&self, act: &Act) -> Option<usize> {
+        self.regions
+            .iter()
+            .enumerate()
+            .rposition(|(i, r)| self.in_top(i) && &r.act == act && r.rect.w > 0 && r.rect.h > 0)
+    }
+
     pub fn begin_paint(&mut self) {
         self.regions.clear();
         self.clip = None;
+        self.detail_range = None;
+        self.sched_range = None;
+        self.prompt_range = None;
         // The view repaints its scrollbar if it has one; a
         // stale track from another view must not answer clicks.
         self.scrollbar = None;
@@ -308,12 +418,24 @@ impl UiState {
 
     pub fn push(&mut self, rect: Rect, act: Act) {
         let rect = self.clipped(rect);
-        self.regions.push(Region { rect, act, ctx: None, tip: None });
+        self.regions.push(Region {
+            rect,
+            act,
+            ctx: None,
+            tip: None,
+            clip: self.clip,
+        });
     }
 
     pub fn push_ctx(&mut self, rect: Rect, act: Act, ctx: Act) {
         let rect = self.clipped(rect);
-        self.regions.push(Region { rect, act, ctx: Some(ctx), tip: None });
+        self.regions.push(Region {
+            rect,
+            act,
+            ctx: Some(ctx),
+            tip: None,
+            clip: self.clip,
+        });
     }
 
     /// Attach a tooltip to the region pushed last.
@@ -323,15 +445,43 @@ impl UiState {
         }
     }
 
-    /// The tooltip to show now, if the pointer has rested long
-    /// enough on a region that has one.
+    /// The tooltip to show now: the hovered region's once the
+    /// pointer has rested on it, or the keyboard-focused
+    /// region's once focus has rested there — whichever input
+    /// moved last (see layout::tip_source). The keyboard tip
+    /// anchors at the control itself, since there is no
+    /// pointer to follow.
     pub fn active_tip(&self) -> Option<(&str, (i32, i32))> {
-        let i = self.hover?;
-        let m = self.mouse?;
-        if self.hover_since.elapsed() < TIP_DELAY {
-            return None;
+        // Only the topmost open layer answers: a tip for a
+        // control buried under the schedule editor or the
+        // prompt must not show through it.
+        let pointer = match (self.hover, self.mouse) {
+            (Some(i), Some(_))
+                if self.in_top(i) && self.regions.get(i).is_some_and(|r| r.tip.is_some()) =>
+            {
+                Some(self.hover_since.elapsed().as_millis() as u64)
+            }
+            _ => None,
+        };
+        let focused = if self.focus_visible {
+            self.focus
+                .filter(|&i| self.in_top(i))
+                .and_then(|i| self.regions.get(i))
+                .filter(|r| Some(&r.act) == self.focus_act.as_ref() && r.tip.is_some())
+        } else {
+            None
+        };
+        let keyboard = focused.map(|_| self.focus_since.elapsed().as_millis() as u64);
+        match tip_source(pointer, keyboard, TIP_DELAY.as_millis() as u64)? {
+            TipSource::Pointer => {
+                let (i, m) = (self.hover?, self.mouse?);
+                self.regions.get(i)?.tip.as_deref().map(|t| (t, m))
+            }
+            TipSource::Keyboard => {
+                let r = focused?;
+                r.tip.as_deref().map(|t| (t, (r.rect.x, r.rect.bottom())))
+            }
         }
-        self.regions.get(i)?.tip.as_deref().map(|t| (t, m))
     }
 
     pub fn set_hover(&mut self, h: Option<usize>) -> bool {
@@ -362,5 +512,281 @@ impl UiState {
     /// controls do not take clicks or keys.
     pub fn modal(&self) -> bool {
         self.prompt.is_some()
+    }
+}
+
+/// Scale a logical size the way every view does.
+pub fn sc(v: i32, s: f32) -> i32 {
+    (v as f32 * s).round() as i32
+}
+
+/// Top of a block of height `block_h` centered in a
+/// container of height `container_h`: the block is centered
+/// as one piece, so its pieces cannot round apart at
+/// 125%/175% the way separate scaled offsets did. Odd slack
+/// lands below, never above.
+pub fn block_top(container_h: i32, block_h: i32) -> i32 {
+    (container_h - block_h) / 2
+}
+
+/// A dot of diameter `d` at x `x`, vertically centered in
+/// `container` as a bounding rect. Center-plus-radius
+/// cannot express an odd diameter: at 125%/175% the old
+/// dots sat half a pixel off their container's center.
+pub fn centered_dot(container: Rect, x: i32, d: i32) -> Rect {
+    Rect::new(x, 0, d, d).center_in(container, d)
+}
+
+/// A centered overlay panel of the desired size, shrunk to
+/// the body (keeping the margin where the body allows it)
+/// and never past the body's edges: the old minimum height
+/// let a clamped panel overshoot over the status bar when
+/// the work area capped the window below the scaled
+/// minimum. Content compresses to the panel it gets.
+pub fn panel_rect(
+    body: Rect,
+    desired_w: i32,
+    desired_h: i32,
+    margin_w: i32,
+    margin_h: i32,
+) -> Rect {
+    let fit = |desired: i32, span: i32, margin: i32| {
+        if span > margin {
+            desired.min(span - margin).max(0)
+        } else {
+            span.max(0)
+        }
+    };
+    let w = fit(desired_w, body.w, margin_w);
+    let h = fit(desired_h, body.h, margin_h);
+    Rect::new(body.x + (body.w - w) / 2, body.y + (body.h - h) / 2, w, h)
+}
+
+/// The keyboard focus ring around the exact control:
+/// expanded by a scaled offset on every side, then pulled
+/// inside the client area and the region's list clip, so
+/// every border is complete and on screen — a tab's top
+/// border used to sit above the window, a half-scrolled
+/// row's ring painted over the headings, and the offset
+/// never scaled. The bound is inset one pixel because the
+/// stroke itself reaches a quarter pixel past the rect.
+pub fn ring_rect(rect: Rect, clip: Option<Rect>, client: Rect, s: f32) -> Rect {
+    let off = sc(2, s);
+    let expanded = Rect::new(
+        rect.x - off,
+        rect.y - off,
+        rect.w + off * 2,
+        rect.h + off * 2,
+    );
+    let bound = match clip {
+        Some(c) => c.intersect(client),
+        None => client,
+    };
+    let bound = Rect::new(
+        bound.x + 1,
+        bound.y + 1,
+        (bound.w - 2).max(0),
+        (bound.h - 2).max(0),
+    );
+    expanded.intersect(bound)
+}
+
+/// The scrollbar's grab strip: wider than the track for an
+/// easy grab, but its left edge never crosses into the
+/// content — the gutter starts at `list.right() - sc(14)`,
+/// which is where the Usage and Diagnostics rows end.
+pub fn scrollbar_grab(track: Rect, list: Rect, s: f32) -> Rect {
+    let left = (track.x - sc(8, s)).max(list.right() - sc(14, s));
+    let right = (track.right() + sc(8, s)).min(list.right());
+    Rect::new(left, track.y, (right - left).max(0), track.h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+    fn region(act: Act, rect: Rect) -> Region {
+        Region {
+            rect,
+            act,
+            ctx: None,
+            tip: None,
+            clip: None,
+        }
+    }
+
+    #[test]
+    fn tab_stop_and_ring_use_the_name_not_the_row() {
+        // An Apps row and its name share Act::AppDetail; the
+        // row is full-width, the name is the exact control.
+        let mut ui = UiState::new();
+        ui.regions = vec![
+            region(Act::AppDetail("a.exe".into()), Rect::new(0, 100, 900, 48)),
+            region(Act::AppDetail("a.exe".into()), Rect::new(52, 100, 200, 48)),
+            region(Act::Block("a.exe".into()), Rect::new(800, 110, 58, 28)),
+        ];
+        assert_eq!(ui.focusable(), vec![1, 2]);
+        assert_eq!(ui.region_for_act(&Act::AppDetail("a.exe".into())), Some(1));
+    }
+
+    #[test]
+    fn only_the_topmost_layer_answers() {
+        // Detail (0..2), schedule editor over it (2..4),
+        // prompt over both (4..6), status after (6).
+        let mut ui = UiState::new();
+        ui.regions = vec![
+            region(Act::Mode("a".into(), Mode::Boost), Rect::new(0, 0, 50, 30)),
+            region(Act::ScheduleEdit("a".into()), Rect::new(60, 0, 50, 30)),
+            region(Act::SchedDay(1), Rect::new(0, 40, 30, 30)),
+            region(Act::ConfirmAccept, Rect::new(40, 40, 50, 30)),
+            region(Act::ConfirmAccept, Rect::new(0, 80, 50, 30)),
+            region(Act::ConfirmCancel, Rect::new(60, 80, 50, 30)),
+            region(Act::Github, Rect::new(0, 120, 20, 20)),
+        ];
+        ui.detail = Some("a".into());
+        ui.detail_range = Some((0, 2));
+        ui.sched_edit = Some("a".into());
+        ui.sched_range = Some((2, 4));
+        // Schedule up: the buried detail buttons are not
+        // Tab stops, do not answer Enter's lookup, and a
+        // pointer over them hits nothing.
+        assert_eq!(ui.focusable(), vec![2, 3]);
+        assert_eq!(ui.region_for_act(&Act::Mode("a".into(), Mode::Boost)), None);
+        assert_eq!(ui.hit_top(10, 10), None);
+        assert_eq!(ui.hit_top(50, 50), Some(3));
+        // Prompt over both: only its buttons, and its
+        // ConfirmAccept is the prompt's, not the editor's.
+        ui.prompt = Some(Prompt::Text {
+            title: "t".into(),
+            hint: "h".into(),
+            value: String::new(),
+            act: TextAct::Budget,
+            error: None,
+        });
+        ui.prompt_range = Some((4, 6));
+        assert_eq!(ui.focusable(), vec![4, 5]);
+        assert_eq!(ui.region_for_act(&Act::ConfirmAccept), Some(4));
+        assert_eq!(ui.hit_top(50, 50), None);
+        // Prompt closed, editor still up; then detail alone;
+        // then nothing: every region answers again.
+        ui.prompt = None;
+        assert_eq!(ui.focusable(), vec![2, 3]);
+        ui.sched_edit = None;
+        assert_eq!(ui.focusable(), vec![0, 1]);
+        ui.detail = None;
+        // No overlay: everything, one stop per act (the two
+        // ConfirmAccepts dedupe to the last).
+        assert_eq!(ui.focusable(), vec![0, 1, 2, 4, 5, 6]);
+        // A layer that just opened, before its first paint,
+        // answers with nothing rather than everything.
+        ui.sched_edit = Some("a".into());
+        ui.sched_range = None;
+        assert!(ui.focusable().is_empty());
+        assert_eq!(ui.hit_top(50, 50), None);
+    }
+
+    #[test]
+    fn ring_is_scaled_complete_and_inside_its_bounds() {
+        // Exact offsets: sc(2) at 100/125/150/175/200%.
+        let offs: Vec<i32> = SCALES.iter().map(|&s| sc(2, s)).collect();
+        assert_eq!(offs, vec![2, 3, 3, 4, 4]);
+        for s in SCALES {
+            let client = Rect::new(0, 0, sc(900, s), sc(600, s));
+            // A tab: full header height, top at the window
+            // edge. The ring's top border lands inside.
+            let tab = Rect::new(sc(100, s), 0, sc(80, s), sc(56, s));
+            let ring = ring_rect(tab, None, client, s);
+            assert_eq!(ring.y, 1, "scale {s}");
+            assert_eq!(ring.x, tab.x - sc(2, s), "scale {s}");
+            assert_eq!(ring.right(), tab.right() + sc(2, s), "scale {s}");
+            assert_eq!(ring.bottom(), tab.bottom() + sc(2, s), "scale {s}");
+            // A half-scrolled row: its region is clipped to
+            // the list, and the ring stays in the list too.
+            let list = Rect::new(0, sc(136, s), client.w, sc(400, s));
+            let row = Rect::new(sc(52, s), list.y, sc(200, s), sc(24, s));
+            let ring = ring_rect(row, Some(list), client, s);
+            assert_eq!(ring.y, list.y + 1, "scale {s}");
+            assert!(ring.bottom() < list.bottom(), "scale {s}");
+            // A control at the right edge: right border in.
+            let edge = Rect::new(client.w - sc(30, s), sc(10, s), sc(30, s), sc(28, s));
+            let ring = ring_rect(edge, None, client, s);
+            assert_eq!(ring.right(), client.w - 1, "scale {s}");
+            assert!(ring.x >= 1 && ring.y >= 1, "scale {s}");
+        }
+    }
+
+    #[test]
+    fn panels_never_overshoot_the_body() {
+        for s in SCALES {
+            // Work area caps the window far below the scaled
+            // minimum: the panel is the body, not past it.
+            for body_h in [0, sc(60, s), sc(120, s), sc(200, s), sc(400, s)] {
+                let body = Rect::new(0, sc(108, s), sc(760, s), body_h);
+                let panel = panel_rect(body, sc(520, s), sc(300, s), sc(40, s), sc(20, s));
+                assert!(panel.y >= body.y, "scale {s} body_h {body_h}");
+                assert!(panel.bottom() <= body.bottom(), "scale {s} body_h {body_h}");
+                assert!(panel.x >= body.x && panel.right() <= body.right());
+            }
+            // Room to spare: desired size, dead center, odd
+            // slack to the right and below.
+            let body = Rect::new(0, 0, sc(761, s), sc(401, s));
+            let panel = panel_rect(body, sc(520, s), sc(300, s), sc(40, s), sc(20, s));
+            assert_eq!((panel.w, panel.h), (sc(520, s), sc(300, s)));
+            assert!((body.w - panel.w) - 2 * panel.x <= 1, "scale {s}");
+            assert!((body.h - panel.h) - 2 * panel.y <= 1, "scale {s}");
+        }
+    }
+
+    #[test]
+    fn scrollbar_grab_stays_in_the_gutter() {
+        for s in SCALES {
+            // Usage: rows end at inner.right(), the scrollbar
+            // list extends sc(14) past them into the gutter.
+            let rows_right = sc(700, s);
+            let list = Rect::new(0, 0, rows_right + sc(14, s), sc(400, s));
+            let track = Rect::new(
+                list.right() - sc(10, s),
+                sc(2, s),
+                sc(6, s),
+                list.h - sc(4, s),
+            );
+            let grab = scrollbar_grab(track, list, s);
+            assert_eq!(grab.x, rows_right, "scale {s}");
+            assert_eq!(grab.right(), list.right(), "scale {s}");
+            // Apps: full-width list, buttons end sc(20) from
+            // the edge; the grab never reaches them either.
+            let list = Rect::new(0, 0, sc(900, s), sc(400, s));
+            let track = Rect::new(
+                list.right() - sc(10, s),
+                sc(2, s),
+                sc(6, s),
+                list.h - sc(4, s),
+            );
+            let grab = scrollbar_grab(track, list, s);
+            assert!(grab.x >= list.right() - sc(14, s), "scale {s}");
+            assert!(grab.x > list.right() - sc(20, s), "scale {s}");
+        }
+    }
+
+    #[test]
+    fn centered_dots_and_blocks_share_the_exact_center() {
+        for s in SCALES {
+            // Status dot: container sc(30), dot sc(6).
+            let r = Rect::new(0, 0, sc(900, s), sc(30, s));
+            let d = centered_dot(r, sc(20, s), sc(6, s));
+            assert!((2 * d.y + d.h - r.h).abs() <= 1, "scale {s}");
+            // Banner dot in the two-line banner: inner height
+            // sc(64) - sc(12), dot sc(6).
+            let inner = Rect::new(0, 0, sc(800, s), sc(64, s) - sc(12, s));
+            let d = centered_dot(inner, sc(11, s), sc(6, s));
+            assert!((2 * d.y + d.h - inner.h).abs() <= 1, "scale {s}");
+            // A block centered as one piece: margins differ
+            // by at most the odd pixel, below.
+            let top = block_top(sc(64, s), sc(44, s));
+            let below = sc(64, s) - top - sc(44, s);
+            assert!(below >= top && below - top <= 1, "scale {s}");
+        }
     }
 }

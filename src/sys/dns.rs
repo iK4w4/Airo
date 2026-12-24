@@ -28,6 +28,12 @@ pub struct Names {
     any: Mutex<HashMap<String, (String, Instant)>>,
     session: Mutex<Option<CONTROLTRACE_HANDLE>>,
     stopped: std::sync::atomic::AtomicBool,
+    /// The consumer is draining events right now.
+    running: std::sync::atomic::AtomicBool,
+    /// Why names are off, when they are: the step that failed
+    /// and its Windows code. Diagnostics report this instead
+    /// of claiming "running" over bare addresses.
+    failure: Mutex<Option<(&'static str, u32)>>,
     /// pid -> (path, create time, checked at). A DNS event used
     /// to open the process twice and query its path on every
     /// single lookup; the same pid asks again and again.
@@ -43,6 +49,8 @@ impl Names {
             any: Mutex::new(HashMap::new()),
             session: Mutex::new(None),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            running: std::sync::atomic::AtomicBool::new(false),
+            failure: Mutex::new(None),
             paths: Mutex::new(HashMap::new()),
         })
     }
@@ -50,9 +58,90 @@ impl Names {
     /// The name this app asked for at this address; failing
     /// that, the name any app most recently asked for there.
     pub fn lookup(&self, path: &str, ip: &str) -> Option<String> {
-        let fresh = |(d, t): &(String, Instant)| if t.elapsed() < TTL { Some(d.clone()) } else { None };
-        let own = lock(&self.map).get(&(path.to_lowercase(), ip.to_string())).and_then(fresh);
+        let fresh = |(d, t): &(String, Instant)| {
+            if t.elapsed() < TTL {
+                Some(d.clone())
+            } else {
+                None
+            }
+        };
+        let own = lock(&self.map)
+            .get(&(path.to_lowercase(), ip.to_string()))
+            .and_then(fresh);
         own.or_else(|| lock(&self.any).get(ip).and_then(fresh))
+    }
+
+    /// Cumulative (events, real-time buffers) this session
+    /// dropped; None when there is no session or the query
+    /// fails, so a failed read is never mistaken for a
+    /// clean one. Dropped lookups are names that never
+    /// arrive, leaving bare addresses behind.
+    fn dropped(&self) -> Option<(u32, u32)> {
+        self.reading().map(|r| (r.events_lost, r.buffers_lost))
+    }
+
+    /// Cumulative loss counters plus pool allocated/free
+    /// buffers for this session; None when there is no
+    /// session or the query fails, so a failed read is
+    /// never mistaken for a clean one.
+    pub fn reading(&self) -> Option<crate::core::loss::Reading> {
+        let s = lock(&self.session);
+        let handle = (*s)?;
+        let mut props = PropsBuf::new();
+        let rc = unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let p = unsafe { &*props.ptr() };
+        Some(crate::core::loss::Reading {
+            events_lost: p.EventsLost,
+            buffers_lost: p.RealTimeBuffersLost,
+            allocated: p.NumberOfBuffers,
+            free: p.FreeBuffers,
+            ceiling: p.MaximumBuffers,
+        })
+    }
+
+    /// Raise the session's buffer-pool ceiling after loss,
+    /// the same live update the traffic session uses:
+    /// MaximumBuffers is updatable while running, and
+    /// buffers are only allocated as they fill. False when
+    /// there is no session or the update is refused.
+    pub fn grow_pool(&self, max_buffers: u32) -> bool {
+        let s = lock(&self.session);
+        let Some(handle) = *s else { return false };
+        let mut props = PropsBuf::for_update(max_buffers);
+        let rc = unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_UPDATE,
+            )
+        };
+        rc == 0
+    }
+
+    /// The diagnostics line for this session's real state.
+    pub fn status(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::core::diag::names_line(
+            self.running.load(Relaxed),
+            self.stopped.load(Relaxed),
+            *lock(&self.failure),
+            self.dropped(),
+        )
+    }
+
+    fn fail(&self, step: &'static str, code: u32) {
+        *lock(&self.failure) = Some((step, code));
     }
 }
 
@@ -71,7 +160,7 @@ impl PropsBuf {
             (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
             (*p).BufferSize = 64;
             (*p).MinimumBuffers = 2;
-            (*p).MaximumBuffers = 16;
+            (*p).MaximumBuffers = crate::core::loss::NAMES_START_BUFFERS;
             (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
             (*p).FlushTimer = 1;
             (*p).LoggerNameOffset = struct_size as u32;
@@ -79,6 +168,22 @@ impl PropsBuf {
             for (i, ch) in name.iter().enumerate() {
                 std::ptr::write_unaligned(dst.add(i), *ch);
             }
+        }
+        buf
+    }
+    /// Minimal properties for EVENT_TRACE_CONTROL_UPDATE:
+    /// MaximumBuffers is the change; FlushTimer 0 means
+    /// "leave it", but LogFileMode must name real-time
+    /// mode or the update turns delivery off.
+    fn for_update(max_buffers: u32) -> Self {
+        let mut buf = PropsBuf::new();
+        unsafe {
+            let p = buf.0.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*p).BufferSize = 0;
+            (*p).MinimumBuffers = 0;
+            (*p).MaximumBuffers = max_buffers;
+            (*p).LogFileMode = crate::core::loss::UPDATE_LOG_FILE_MODE;
+            (*p).FlushTimer = 0;
         }
         buf
     }
@@ -104,11 +209,21 @@ unsafe fn prop(rec: *const EVENT_RECORD, name: &str) -> Option<String> {
             return None;
         }
         let mut buf = vec![0u8; size as usize];
-        if TdhGetProperty(rec, 0, std::ptr::null_mut(), 1, &desc, size, buf.as_mut_ptr()) != 0 {
+        if TdhGetProperty(
+            rec,
+            0,
+            std::ptr::null_mut(),
+            1,
+            &desc,
+            size,
+            buf.as_mut_ptr(),
+        ) != 0
+        {
             return None;
         }
         let units: Vec<u16> = buf
-            .as_chunks::<2>().0
+            .as_chunks::<2>()
+            .0
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .take_while(|&u| u != 0)
@@ -147,7 +262,10 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             None => return,
         };
         let now = Instant::now();
-        let ips: Vec<String> = results.split(';').filter_map(crate::core::fmt::dns_answer_ip).collect();
+        let ips: Vec<String> = results
+            .split(';')
+            .filter_map(crate::core::fmt::dns_answer_ip)
+            .collect();
         if ips.is_empty() {
             return;
         }
@@ -190,8 +308,14 @@ fn cached_path(shared: &Names, pid: u32) -> Option<String> {
             return Some(p);
         }
     }
-    let created = super::proc::create_time(pid)?;
-    let path = query_path_lower(pid)?;
+    // Create time and path from ONE handle: reading them
+    // through two opens pairs the dead app's create time
+    // with the recycled pid's new path, so this lookup's
+    // host names land on the wrong app (and the cache then
+    // holds that mismatched pair). The shared identity read
+    // also grows its path buffer, where the old fixed
+    // 1024-char query dropped long-path apps entirely.
+    let id = super::proc::identity_of(pid)?;
     let mut m = lock(&shared.paths);
     if m.len() > 2048 {
         m.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(30));
@@ -199,81 +323,195 @@ fn cached_path(shared: &Names, pid: u32) -> Option<String> {
             m.clear();
         }
     }
-    m.insert(pid, (path.clone(), created, Instant::now()));
-    Some(path)
+    m.insert(pid, (id.path.clone(), id.created, Instant::now()));
+    Some(id.path)
 }
 
-fn query_path_lower(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::*;
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return None;
+/// Start one names session: trace session plus provider.
+/// Err carries the step and code diagnostics report. The
+/// session handle is published only once the provider is
+/// live, so readings never query a half-started session.
+fn start_session(shared: &Names) -> Result<(), (&'static str, u32)> {
+    let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
+    let mut props = PropsBuf::new();
+    let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+    let mut rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
+    if rc == 183 {
+        let mut sp = PropsBuf::new();
+        unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                name.as_ptr(),
+                sp.ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            );
         }
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
-        CloseHandle(h);
-        if ok == 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..n as usize]).to_lowercase())
+        rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
+    }
+    if rc != 0 {
+        return Err(("session start", rc));
+    }
+    let rc2 = unsafe {
+        EnableTraceEx2(
+            handle,
+            &DNS_GUID,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            5,
+            u64::MAX,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if rc2 != 0 {
+        let mut sp = PropsBuf::new();
+        unsafe { ControlTraceW(handle, std::ptr::null(), sp.ptr(), EVENT_TRACE_CONTROL_STOP) };
+        return Err(("provider enable", rc2));
+    }
+    *lock(&shared.session) = Some(handle);
+    Ok(())
+}
+
+/// Stop the live session, if any, without marking names
+/// stopped: the consumer thread uses this between a death
+/// and its restart, where `stopped` must stay false or the
+/// restart would read as Airo's own shutdown. (Same shape
+/// as the traffic session in sys::etw.)
+fn stop_session(shared: &Names) {
+    if let Some(handle) = lock(&shared.session).take() {
+        let mut props = PropsBuf::new();
+        unsafe {
+            ControlTraceW(
+                handle,
+                std::ptr::null(),
+                props.ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
     }
 }
 
+/// Open the consumer on the live session and process until
+/// it ends. Returns the processing call's code, or the open
+/// failure's code when no consumer ever opened.
+fn consume(shared: &Names) -> u32 {
+    let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
+    logfile.LoggerName = name.as_ptr() as *mut u16;
+    logfile.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
+        ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+    };
+    logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 {
+        EventRecordCallback: Some(on_event),
+    };
+    let trace = unsafe { OpenTraceW(&mut logfile) };
+    if trace.Value == u64::MAX {
+        // Same rule as the traffic session: no consumer,
+        // no lingering session. The caller stops it.
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        shared.fail("consumer open", code);
+        return code;
+    }
+    shared
+        .running
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // Live again: only now does an earlier failure come down.
+    *lock(&shared.failure) = None;
+    let rc = unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };
+    shared
+        .running
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    unsafe { CloseTrace(trace) };
+    rc
+}
+
+/// Start the names session and its consumer thread. The
+/// thread owns the session for the rest of the run,
+/// restarting it after the shared backoff whenever the
+/// consumer ends unasked or a start fails — the same
+/// recovery the traffic session already gets. This used to
+/// be one-shot: a consumer that died (or a start that
+/// failed) left bare addresses until Airo relaunched. Only
+/// Airo's own stop ends the thread.
 pub fn start(shared: Arc<Names>) {
     let _ = SHARED.set(shared.clone());
     std::thread::spawn(move || {
-        let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
-        let mut props = PropsBuf::new();
-        let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
-        let mut rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
-        if rc == 183 {
-            let mut sp = PropsBuf::new();
-            unsafe {
-                ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, name.as_ptr(), sp.ptr(), EVENT_TRACE_CONTROL_STOP);
+        let mut backoff = crate::core::policy::RestartBackoff::new();
+        // Ok: a session is live, consume it. Err: nothing is
+        // live; wait, then start one. `ran` is how long the
+        // last consumer ran, which sizes the wait.
+        let mut pending = start_session(&shared);
+        if let Err((step, code)) = pending {
+            shared.fail(step, code);
+        }
+        if pending.is_ok() && shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            stop_session(&shared);
+            return;
+        }
+        let mut ran = 0u64;
+        loop {
+            match pending {
+                Ok(()) => {
+                    let started = Instant::now();
+                    let rc = consume(&shared);
+                    ran = started.elapsed().as_secs();
+                    // The consumer ends when the session stops;
+                    // anything else means names died while Airo
+                    // kept running. Stop the session too (left
+                    // running undrained it takes kernel buffers
+                    // and discards every one), then restart
+                    // instead of staying dead.
+                    match crate::core::loss::consumer_step(
+                        shared.stopped.load(std::sync::atomic::Ordering::Relaxed),
+                        rc,
+                    ) {
+                        crate::core::loss::ConsumerStep::Exit => return,
+                        crate::core::loss::ConsumerStep::Restart => {
+                            if lock(&shared.failure).is_none() {
+                                shared.fail("consumer", rc);
+                            }
+                            stop_session(&shared);
+                            pending = Err(("consumer", rc));
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Sleep the backoff in short slices so
+                    // quitting never waits on a restart.
+                    let mut left = backoff.wait_after(ran) * 10;
+                    while left > 0 && !shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        left -= 1;
+                    }
+                    if shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    match start_session(&shared) {
+                        Ok(()) => {
+                            // A stop that landed while the
+                            // session was starting must not
+                            // leave it running unconsumed.
+                            if shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                                stop_session(&shared);
+                                return;
+                            }
+                            pending = Ok(());
+                        }
+                        Err((step, code)) => {
+                            shared.fail(step, code);
+                            ran = 0;
+                            pending = Err((step, code));
+                        }
+                    }
+                }
             }
-            rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
         }
-        if rc != 0 {
-            return; // names off; connections keep bare addresses
-        }
-        let rc2 = unsafe {
-            EnableTraceEx2(handle, &DNS_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5, u64::MAX, 0, 0, std::ptr::null())
-        };
-        if rc2 != 0 {
-            let mut sp = PropsBuf::new();
-            unsafe { ControlTraceW(handle, std::ptr::null(), sp.ptr(), EVENT_TRACE_CONTROL_STOP) };
-            return;
-        }
-        *lock(&shared.session) = Some(handle);
-        if shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
-            stop(&shared);
-            return;
-        }
-        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
-        logfile.LoggerName = name.as_ptr() as *mut u16;
-        logfile.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
-            ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
-        };
-        logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 { EventRecordCallback: Some(on_event) };
-        let trace = unsafe { OpenTraceW(&mut logfile) };
-        if trace.Value == u64::MAX {
-            // Same rule as the traffic session: no consumer,
-            // no lingering session.
-            stop(&shared);
-            return;
-        }
-        unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) };
-        unsafe { CloseTrace(trace) };
     });
 }
 
 pub fn stop(shared: &Names) {
-    shared.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(handle) = lock(&shared.session).take() {
-        let mut props = PropsBuf::new();
-        unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP) };
-    }
+    shared
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    stop_session(shared);
 }

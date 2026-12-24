@@ -10,7 +10,7 @@ use crate::model::{Grade, LatencySnap, Snapshot};
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{block_top, Act, UiState};
 use super::super::theme;
 
 fn grade_color(g: Grade) -> COLORREF {
@@ -25,9 +25,13 @@ fn grade_color(g: Grade) -> COLORREF {
 fn verdict(l: &LatencySnap) -> &'static str {
     let lossy = l.loss_pct >= 2.0;
     match l.grade {
-        _ if lossy && l.loss_pct >= 5.0 => "Packets are being lost \u{2014} expect drops and stutter",
+        _ if lossy && l.loss_pct >= 5.0 => {
+            "Packets are being lost \u{2014} expect drops and stutter"
+        }
         Grade::APlus | Grade::A if !lossy => "Great for gaming, calls and streaming",
-        Grade::APlus | Grade::A | Grade::B => "Fine for calls and streaming, a little slow for competitive games",
+        Grade::APlus | Grade::A | Grade::B => {
+            "Fine for calls and streaming, a little slow for competitive games"
+        }
         Grade::C => "Busy line \u{2014} streaming is fine, calls and games will lag",
         _ => "Very busy line \u{2014} everything interactive will lag",
     }
@@ -40,7 +44,12 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let gap = sc(12);
     let l = &snap.latency;
     let alive = l.probe_alive;
-    let inner = Rect::new(body.x + pad, body.y + pad, body.w - pad * 2, body.h - pad * 2);
+    let inner = Rect::new(
+        body.x + pad,
+        body.y + pad,
+        body.w - pad * 2,
+        body.h - pad * 2,
+    );
     if inner.w <= 0 || inner.h <= 0 {
         return;
     }
@@ -50,24 +59,54 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let hero = Rect::new(inner.x, inner.y, inner.w, hero_h);
     p.round(hero, sc(10), theme::SURFACE, Some(theme::BORDER));
     let hx = hero.x + sc(22);
-    p.text(Rect::new(hx, hero.y + sc(14), sc(200), sc(18)), "PING NOW", p.fonts.small, theme::FAINT);
-    let now = if alive { fmt::ms(l.now_ms as f64) } else { "\u{2014}".into() };
+    let (label_y, num_y, badge_y, unit_y) = layout::hero_tops(hero_h, s);
+    p.text(
+        Rect::new(hx, hero.y + label_y, sc(200), sc(18)),
+        "PING NOW",
+        p.fonts.small,
+        theme::FAINT,
+    );
+    let now = if alive {
+        fmt::ms(l.now_ms as f64)
+    } else {
+        "\u{2014}".into()
+    };
     let nw = p.text_width(&now, p.fonts.hero);
-    let num_r = Rect::new(hx, hero.y + sc(30), nw + sc(4), sc(56));
+    let num_r = Rect::new(hx, hero.y + num_y, nw + sc(4), sc(56));
     p.text(num_r, &now, p.fonts.hero, theme::TEXT);
     if alive {
-        p.text(Rect::new(num_r.right() + sc(4), hero.y + sc(52), sc(40), sc(24)), "ms", p.fonts.text, theme::MUTED);
+        p.text(
+            Rect::new(num_r.right() + sc(4), hero.y + unit_y, sc(40), sc(24)),
+            "ms",
+            p.fonts.text,
+            theme::MUTED,
+        );
         // Grade badge.
         let gc = grade_color(l.grade);
-        let br = Rect::new(num_r.right() + sc(44), hero.y + sc(44), sc(42), sc(28));
+        let br = Rect::new(num_r.right() + sc(44), hero.y + badge_y, sc(42), sc(28));
         p.round(br, sc(7), theme::SURFACE_HI, Some(gc));
         p.text_center(br, l.grade.label(), p.fonts.title, gc);
         let vx = br.right() + sc(14);
         let vw = (hero.right() - sc(22) - vx).max(0);
-        p.text(Rect::new(vx, br.y, vw, br.h), verdict(l), p.fonts.text, theme::MUTED);
+        p.text(
+            Rect::new(vx, br.y, vw, br.h),
+            verdict(l),
+            p.fonts.text,
+            theme::MUTED,
+        );
     } else {
         let vx = num_r.right() + sc(16);
-        p.text(Rect::new(vx, hero.y + sc(44), (hero.right() - sc(22) - vx).max(0), sc(28)), "Waiting for replies from the test servers\u{2026}", p.fonts.text, theme::WARN);
+        p.text(
+            Rect::new(
+                vx,
+                hero.y + badge_y,
+                (hero.right() - sc(22) - vx).max(0),
+                sc(28),
+            ),
+            "Waiting for replies from the test servers\u{2026}",
+            p.fonts.text,
+            theme::WARN,
+        );
     }
 
     // Stats row: five equal tiles.
@@ -75,22 +114,103 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let th = sc(64);
     let dash = || "\u{2014}".to_string();
     let stats: [(&str, String, &str, COLORREF); 5] = [
-        ("IDLE", if l.idle_ms > 0.0 { fmt::ms(l.idle_ms as f64) } else { dash() }, "ms", theme::TEXT),
-        ("ADDED BY LOAD", if alive { fmt::ms(l.extra_ms as f64) } else { dash() }, "ms", if alive { grade_color(l.grade) } else { theme::TEXT }),
-        ("JITTER", if alive { fmt::ms(l.jitter_ms as f64) } else { dash() }, "ms", theme::TEXT),
-        ("LOSS", if alive { format!("{:.1}", l.loss_pct) } else { dash() }, "%", if alive && l.loss_pct >= 2.0 { theme::BAD } else { theme::TEXT }),
-        ("ROUTER", l.gateway_ms.map(|g| fmt::ms(g as f64)).unwrap_or_else(dash), "ms", theme::TEXT),
+        (
+            fmt::LATENCY_TILES[0].0,
+            if l.idle_ms > 0.0 {
+                fmt::ms(l.idle_ms as f64)
+            } else {
+                dash()
+            },
+            "ms",
+            theme::TEXT,
+        ),
+        (
+            fmt::LATENCY_TILES[1].0,
+            if alive {
+                fmt::ms(l.extra_ms as f64)
+            } else {
+                dash()
+            },
+            "ms",
+            if alive {
+                grade_color(l.grade)
+            } else {
+                theme::TEXT
+            },
+        ),
+        (
+            fmt::LATENCY_TILES[2].0,
+            if alive {
+                fmt::ms(l.jitter_ms as f64)
+            } else {
+                dash()
+            },
+            "ms",
+            theme::TEXT,
+        ),
+        (
+            fmt::LATENCY_TILES[3].0,
+            if alive {
+                format!("{:.1}", l.loss_pct)
+            } else {
+                dash()
+            },
+            "%",
+            if alive && l.loss_pct >= 2.0 {
+                theme::BAD
+            } else {
+                theme::TEXT
+            },
+        ),
+        (
+            fmt::LATENCY_TILES[4].0,
+            l.gateway_ms.map(|g| fmt::ms(g as f64)).unwrap_or_else(dash),
+            "ms",
+            theme::TEXT,
+        ),
     ];
     let n = stats.len() as i32;
-    let tw = (inner.w - gap * (n - 1)) / n;
     for (i, (label, value, unit, color)) in stats.iter().enumerate() {
-        let r = if i as i32 == n - 1 { Rect::new(inner.x + i as i32 * (tw + gap), ty, inner.right() - (inner.x + i as i32 * (tw + gap)), th) } else { Rect::new(inner.x + i as i32 * (tw + gap), ty, tw, th) };
+        // Equal tiles: the leftover pixels spread one per
+        // tile instead of all landing on the last one.
+        let (tx, tw) = layout::bar_slot(inner, n, i as i32, gap, 0);
+        let r = Rect::new(tx, ty, tw, th);
         p.round(r, sc(10), theme::SURFACE, Some(theme::BORDER));
-        p.text(Rect::new(r.x + sc(14), r.y + sc(10), r.w - sc(20), sc(16)), label, p.fonts.small, theme::FAINT);
+        // Hovering a tile explains it in plain words; the
+        // region takes no clicks and no Tab stop.
+        ui.push(r, Act::None);
+        ui.tip(fmt::LATENCY_TILES[i].1);
+        // Label and value centered as one block (16 + 2 gap
+        // + 26) in the 64px tile: separate scaled offsets
+        // sat the block a pixel low at 125%/175%. The label
+        // keeps sc(14) on both sides, not sc(6) at right.
+        let label_y = block_top(th, sc(16) + sc(2) + sc(26));
+        let value_y = label_y + sc(16) + sc(2);
+        p.text(
+            Rect::new(r.x + sc(14), r.y + label_y, r.w - sc(28), sc(16)),
+            label,
+            p.fonts.small,
+            theme::FAINT,
+        );
         let vw = p.text_width(value, p.fonts.num_big);
-        p.text(Rect::new(r.x + sc(14), r.y + sc(28), vw + 2, sc(26)), value, p.fonts.num_big, *color);
+        p.text(
+            Rect::new(r.x + sc(14), r.y + value_y, vw + 2, sc(26)),
+            value,
+            p.fonts.num_big,
+            *color,
+        );
         if value != "\u{2014}" {
-            p.text(Rect::new(r.x + sc(14) + vw + sc(4), r.y + sc(32), sc(30), sc(22)), unit, p.fonts.small, theme::MUTED);
+            p.text(
+                Rect::new(
+                    r.x + sc(14) + vw + sc(4),
+                    r.y + value_y + sc(4),
+                    sc(30),
+                    sc(22),
+                ),
+                unit,
+                p.fonts.small,
+                theme::MUTED,
+            );
         }
     }
 
@@ -107,11 +227,24 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         } else if !snap.focus {
             "Works while Focus is on: trims background traffic when it raises your ping".to_string()
         } else if l.guard_mult < 0.995 {
-            format!("Protecting ping \u{2014} background trimmed to {}%", (l.guard_mult * 100.0).round() as i32)
+            format!(
+                "Protecting ping \u{2014} background trimmed to {}%",
+                (l.guard_mult * 100.0).round() as i32
+            )
         } else {
             "Watching \u{2014} the line is clean".to_string()
         };
-        p.text(Rect::new(gr.right() + sc(16), by, (inner.right() - gr.right() - sc(16)).max(0), bottom_h), &status, p.fonts.small, theme::MUTED);
+        p.text(
+            Rect::new(
+                gr.right() + sc(16),
+                by,
+                (inner.right() - gr.right() - sc(16)).max(0),
+                bottom_h,
+            ),
+            &status,
+            p.fonts.small,
+            theme::MUTED,
+        );
     }
 
     // Graph card fills what is left.
@@ -120,14 +253,38 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     if gh >= sc(90) {
         let gr = Rect::new(inner.x, gy, inner.w, gh);
         p.round(gr, sc(10), theme::SURFACE, Some(theme::BORDER));
-        p.text(Rect::new(gr.x + sc(16), gr.y + sc(10), sc(240), sc(18)), "LAST 2 MINUTES", p.fonts.small, theme::FAINT);
-        // Legend, right.
+        p.text(
+            Rect::new(gr.x + sc(16), gr.y + sc(10), sc(240), sc(18)),
+            "LAST 2 MINUTES",
+            p.fonts.small,
+            theme::FAINT,
+        );
+        // Legend, right. Each swatch centers on its label's
+        // rect: a fixed sc(17) top sat it 1.5px high at
+        // 125%/175%, where the label box rounds the other way.
         let lx = gr.right() - sc(16) - sc(190);
-        p.round(Rect::new(lx, gr.y + sc(17), sc(10), sc(3)), 1, theme::MUTED, None);
-        p.text(Rect::new(lx + sc(16), gr.y + sc(10), sc(60), sc(18)), "Idle", p.fonts.small, theme::FAINT);
-        p.round(Rect::new(lx + sc(64), gr.y + sc(17), sc(10), sc(3)), 1, theme::ACCENT, None);
-        p.text(Rect::new(lx + sc(80), gr.y + sc(10), sc(110), sc(18)), "Under load", p.fonts.small, theme::FAINT);
-        let plot = Rect::new(gr.x + sc(16), gr.y + sc(36), gr.w - sc(32), gr.h - sc(36) - sc(14));
+        let legend_label = Rect::new(lx + sc(16), gr.y + sc(10), sc(60), sc(18));
+        p.round(
+            Rect::new(lx, 0, sc(10), sc(3)).center_in(legend_label, sc(3)),
+            1,
+            theme::MUTED,
+            None,
+        );
+        p.text(legend_label, "Idle", p.fonts.small, theme::FAINT);
+        let legend_label = Rect::new(lx + sc(80), gr.y + sc(10), sc(110), sc(18));
+        p.round(
+            Rect::new(lx + sc(64), 0, sc(10), sc(3)).center_in(legend_label, sc(3)),
+            1,
+            theme::ACCENT,
+            None,
+        );
+        p.text(legend_label, "Under load", p.fonts.small, theme::FAINT);
+        let plot = Rect::new(
+            gr.x + sc(16),
+            gr.y + sc(36),
+            gr.w - sc(32),
+            gr.h - sc(36) - sc(14),
+        );
         graph(p, l, plot);
     }
 }
@@ -137,15 +294,32 @@ fn graph(p: &Paint, l: &LatencySnap, r: Rect) {
         return;
     }
     // A tidy scale: the next step above the highest sample.
-    let peak = l.ring.iter().filter_map(|(v, _)| *v).fold(0.0f32, f32::max).max(l.idle_ms * 1.5);
-    let steps = [20.0, 40.0, 60.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0, 2000.0];
+    let peak = l
+        .ring
+        .iter()
+        .filter_map(|(_, v, _)| *v)
+        .fold(0.0f32, f32::max)
+        .max(l.idle_ms * 1.5);
+    let steps = [
+        20.0, 40.0, 60.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0, 2000.0,
+    ];
     let max_ms = steps.iter().copied().find(|&s| s >= peak).unwrap_or(2000.0);
     let y = |ms: f32| r.bottom() - ((ms / max_ms).clamp(0.0, 1.0) * r.h as f32) as i32;
     let lw = p.fonts.s(54);
     for f in [1.0f32, 0.5] {
         let gy = y(max_ms * f);
         p.line(r.x, gy, r.right() - lw, gy, theme::BORDER);
-        p.text_right(Rect::new(r.right() - lw + p.fonts.s(4), gy - p.fonts.s(8), lw - p.fonts.s(4), p.fonts.s(16)), &format!("{:.0} ms", max_ms * f), p.fonts.small, theme::FAINT);
+        p.text_right(
+            Rect::new(
+                r.right() - lw + p.fonts.s(4),
+                gy - p.fonts.s(8),
+                lw - p.fonts.s(4),
+                p.fonts.s(16),
+            ),
+            &format!("{:.0} ms", max_ms * f),
+            p.fonts.small,
+            theme::FAINT,
+        );
     }
     p.line(r.x, r.bottom(), r.right() - lw, r.bottom(), theme::BORDER);
     let plot_w = r.w - lw;
@@ -156,25 +330,37 @@ fn graph(p: &Paint, l: &LatencySnap, r: Rect) {
     if l.ring.is_empty() {
         return;
     }
-    // Fixed time axis: newest sample at the right edge, so the
-    // graph scrolls instead of stretching as history fills.
-    let cap = crate::model::LATENCY_RING;
-    let step = plot_w as f32 / (cap - 1) as f32;
-    let start = cap.saturating_sub(l.ring.len());
+    // Fixed time axis: newest sample at the right edge, each
+    // sample placed by its real age, so the graph scrolls
+    // instead of stretching when probes time out and the
+    // cycle slows from about half a second to 1.4 s.
+    let newest = l.ring.last().map(|(at, _, _)| *at).unwrap_or(0.0);
     // Segments break at timeouts and where load starts or stops,
     // so a line never bridges a gap or changes color mid-run.
     let mut seg: Vec<(i32, i32)> = Vec::new();
     let mut seg_loaded = false;
     let flush = |seg: &mut Vec<(i32, i32)>, loaded: bool| {
         if seg.len() >= 2 {
-            p.polyline_aa(seg, if loaded { theme::ACCENT } else { theme::MUTED }, if loaded { 2.0 } else { 1.5 });
+            p.polyline_aa(
+                seg,
+                if loaded { theme::ACCENT } else { theme::MUTED },
+                if loaded { 2.0 } else { 1.5 },
+            );
         } else if seg.len() == 1 {
-            p.dot(seg[0].0, seg[0].1, 1, if loaded { theme::ACCENT } else { theme::MUTED });
+            p.dot(
+                seg[0].0,
+                seg[0].1,
+                1,
+                if loaded { theme::ACCENT } else { theme::MUTED },
+            );
         }
         seg.clear();
     };
-    for (i, (v, loaded)) in l.ring.iter().enumerate() {
-        let x = r.x + ((start + i) as f32 * step) as i32;
+    for (at, v, loaded) in l.ring.iter() {
+        let Some(frac) = crate::core::rate::latency_x_frac(*at, newest) else {
+            continue;
+        };
+        let x = r.x + (frac * (plot_w - 1).max(0) as f64) as i32;
         match v {
             Some(ms) => {
                 if *loaded != seg_loaded && !seg.is_empty() {
@@ -193,4 +379,44 @@ fn graph(p: &Paint, l: &LatencySnap, r: Rect) {
         }
     }
     flush(&mut seg, seg_loaded);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::state::{block_top, sc};
+    use crate::core::layout::Rect;
+
+    #[test]
+    fn stat_tile_block_and_legend_swatch_are_dead_center() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // Tile sc(64), block sc(16)+sc(2)+sc(26): doubled
+            // centers agree within the odd pixel (was a full
+            // pixel low at 125%/175%).
+            let th = sc(64, s);
+            let label_y = block_top(th, sc(16, s) + sc(2, s) + sc(26, s));
+            let value_y = label_y + sc(16, s) + sc(2, s);
+            let block_center2 = label_y + value_y + sc(26, s);
+            assert!((block_center2 - th).abs() <= 1, "scale {s}");
+            assert!(th - (value_y + sc(26, s)) >= label_y, "scale {s}");
+            // Legend swatch sc(3) centered in the label rect
+            // (top sc(10), height sc(18)): was 1.5px high at
+            // 125%/175% from a fixed sc(17) top.
+            let label = Rect::new(0, sc(10, s), sc(60, s), sc(18, s));
+            let swatch = Rect::new(0, 0, sc(10, s), sc(3, s)).center_in(label, sc(3, s));
+            let swatch_center2 = 2 * swatch.y + swatch.h;
+            let label_center2 = 2 * label.y + label.h;
+            assert!((swatch_center2 - label_center2).abs() <= 1, "scale {s}");
+        }
+        // Exact tops: tile unchanged at 100%, a pixel up at
+        // 125%/175%; swatch unchanged at 100%.
+        assert_eq!(block_top(sc(64, 1.0), sc(44, 1.0)), 10);
+        assert_eq!(
+            block_top(sc(64, 1.25), sc(16, 1.25) + sc(2, 1.25) + sc(26, 1.25)),
+            12
+        );
+        assert_eq!(
+            block_top(sc(64, 1.75), sc(16, 1.75) + sc(2, 1.75) + sc(26, 1.75)),
+            17
+        );
+    }
 }

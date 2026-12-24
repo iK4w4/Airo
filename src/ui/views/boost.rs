@@ -45,16 +45,44 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let idx = ui.next();
         let hov = ui.hovered(idx);
         let on = row.phase == TweakPhase::On;
-        p.round(rr, sc(10), if hov { theme::SURFACE_HI } else { theme::SURFACE }, Some(if on { theme::ACCENT } else { theme::BORDER }));
+        p.round(
+            rr,
+            sc(10),
+            if hov {
+                theme::SURFACE_HI
+            } else {
+                theme::SURFACE
+            },
+            Some(if on { theme::ACCENT } else { theme::BORDER }),
+        );
 
         let sw = sc(36);
-        let sr = Rect::new(rr.right() - sc(18) - sw, rr.y + (rh - sc(20)) / 2, sw, sc(20));
+        let sr = Rect::new(
+            rr.right() - sc(18) - sw,
+            rr.y + (rh - sc(20)) / 2,
+            sw,
+            sc(20),
+        );
 
         let (detail, color) = match row.phase {
             TweakPhase::Off => (String::new(), theme::MUTED),
-            TweakPhase::On => (if row.detail.is_empty() { id.on_word().to_string() } else { row.detail.clone() }, theme::GOOD),
+            TweakPhase::On => (
+                if row.detail.is_empty() {
+                    id.on_word().to_string()
+                } else {
+                    row.detail.clone()
+                },
+                theme::GOOD,
+            ),
             TweakPhase::Working => ("Applying\u{2026}".to_string(), theme::WARN),
-            TweakPhase::Failed => (if row.detail.is_empty() { "Failed".to_string() } else { format!("Failed: {}", row.detail) }, theme::BAD),
+            TweakPhase::Failed => (
+                if row.detail.is_empty() {
+                    "Failed".to_string()
+                } else {
+                    format!("Failed: {}", row.detail)
+                },
+                theme::BAD,
+            ),
         };
         // The status is free text (a failure reason can be long):
         // give it the width it measures, keeping a floor for the
@@ -62,13 +90,43 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let room = (sr.x - sc(16) - (rr.x + sc(18)) - sc(240)).max(sc(120));
         let detail_w = (p.text_width(&detail, p.fonts.small) + sc(4)).min(room);
         let text_w = (sr.x - sc(16) - detail_w - (rr.x + sc(18))).max(sc(80));
-        p.text(Rect::new(rr.x + sc(18), rr.y + sc(12), text_w, sc(20)), id.label(), p.fonts.strong, theme::TEXT);
-        p.text(Rect::new(rr.x + sc(18), rr.y + sc(34), text_w, sc(18)), id.hint(), p.fonts.small, theme::FAINT);
-        p.text_right(Rect::new(sr.x - sc(16) - detail_w, rr.y, detail_w, rh), &detail, p.fonts.small, color);
+        // Title and hint center as one block, the same rule
+        // as the switch: separate scaled offsets drifted a
+        // pixel apart from it at 125%/175%.
+        let (title_y, hint_y) = layout::boost_text_tops(rh, s);
+        p.text(
+            Rect::new(rr.x + sc(18), rr.y + title_y, text_w, sc(20)),
+            id.label(),
+            p.fonts.strong,
+            theme::TEXT,
+        );
+        p.text(
+            Rect::new(rr.x + sc(18), rr.y + hint_y, text_w, sc(18)),
+            id.hint(),
+            p.fonts.small,
+            theme::FAINT,
+        );
+        p.text_right(
+            Rect::new(sr.x - sc(16) - detail_w, rr.y, detail_w, rh),
+            &detail,
+            p.fonts.small,
+            color,
+        );
         if row.phase == TweakPhase::Working {
-            // Three dots in place of the switch while Windows works.
+            // Three dots in place of the switch while Windows
+            // works, centered as one block in the switch rect:
+            // fixed centers left margins 7/6 at 125% and 10/9
+            // at 175%, half a pixel high. Odd slack lands
+            // right and below, like every other centering.
+            let d = sc(4);
+            let pitch = sc(10);
+            let span = pitch * 2 + d;
+            let x0 = sr.x + (sr.w - span) / 2;
             for k in 0..3 {
-                p.dot(sr.x + sc(8) + k * sc(10), sr.y + sr.h / 2, sc(2), theme::WARN);
+                p.dot_rect(
+                    Rect::new(x0 + k * pitch, 0, d, d).center_in(sr, d),
+                    theme::WARN,
+                );
             }
             ui.push(rr.intersect(view), Act::None);
         } else {
@@ -79,4 +137,29 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     ui.clip = None;
     p.restore(saved);
     chrome::scrollbar(p, ui, view, total, scroll);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::state::sc;
+    use crate::core::layout::Rect;
+
+    #[test]
+    fn working_dots_center_as_one_block() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let sr = Rect::new(0, 0, sc(36, s), sc(20, s));
+            let d = sc(4, s);
+            let pitch = sc(10, s);
+            let span = pitch * 2 + d;
+            let x0 = sr.x + (sr.w - span) / 2;
+            let left = x0 - sr.x;
+            let right = sr.right() - (x0 + span);
+            // Margins equal within the odd pixel, slack right
+            // (was 7/6 at 125%, 10/9 at 175%).
+            assert!(right >= left && right - left <= 1, "scale {s}");
+            let dot = Rect::new(x0, 0, d, d).center_in(sr, d);
+            assert!((2 * dot.y + dot.h - sr.h).abs() <= 1, "scale {s}");
+            assert!(sr.h - dot.bottom() >= dot.y - sr.y, "scale {s}");
+        }
+    }
 }

@@ -26,7 +26,13 @@ pub struct Sample {
 
 impl Guard {
     pub fn new() -> Self {
-        Self { mult: 1.0, ring: [0.0; 6], n: 0, last_cut_ms: 0, cuts: 0 }
+        Self {
+            mult: 1.0,
+            ring: [0.0; 6],
+            n: 0,
+            last_cut_ms: 0,
+            cuts: 0,
+        }
     }
 
     pub fn multiplier(&self) -> f32 {

@@ -47,7 +47,10 @@ mod tests {
     #[test]
     fn round_trip() {
         assert_eq!(dehex(&hex("c:\\a b.exe")).as_deref(), Some("c:\\a b.exe"));
-        assert_eq!(dehex_bytes(&hex_bytes(&[0xde, 0xad])), Some(vec![0xde, 0xad]));
+        assert_eq!(
+            dehex_bytes(&hex_bytes(&[0xde, 0xad])),
+            Some(vec![0xde, 0xad])
+        );
     }
 
     #[test]

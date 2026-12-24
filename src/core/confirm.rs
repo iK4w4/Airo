@@ -26,7 +26,11 @@ pub enum ConfirmAction {
 
 impl Confirm {
     pub fn new(subject: impl Into<String>, action: ConfirmAction) -> Self {
-        Self { typed: String::new(), subject: subject.into(), action }
+        Self {
+            typed: String::new(),
+            subject: subject.into(),
+            action,
+        }
     }
 
     /// Feed one character. Only letters are kept, uppercased, so
@@ -46,7 +50,6 @@ impl Confirm {
     pub fn armed(&self) -> bool {
         self.typed.eq_ignore_ascii_case(WORD)
     }
-
 }
 
 #[cfg(test)]

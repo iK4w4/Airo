@@ -1,12 +1,15 @@
 //! The shared picture of the machine, published by worker
 //! threads and read by the UI. Plain data, no OS types.
 
+use crate::core::fmt::cmp_lower;
 use crate::core::settings::{Mode, SortKey};
 
 /// Sparkline history length: 48 ticks at 500 ms = 24 seconds.
 pub const HIST_LEN: usize = 48;
 
-/// Latency graph history: 300 probes at 400 ms = two minutes.
+/// Latency graph history cap, in probes. The window itself
+/// is two minutes of real time (samples are stamped and
+/// pruned by age); this only bounds the count.
 pub const LATENCY_RING: usize = 300;
 
 /// Longer per-app history for the detail view: 720 ticks at
@@ -41,17 +44,24 @@ pub struct AppRow {
     pub running: bool,
     /// Auto cap from Focus, bytes/sec, when one applies.
     pub focus_share: Option<u64>,
-    /// Recent total rate samples, bytes/sec, oldest first: the
-    /// row's sparkline. One sample per sampler tick (500 ms).
-    pub hist: Vec<f32>,
-    /// Longer history for the app detail view (six minutes).
-    pub long_hist: Vec<f32>,
+    /// Total rate samples, bytes/sec, oldest first, one per
+    /// 500 ms: six minutes for the detail view, whose last
+    /// HIST_LEN samples are the row's sparkline (see hist()).
+    pub long_hist: std::sync::Arc<[f32]>,
     /// A schedule is deciding this app's mode right now, and
     /// which one, so the row can say so.
     pub scheduled: Option<Mode>,
 }
 
 impl AppRow {
+    /// The row's sparkline: the newest HIST_LEN samples of
+    /// long_hist. One stored history, not two copies of the
+    /// same samples pushed side by side.
+    pub fn hist(&self) -> &[f32] {
+        let skip = self.long_hist.len().saturating_sub(HIST_LEN);
+        &self.long_hist[skip..]
+    }
+
     /// A real program file (rules can apply), as opposed to the
     /// "System" pseudo app.
     pub fn is_file(&self) -> bool {
@@ -63,11 +73,15 @@ impl AppRow {
     pub fn cmp(a: &AppRow, b: &AppRow, key: SortKey) -> std::cmp::Ordering {
         use std::cmp::Ordering as Ord;
         match key {
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Name => cmp_lower(&a.name, &b.name),
             SortKey::Down => a.down.partial_cmp(&b.down).unwrap_or(Ord::Equal),
             SortKey::Up => a.up.partial_cmp(&b.up).unwrap_or(Ord::Equal),
-            SortKey::Session => (a.session_down + a.session_up).cmp(&(b.session_down + b.session_up)),
-            SortKey::Total => (a.down + a.up).partial_cmp(&(b.down + b.up)).unwrap_or(Ord::Equal),
+            SortKey::Session => {
+                (a.session_down + a.session_up).cmp(&(b.session_down + b.session_up))
+            }
+            SortKey::Total => (a.down + a.up)
+                .partial_cmp(&(b.down + b.up))
+                .unwrap_or(Ord::Equal),
         }
     }
 
@@ -78,7 +92,7 @@ impl AppRow {
         let primary = Self::cmp(a, b, key);
         let primary = if desc { primary.reverse() } else { primary };
         primary
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| cmp_lower(&a.name, &b.name))
             .then_with(|| a.path.cmp(&b.path))
     }
 }
@@ -94,6 +108,78 @@ pub struct ConnRow {
     pub remote_name: Option<String>,
     pub remote_port: u16,
     pub age_secs: u64,
+}
+
+/// Cap a sorted row list fairly across apps: every app keeps
+/// its first row before any app keeps a second (round-robin),
+/// so one app with a thousand connections cannot push every
+/// alphabetically later app out of the list entirely. Kept
+/// rows stay in their original order.
+pub fn cap_fair<T>(rows: Vec<T>, cap: usize, key: impl Fn(&T) -> &str) -> Vec<T> {
+    if rows.len() <= cap {
+        return rows;
+    }
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut rank: Vec<usize> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let n = seen.entry(key(r)).or_insert(0);
+        rank.push(*n);
+        *n += 1;
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&i| (rank[i], i));
+    let mut keep = vec![false; rows.len()];
+    for &i in order.iter().take(cap) {
+        keep[i] = true;
+    }
+    rows.into_iter()
+        .zip(keep)
+        .filter_map(|(r, k)| k.then_some(r))
+        .collect()
+}
+
+/// Hold rows in a remembered order (the Apps list under the
+/// pointer): rows in `frozen` keep their places, rows it does
+/// not name keep their current order at the end. Positions are
+/// resolved once into a map and each row's key is computed
+/// once; looking every row up with a linear scan inside
+/// `sort_by_key` recomputed that scan on every comparison, so
+/// a long list paid a quadratic string search per repaint.
+pub fn hold_order<T>(rows: &mut [T], frozen: &[String], key: impl Fn(&T) -> &str) {
+    if rows.len() < 2 || frozen.is_empty() {
+        return;
+    }
+    let mut pos: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(frozen.len());
+    for (i, p) in frozen.iter().enumerate() {
+        // First occurrence wins, as a linear position() did.
+        pos.entry(p.as_str()).or_insert(i);
+    }
+    rows.sort_by_cached_key(|r| pos.get(key(r)).copied().unwrap_or(usize::MAX));
+}
+
+/// Remember `paths` as the held order, reusing the storage
+/// already there: an unchanged order costs only the compare,
+/// and a changed one rewrites the existing strings in place
+/// instead of cloning every path again on every repaint.
+pub fn remember_order<T>(frozen: &mut Option<Vec<String>>, rows: &[T], key: impl Fn(&T) -> &str) {
+    let held = frozen.get_or_insert_with(Vec::new);
+    if held.len() == rows.len() && held.iter().zip(rows).all(|(h, r)| h == key(r)) {
+        return;
+    }
+    for (slot, row) in held.iter_mut().zip(rows) {
+        let path = key(row);
+        if slot != path {
+            slot.clear();
+            slot.push_str(path);
+        }
+    }
+    if held.len() > rows.len() {
+        held.truncate(rows.len());
+    } else {
+        let start = held.len();
+        held.extend(rows[start..].iter().map(|r| key(r).to_string()));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,8 +231,9 @@ pub struct LatencySnap {
     pub loss_pct: f32,
     pub jitter_ms: f32,
     pub gateway_ms: Option<f32>,
-    /// Recent samples: (rtt ms or None for timeout, loaded).
-    pub ring: Vec<(Option<f32>, bool)>,
+    /// Recent samples: (monotonic seconds, rtt ms or None
+    /// for timeout, loaded), oldest first, last two minutes.
+    pub ring: Vec<(f64, Option<f32>, bool)>,
     pub guard_on: bool,
     pub guard_mult: f32,
     pub probe_alive: bool,
@@ -307,7 +394,11 @@ impl Default for Snapshot {
             latency: LatencySnap::default(),
             tweaks: TWEAK_IDS
                 .iter()
-                .map(|&id| TweakRow { id, phase: TweakPhase::Off, detail: String::new() })
+                .map(|&id| TweakRow {
+                    id,
+                    phase: TweakPhase::Off,
+                    detail: String::new(),
+                })
                 .collect(),
             engine: EngineState::Idle,
             focus: false,
@@ -364,8 +455,7 @@ mod tests {
             limit_kb: 100,
             running: true,
             focus_share: None,
-            hist: Vec::new(),
-            long_hist: Vec::new(),
+            long_hist: std::sync::Arc::default(),
             scheduled: None,
         }
     }
@@ -374,11 +464,23 @@ mod tests {
     fn sort_keys_order() {
         let a = row("b.exe", 100.0, 5.0, 2);
         let b = row("a.exe", 50.0, 10.0, 7);
-        assert_eq!(AppRow::cmp(&a, &b, SortKey::Name), std::cmp::Ordering::Greater);
-        assert_eq!(AppRow::cmp(&a, &b, SortKey::Down), std::cmp::Ordering::Greater);
+        assert_eq!(
+            AppRow::cmp(&a, &b, SortKey::Name),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            AppRow::cmp(&a, &b, SortKey::Down),
+            std::cmp::Ordering::Greater
+        );
         assert_eq!(AppRow::cmp(&a, &b, SortKey::Up), std::cmp::Ordering::Less);
-        assert_eq!(AppRow::cmp(&a, &b, SortKey::Session), std::cmp::Ordering::Equal);
-        assert_eq!(AppRow::cmp(&a, &b, SortKey::Total), std::cmp::Ordering::Greater);
+        assert_eq!(
+            AppRow::cmp(&a, &b, SortKey::Session),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            AppRow::cmp(&a, &b, SortKey::Total),
+            std::cmp::Ordering::Greater
+        );
     }
 
     #[test]
@@ -386,8 +488,14 @@ mod tests {
         let a = row("zeta", 0.0, 0.0, 0);
         let b = row("alpha", 0.0, 0.0, 0);
         // Equal speeds: name decides, in both directions.
-        assert_eq!(AppRow::order(&a, &b, SortKey::Total, true), std::cmp::Ordering::Greater);
-        assert_eq!(AppRow::order(&a, &b, SortKey::Total, false), std::cmp::Ordering::Greater);
+        assert_eq!(
+            AppRow::order(&a, &b, SortKey::Total, true),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            AppRow::order(&a, &b, SortKey::Total, false),
+            std::cmp::Ordering::Greater
+        );
     }
 
     #[test]
@@ -396,5 +504,70 @@ mod tests {
         let b = row("b", 20.0, 0.0, 1);
         let ord = AppRow::cmp(&a, &b, SortKey::Total);
         assert_eq!(AppRow::cmp(&b, &a, SortKey::Total), ord.reverse());
+    }
+
+    #[test]
+    fn sparkline_is_the_tail_of_the_long_history() {
+        let mut a = row("a.exe", 0.0, 0.0, 0);
+        assert_eq!(a.hist(), &[] as &[f32]);
+        a.long_hist = (0..10).map(|i| i as f32).collect::<Vec<_>>().into();
+        assert_eq!(a.hist(), &*a.long_hist);
+        a.long_hist = (0..720).map(|i| i as f32).collect::<Vec<_>>().into();
+        assert_eq!(a.hist().len(), HIST_LEN);
+        assert_eq!(a.hist()[0], 672.0);
+        assert_eq!(a.hist()[47], 719.0);
+    }
+    #[test]
+    fn the_held_order_is_kept_without_recloning_it() {
+        let frozen: Vec<String> = ["c", "a", "c", "b"].iter().map(|s| s.to_string()).collect();
+        // Sorted order in, held order out; the duplicate "c"
+        // keeps its first place, and new rows keep their
+        // current order at the end.
+        let mut rows = vec!["a", "b", "c", "y", "x"];
+        hold_order(&mut rows, &frozen, |r| r);
+        assert_eq!(rows, ["c", "a", "b", "y", "x"]);
+        // An empty held order changes nothing.
+        let mut rows = vec!["b", "a"];
+        hold_order(&mut rows, &[], |r| r);
+        assert_eq!(rows, ["b", "a"]);
+
+        // Remembering the same order reuses every buffer; a
+        // same-length change rewrites in place, and growing
+        // or shrinking keeps the slots that stay.
+        let mut held: Option<Vec<String>> = None;
+        remember_order(&mut held, &["aaa", "bbb"], |r| r);
+        let ptrs: Vec<*const u8> = held.as_ref().unwrap().iter().map(|s| s.as_ptr()).collect();
+        remember_order(&mut held, &["aaa", "bbb"], |r| r);
+        assert_eq!(
+            held.as_ref()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_ptr())
+                .collect::<Vec<_>>(),
+            ptrs
+        );
+        remember_order(&mut held, &["ccc", "bbb", "ddd"], |r| r);
+        assert_eq!(
+            held.as_deref(),
+            Some(["ccc", "bbb", "ddd"].map(String::from).as_slice())
+        );
+        assert_eq!(held.as_ref().unwrap()[0].as_ptr(), ptrs[0]);
+        assert_eq!(held.as_ref().unwrap()[1].as_ptr(), ptrs[1]);
+        remember_order(&mut held, &["ccc"], |r| r);
+        assert_eq!(held.as_deref(), Some(["ccc"].map(String::from).as_slice()));
+    }
+
+    #[test]
+    fn the_connection_cap_never_erases_a_whole_app() {
+        // Sorted A-Z: 8 rows for aaa, then one each for mmm/zzz.
+        let mut rows: Vec<(&str, usize)> = (0..8).map(|i| ("aaa", i)).collect();
+        rows.push(("mmm", 0));
+        rows.push(("zzz", 0));
+        // A plain truncate(4) would keep only aaa rows.
+        let kept = cap_fair(rows.clone(), 4, |r| r.0);
+        assert_eq!(kept, vec![("aaa", 0), ("aaa", 1), ("mmm", 0), ("zzz", 0)]);
+        // Under the cap nothing changes; cap 0 keeps nothing.
+        assert_eq!(cap_fair(rows.clone(), 10, |r| r.0), rows);
+        assert!(cap_fair(rows, 0, |r| r.0).is_empty());
     }
 }

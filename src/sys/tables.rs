@@ -1,7 +1,6 @@
 //! Network tables and adapters: who owns which socket, which
 //! local addresses are physical, and where the default route is.
 
-
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::Networking::WinSock::*;
@@ -33,8 +32,19 @@ fn v4_bytes(v: u32) -> [u8; 16] {
     out
 }
 
-fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
-    let table_kind = if tcp { TCP_TABLE_OWNER_PID_ALL } else { UDP_TABLE_OWNER_PID };
+/// One family/protocol table, or None when Windows would
+/// not answer. Failure used to read as an empty table, and
+/// the sampler published that empty port map over the good
+/// one, wiping engine attribution for a whole scan cycle
+/// (a capped or blocked app's packets passed unshaped
+/// until the next scan). None lets the caller keep the
+/// previous map instead.
+fn read_table(family: u32, tcp: bool) -> Option<Vec<Sock>> {
+    let table_kind = if tcp {
+        TCP_TABLE_OWNER_PID_ALL
+    } else {
+        UDP_TABLE_OWNER_PID
+    };
     unsafe {
         // Size-then-fill, retried: if the table grows between
         // the two calls the fill answers ERROR_INSUFFICIENT_
@@ -53,20 +63,34 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
             buf.resize(size as usize + 4096);
             let mut fill_size = buf.len() as u32;
             let rc = if tcp {
-                GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut fill_size, 0, family, table_kind, 0)
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr() as *mut _,
+                    &mut fill_size,
+                    0,
+                    family,
+                    table_kind,
+                    0,
+                )
             } else {
-                GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut fill_size, 0, family, table_kind, 0)
+                GetExtendedUdpTable(
+                    buf.as_mut_ptr() as *mut _,
+                    &mut fill_size,
+                    0,
+                    family,
+                    table_kind,
+                    0,
+                )
             };
             if rc == ERROR_SUCCESS {
                 filled = true;
                 break;
             }
             if rc != ERROR_INSUFFICIENT_BUFFER {
-                return Vec::new();
+                return None;
             }
         }
         if !filled {
-            return Vec::new();
+            return None;
         }
         let n = *(buf.as_ptr() as *const u32) as usize;
         let mut out = Vec::with_capacity(n.min(8192));
@@ -137,17 +161,30 @@ fn read_table(family: u32, tcp: bool) -> Vec<Sock> {
                 });
             }
         }
-        out
+        Some(out)
     }
 }
 
-/// All owned TCP + UDP sockets, both families.
-pub fn sockets() -> Vec<Sock> {
-    let mut v = read_table(AF_INET as u32, true);
-    v.extend(read_table(AF_INET6 as u32, true));
-    v.extend(read_table(AF_INET as u32, false));
-    v.extend(read_table(AF_INET6 as u32, false));
-    v
+/// Join the four family/protocol tables, or None if any one
+/// failed: a partial table published whole would wipe the
+/// failed family's attribution just as an empty one did.
+fn combine_tables(parts: Vec<Option<Vec<Sock>>>) -> Option<Vec<Sock>> {
+    let mut v = Vec::new();
+    for part in parts {
+        v.extend(part?);
+    }
+    Some(v)
+}
+
+/// All owned TCP + UDP sockets, both families, or None when
+/// any table read failed (keep the previous scan).
+pub fn sockets_checked() -> Option<Vec<Sock>> {
+    combine_tables(vec![
+        read_table(AF_INET as u32, true),
+        read_table(AF_INET6 as u32, true),
+        read_table(AF_INET as u32, false),
+        read_table(AF_INET6 as u32, false),
+    ])
 }
 
 pub struct Adapter {
@@ -164,9 +201,18 @@ pub struct Adapter {
 
 fn virtual_adapter(desc: &str) -> bool {
     let d = desc.to_lowercase();
-    ["virtual", "hyper-v", "tap", "vpn", "loopback", "vmware", "virtualbox", "wan miniport"]
-        .iter()
-        .any(|k| d.contains(k))
+    [
+        "virtual",
+        "hyper-v",
+        "tap",
+        "vpn",
+        "loopback",
+        "vmware",
+        "virtualbox",
+        "wan miniport",
+    ]
+    .iter()
+    .any(|k| d.contains(k))
 }
 
 /// Physical-adapter address sets for the traffic classifier.
@@ -197,7 +243,14 @@ pub fn ip_class(adapters: &[Adapter]) -> IpClass {
     c
 }
 
-pub fn adapters() -> Vec<Adapter> {
+/// The adapter list, or None when Windows would not answer.
+/// Failure used to read as "no adapters", and the sampler
+/// published that empty address class over the good one,
+/// classifying every physical address as tunnel traffic
+/// until the next scan. None lets the caller keep the
+/// previous class. ERROR_NO_DATA (232) is a real answer —
+/// no adapter addresses exist — and reads as an empty list.
+pub fn adapters_checked() -> Option<Vec<Adapter>> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 16 * 1024u32;
     let mut buf = super::AlignedBuf::new(size as usize);
@@ -207,14 +260,26 @@ pub fn adapters() -> Vec<Adapter> {
     // on a busy machine and the whole list read as empty.
     let mut rc = ERROR_BUFFER_OVERFLOW;
     for _ in 0..4 {
-        rc = unsafe { GetAdaptersAddresses(family, flags, std::ptr::null(), buf.as_mut_ptr() as *mut _, &mut size) };
+        rc = unsafe {
+            GetAdaptersAddresses(
+                family,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut _,
+                &mut size,
+            )
+        };
         if rc != ERROR_BUFFER_OVERFLOW {
             break;
         }
         buf.resize(size as usize);
     }
+    if rc == 232 {
+        // ERROR_NO_DATA: genuinely no adapter addresses.
+        return Some(Vec::new());
+    }
     if rc != ERROR_SUCCESS {
-        return Vec::new();
+        return None;
     }
     let mut out = Vec::new();
     unsafe {
@@ -271,7 +336,13 @@ pub fn adapters() -> Vec<Adapter> {
             cur = a.Next;
         }
     }
-    out
+    Some(out)
+}
+
+/// The adapter list; empty when the read fails. For callers
+/// with no previous list to keep.
+pub fn adapters() -> Vec<Adapter> {
+    adapters_checked().unwrap_or_default()
 }
 
 unsafe fn wcslen(p: *const u16) -> usize {
@@ -288,7 +359,8 @@ unsafe fn wcslen(p: *const u16) -> usize {
 /// adapter underneath is the real target.
 pub fn default_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
     let physical = |a: &Adapter| {
-        (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211) && !virtual_adapter(&a.name)
+        (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211)
+            && !virtual_adapter(&a.name)
     };
     let dest = u32::from_le_bytes([8, 8, 8, 8]);
     let mut idx = 0u32;
@@ -302,7 +374,9 @@ pub fn default_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
     }
     // Up only: a down adapter as tweak target or gateway
     // source is a wrong answer wearing a right shape.
-    adapters.iter().find(|a| physical(a) && a.up && !a.v4.is_empty())
+    adapters
+        .iter()
+        .find(|a| physical(a) && a.up && !a.v4.is_empty())
 }
 
 /// Format an address for display, in the canonical form (RFC
@@ -329,7 +403,14 @@ pub fn reset_tcp_of(path: &str) -> usize {
     let mut size = 0u32;
     let mut reset = 0;
     unsafe {
-        GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        );
         let mut buf = super::AlignedBuf::new(size as usize + 4096);
         // Pass the buffer's real length every call and retry
         // while the table outgrows it: passing the needed size
@@ -337,7 +418,14 @@ pub fn reset_tcp_of(path: &str) -> usize {
         let mut rc = ERROR_BUFFER_OVERFLOW;
         for _ in 0..4 {
             let mut cap = buf.len() as u32;
-            rc = GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut cap, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            rc = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut cap,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            );
             if rc != ERROR_BUFFER_OVERFLOW {
                 break;
             }
@@ -351,14 +439,18 @@ pub fn reset_tcp_of(path: &str) -> usize {
         let mut paths: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         for i in 0..n {
             let r = &*rows.add(i);
-            let mine = *paths
-                .entry(r.dwOwningPid)
-                .or_insert_with(|| super::proc::path_of(r.dwOwningPid).map(|p| p.to_lowercase() == path).unwrap_or(false));
+            let mine = *paths.entry(r.dwOwningPid).or_insert_with(|| {
+                super::proc::path_of(r.dwOwningPid)
+                    .map(|p| p.to_lowercase() == path)
+                    .unwrap_or(false)
+            });
             if !mine {
                 continue;
             }
             let row = MIB_TCPROW_LH {
-                Anonymous: MIB_TCPROW_LH_0 { dwState: MIB_TCP_STATE_DELETE_TCB as u32 },
+                Anonymous: MIB_TCPROW_LH_0 {
+                    dwState: MIB_TCP_STATE_DELETE_TCB as u32,
+                },
                 dwLocalAddr: r.dwLocalAddr,
                 dwLocalPort: r.dwLocalPort,
                 dwRemoteAddr: r.dwRemoteAddr,
@@ -370,4 +462,49 @@ pub fn reset_tcp_of(path: &str) -> usize {
         }
     }
     reset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sock(pid: u32) -> Sock {
+        Sock {
+            pid,
+            proto: 6,
+            v6: false,
+            local: [0; 16],
+            lport: 0,
+            remote: [0; 16],
+            rport: 0,
+            state: 0,
+        }
+    }
+
+    #[test]
+    fn combine_tables_exact() {
+        // All four answered: every row, in order.
+        let v = combine_tables(vec![
+            Some(vec![sock(1), sock(2)]),
+            Some(vec![]),
+            Some(vec![sock(3)]),
+            Some(vec![]),
+        ])
+        .unwrap();
+        assert_eq!(v.iter().map(|s| s.pid).collect::<Vec<_>>(), vec![1, 2, 3]);
+        // One failure anywhere: no table at all, so the
+        // caller keeps the previous scan whole.
+        for i in 0..4 {
+            let mut parts: Vec<Option<Vec<Sock>>> = (0..4).map(|_| Some(vec![sock(1)])).collect();
+            parts[i] = None;
+            assert!(combine_tables(parts).is_none(), "part {i}");
+        }
+        // Genuinely no sockets is an answer, not a failure.
+        assert_eq!(
+            combine_tables(vec![Some(vec![]), Some(vec![]), Some(vec![]), Some(vec![])])
+                .unwrap()
+                .len(),
+            0
+        );
+    }
 }

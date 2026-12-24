@@ -9,9 +9,10 @@
 
 use std::collections::HashMap;
 
+use crate::core::attrib::is_rule_path;
 use crate::core::codec::{dehex, hex};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Mode {
     Free,
     Boost,
@@ -47,6 +48,28 @@ pub enum SortKey {
     Total,
 }
 
+impl SortKey {
+    pub fn word(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Down => "down",
+            SortKey::Up => "up",
+            SortKey::Session => "session",
+            SortKey::Total => "total",
+        }
+    }
+    pub fn from_word(w: &str) -> Option<SortKey> {
+        match w {
+            "name" => Some(SortKey::Name),
+            "down" => Some(SortKey::Down),
+            "up" => Some(SortKey::Up),
+            "session" => Some(SortKey::Session),
+            "total" => Some(SortKey::Total),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub tray: bool,
@@ -63,6 +86,11 @@ pub struct Settings {
     pub budget_mb: u32,
     /// Name of the last profile applied, "" when none.
     pub profile: String,
+    /// Apps list order the user picked by clicking a heading.
+    /// Key and direction are one choice, saved as one line so
+    /// they can never be restored out of sync.
+    pub sort: SortKey,
+    pub sort_desc: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +104,8 @@ impl Default for Settings {
             autoboost: false,
             budget_mb: 0,
             profile: String::new(),
+            sort: SortKey::Total,
+            sort_desc: true,
         }
     }
 }
@@ -89,6 +119,42 @@ pub struct Profile {
     pub blocked: Vec<String>,
     /// Per-app limit rates captured with the profile.
     pub limits: Vec<(String, u32)>,
+    /// The shared toolbar Limit rate at capture time. It is the
+    /// effective cap for every Limit app without its own rate,
+    /// so a profile that left it behind would not restore the
+    /// rules it saved. None only for profiles written before
+    /// this was captured; applying one keeps the current rate.
+    pub limit_kb: Option<u32>,
+    /// Focus at capture time. Focus decides whether every
+    /// background app shares the capped budget, so it is part
+    /// of the rules a profile restores, not ambient state.
+    /// None only for profiles written before this was
+    /// captured; applying one keeps the switch as it stands.
+    pub focus: Option<bool>,
+    /// Latency Guard at capture time. Guard scales the Focus
+    /// budget down when background traffic raises ping, so a
+    /// profile that restores Focus without it restores a
+    /// different effective cap than the one it saved. None
+    /// only for profiles written before this was captured;
+    /// applying one keeps the switch as it stands.
+    pub guard: Option<bool>,
+    /// Auto-boost at capture time. It boosts a foreground
+    /// game as an overlay on the effective modes, so a
+    /// profile that left it behind could apply its rules
+    /// and still boost a game it never boosted (or stop
+    /// boosting one it did). None only for profiles written
+    /// before this was captured; applying one keeps the
+    /// switch as it stands.
+    pub autoboost: Option<bool>,
+    /// Schedules at capture time. A schedule overlays its
+    /// mode on the manual rules while its window is open, so
+    /// a profile that left schedules behind could apply its
+    /// rules and still be overridden by a schedule it never
+    /// saved (or lose one it did). None only for profiles
+    /// written before this was captured; applying one keeps
+    /// the schedules as they stand. Some(empty) is a real
+    /// capture: no schedules.
+    pub schedules: Option<Vec<Schedule>>,
 }
 
 /// A rule that only applies during a window of the week.
@@ -113,7 +179,11 @@ impl Schedule {
     /// started on: 22:00–06:00 on Friday is on until 06:00
     /// Saturday and off on Friday morning.
     pub fn active(&self, weekday: u8, minute: u16) -> bool {
-        if !self.enabled || self.start_min == self.end_min || self.start_min >= 1440 || self.end_min > 1440 {
+        if !self.enabled
+            || self.start_min == self.end_min
+            || self.start_min >= 1440
+            || self.end_min > 1440
+        {
             return false;
         }
         let wd = weekday % 7;
@@ -130,7 +200,13 @@ impl Schedule {
 
     /// "18:00–23:00" for the UI.
     pub fn window_label(&self) -> String {
-        format!("{:02}:{:02}\u{2013}{:02}:{:02}", self.start_min / 60, self.start_min % 60, self.end_min / 60, self.end_min % 60)
+        format!(
+            "{:02}:{:02}\u{2013}{:02}:{:02}",
+            self.start_min / 60,
+            self.start_min % 60,
+            self.end_min / 60,
+            self.end_min % 60
+        )
     }
 
     /// "Every day", "Weekdays", "Weekends" or the day list.
@@ -172,7 +248,31 @@ pub struct State {
     pub schedules: Vec<Schedule>,
 }
 
+/// What one sampler tick reads from the saved rules. The
+/// profiles themselves are not in it — only their names, for
+/// the profile chip — so a tick never deep-copies every
+/// profile's captured rules just to throw them away.
+pub struct TickRules {
+    pub settings: Settings,
+    pub modes: HashMap<String, Mode>,
+    pub limits: HashMap<String, u32>,
+    pub blocked: HashMap<String, ()>,
+    pub schedules: Vec<Schedule>,
+    pub profile_names: Vec<String>,
+}
+
 impl State {
+    pub fn tick_rules(&self) -> TickRules {
+        TickRules {
+            settings: self.settings.clone(),
+            modes: self.modes.clone(),
+            limits: self.limits.clone(),
+            blocked: self.blocked.clone(),
+            schedules: self.schedules.clone(),
+            profile_names: self.profiles.iter().map(|p| p.name.clone()).collect(),
+        }
+    }
+
     /// The rules as they stand right now, for "save as profile".
     pub fn capture(&self, name: &str) -> Profile {
         let mut modes: Vec<(String, Mode)> = self
@@ -184,22 +284,215 @@ impl State {
         modes.sort();
         let mut blocked: Vec<String> = self.blocked.keys().cloned().collect();
         blocked.sort();
-        let mut limits: Vec<(String, u32)> = self.limits.iter().map(|(p, kb)| (p.clone(), *kb)).collect();
+        let mut limits: Vec<(String, u32)> =
+            self.limits.iter().map(|(p, kb)| (p.clone(), *kb)).collect();
         limits.sort();
-        Profile { name: name.to_string(), modes, blocked, limits }
+        let mut schedules = self.schedules.clone();
+        schedules.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.start_min.cmp(&b.start_min))
+                .then(a.end_min.cmp(&b.end_min))
+        });
+        Profile {
+            name: name.to_string(),
+            modes,
+            blocked,
+            limits,
+            limit_kb: Some(self.settings.limit_kb.clamp(10, 100_000)),
+            focus: Some(self.settings.focus),
+            guard: Some(self.settings.guard),
+            autoboost: Some(self.settings.autoboost),
+            schedules: Some(schedules),
+        }
     }
 
-    /// Replace the live rules with a profile's, leaving Focus,
-    /// the limit rate and every other setting alone.
+    /// Set one app's own Limit rate; 0 removes it, so the app
+    /// falls back to the shared toolbar rate. Per-app rates are
+    /// part of what a profile captures, so a real change ends
+    /// the active-profile label the same way a mode or block
+    /// change does — the toolbar and the menu checkmark must
+    /// not keep naming a profile the live rules no longer
+    /// match. Re-entering the rate already in force (or
+    /// clearing one that is not set) changes nothing and keeps
+    /// the label.
+    pub fn set_app_limit(&mut self, path: &str, kb: u32) {
+        let new = if kb == 0 {
+            None
+        } else {
+            Some(kb.clamp(10, 100_000))
+        };
+        if self.limits.get(path).copied() == new {
+            return;
+        }
+        match new {
+            Some(v) => {
+                self.limits.insert(path.to_string(), v);
+            }
+            None => {
+                self.limits.remove(path);
+            }
+        }
+        self.settings.profile.clear();
+    }
+
+    /// Set the shared toolbar Limit rate. It is the effective
+    /// cap for Limit apps without their own rate and part of
+    /// what a profile captures, so a real change ends the
+    /// active-profile label the same way a per-app rate change
+    /// does; re-entering the rate in force keeps it.
+    pub fn set_limit_rate(&mut self, kb: u32) {
+        let new = kb.clamp(10, 100_000);
+        if self.settings.limit_kb == new {
+            return;
+        }
+        self.settings.limit_kb = new;
+        self.settings.profile.clear();
+    }
+
+    /// Flip Focus. It is part of what a profile captures, so
+    /// a real change ends the active-profile label the same
+    /// way a rate change does; setting the state already in
+    /// force keeps it.
+    pub fn set_focus(&mut self, on: bool) {
+        if self.settings.focus == on {
+            return;
+        }
+        self.settings.focus = on;
+        self.settings.profile.clear();
+    }
+
+    /// Flip Latency Guard. It is part of what a profile
+    /// captures, so a real change ends the active-profile
+    /// label the same way a Focus flip does; setting the
+    /// state already in force keeps it.
+    pub fn set_guard(&mut self, on: bool) {
+        if self.settings.guard == on {
+            return;
+        }
+        self.settings.guard = on;
+        self.settings.profile.clear();
+    }
+
+    /// Flip auto-boost. It is part of what a profile
+    /// captures, so a real change ends the active-profile
+    /// label the same way a Guard flip does; setting the
+    /// state already in force keeps it.
+    pub fn set_autoboost(&mut self, on: bool) {
+        if self.settings.autoboost == on {
+            return;
+        }
+        self.settings.autoboost = on;
+        self.settings.profile.clear();
+    }
+
+    /// Set one app's schedule, replacing any it had. Schedules
+    /// are part of what a profile captures, so a real change
+    /// ends the active-profile label; re-saving the schedule
+    /// already in force keeps it.
+    pub fn set_schedule(&mut self, sc: Schedule) {
+        if self.schedules.iter().any(|s| s == &sc)
+            && self.schedules.iter().filter(|s| s.path == sc.path).count() == 1
+        {
+            return;
+        }
+        self.schedules.retain(|s| s.path != sc.path);
+        self.schedules.push(sc);
+        self.settings.profile.clear();
+    }
+
+    /// Remove one app's schedule. Clearing one that is not
+    /// there changes nothing and keeps the profile label.
+    pub fn clear_schedule(&mut self, path: &str) {
+        let before = self.schedules.len();
+        self.schedules.retain(|s| s.path != path);
+        if self.schedules.len() != before {
+            self.settings.profile.clear();
+        }
+    }
+
+    /// Remove every live rule: modes, blocks, per-app rates,
+    /// schedules, Focus and auto-boost. Auto-boost must go
+    /// too — it overlays a Boost on a foreground game, so
+    /// leaving it on re-boosted the game the moment every
+    /// other rule was removed. Saved profiles, the shared
+    /// rate and plain preferences (tray, zoom, budget, sort,
+    /// Latency Guard) are not live rules and stay.
+    pub fn remove_all_rules(&mut self) {
+        self.modes.clear();
+        self.blocked.clear();
+        self.limits.clear();
+        self.schedules.clear();
+        self.settings.focus = false;
+        self.settings.autoboost = false;
+        self.settings.profile.clear();
+    }
+
+    /// Save the live rules under a name, replacing any profile
+    /// whose name differs only by letter case: "Gaming" and
+    /// "gaming" are one preset to the person typing them, and
+    /// keeping both left two near-identical menu entries where
+    /// the save prompt promised a same-name save replaces.
+    /// The typed casing is what shows. Empty names save
+    /// nothing. Returns whether a profile was saved.
+    pub fn save_profile(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let p = self.capture(name);
+        self.profiles.retain(|x| !same_profile_name(&x.name, name));
+        self.profiles.push(p);
+        self.settings.profile = name.to_string();
+        true
+    }
+
+    /// Delete every profile with this name, letter case aside,
+    /// so a case-variant twin from an older file cannot survive
+    /// the delete the user just confirmed. The active label
+    /// clears when it names the deleted profile.
+    pub fn delete_profile(&mut self, name: &str) {
+        self.profiles.retain(|x| !same_profile_name(&x.name, name));
+        if same_profile_name(&self.settings.profile, name) {
+            self.settings.profile.clear();
+        }
+    }
+
+    /// Replace the live rules with a profile's, including the
+    /// shared Limit rate, Focus, Latency Guard, auto-boost
+    /// and schedules it captured,
+    /// leaving every other setting alone. A profile saved
+    /// before any of those was captured keeps the state in
+    /// force.
     pub fn apply_profile(&mut self, p: &Profile) {
-        self.modes = p.modes.iter().filter(|(_, m)| *m != Mode::Free).map(|(path, m)| (path.clone(), *m)).collect();
+        self.modes = p
+            .modes
+            .iter()
+            .filter(|(_, m)| *m != Mode::Free)
+            .map(|(path, m)| (path.clone(), *m))
+            .collect();
         self.blocked = p.blocked.iter().map(|b| (b.clone(), ())).collect();
         self.limits = p.limits.iter().cloned().collect();
+        if let Some(kb) = p.limit_kb {
+            self.settings.limit_kb = kb.clamp(10, 100_000);
+        }
+        if let Some(on) = p.focus {
+            self.settings.focus = on;
+        }
+        if let Some(on) = p.guard {
+            self.settings.guard = on;
+        }
+        if let Some(on) = p.autoboost {
+            self.settings.autoboost = on;
+        }
+        if let Some(schedules) = &p.schedules {
+            self.schedules = schedules.clone();
+        }
         self.settings.profile = p.name.clone();
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn serialize(s: &State) -> String {
     serialize_with(s, &[])
 }
@@ -220,6 +513,11 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     if !st.profile.is_empty() {
         out.push_str(&format!("set profile {}\n", hex(&st.profile)));
     }
+    out.push_str(&format!(
+        "set sort {} {}\n",
+        st.sort.word(),
+        st.sort_desc as u8
+    ));
     let mut modes: Vec<_> = s.modes.iter().collect();
     modes.sort();
     for (path, mode) in modes {
@@ -241,7 +539,15 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     let mut profiles = s.profiles.clone();
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     for p in &profiles {
-        if p.modes.iter().all(|(_, m)| *m == Mode::Free) && p.blocked.is_empty() && p.limits.is_empty() {
+        if p.modes.iter().all(|(_, m)| *m == Mode::Free)
+            && p.blocked.is_empty()
+            && p.limits.is_empty()
+            && p.limit_kb.is_none()
+            && p.focus.is_none()
+            && p.guard.is_none()
+            && p.autoboost.is_none()
+            && p.schedules.is_none()
+        {
             // An empty profile is still a profile ("no rules");
             // without a marker line it would vanish on reload
             // while settings.profile still names it.
@@ -251,13 +557,56 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
             if *mode == Mode::Free {
                 continue;
             }
-            out.push_str(&format!("profile {} mode {} {}\n", hex(&p.name), hex(path), mode.word()));
+            out.push_str(&format!(
+                "profile {} mode {} {}\n",
+                hex(&p.name),
+                hex(path),
+                mode.word()
+            ));
         }
         for path in &p.blocked {
             out.push_str(&format!("profile {} block {}\n", hex(&p.name), hex(path)));
         }
         for (path, kb) in &p.limits {
-            out.push_str(&format!("profile {} limit {} {}\n", hex(&p.name), hex(path), kb));
+            out.push_str(&format!(
+                "profile {} limit {} {}\n",
+                hex(&p.name),
+                hex(path),
+                kb
+            ));
+        }
+        if let Some(kb) = p.limit_kb {
+            out.push_str(&format!("profile {} rate {}\n", hex(&p.name), kb));
+        }
+        if let Some(on) = p.focus {
+            out.push_str(&format!("profile {} focus {}\n", hex(&p.name), on as u8));
+        }
+        if let Some(on) = p.guard {
+            out.push_str(&format!("profile {} guard {}\n", hex(&p.name), on as u8));
+        }
+        if let Some(on) = p.autoboost {
+            out.push_str(&format!(
+                "profile {} autoboost {}\n",
+                hex(&p.name),
+                on as u8
+            ));
+        }
+        if let Some(schedules) = &p.schedules {
+            // The marker separates "captured, none" from a
+            // profile written before schedules were captured.
+            out.push_str(&format!("profile {} schedules\n", hex(&p.name)));
+            for sc in schedules {
+                out.push_str(&format!(
+                    "profile {} sched {} {} {} {} {} {}\n",
+                    hex(&p.name),
+                    hex(&sc.path),
+                    sc.mode.word(),
+                    sc.start_min,
+                    sc.end_min,
+                    sc.days,
+                    sc.enabled as u8
+                ));
+            }
         }
     }
     let mut scheds = s.schedules.clone();
@@ -280,180 +629,530 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn parse(text: &str) -> State {
     parse_full(text).0
 }
 
+/// Cardinality caps at parse. The config sits beside the exe
+/// where unelevated software can write it, and Airo parses it
+/// elevated at launch: a planted file must not turn profile
+/// lookup or entry replacement quadratic, or grow state
+/// without bound. Real configs hold a handful of profiles
+/// and at most hundreds of rules. A line past a cap is kept
+/// verbatim like an unknown line — not enforced, not erased
+/// — so nothing a newer build wrote is lost by this one.
+pub const MAX_PROFILES: usize = 256;
+pub const MAX_PROFILE_ENTRIES: usize = 4_096;
+pub const MAX_RULES: usize = 16_384;
+pub const MAX_SCHEDULES: usize = 4_096;
+pub const MAX_PATH_LEN: usize = 1_024;
+pub const MAX_PROFILE_NAME_LEN: usize = 256;
+pub const MAX_UNKNOWN_LINES: usize = 32_768;
+
+/// A rule path this build will enforce: a plain local drive
+/// path within the length cap. A UNC rule
+/// would make elevated Airo reach out to a network share —
+/// enforcement and icon extraction alike — for a path planted
+/// in a file unelevated software can write, so a UNC line is
+/// kept verbatim and not enforced, exactly like a relative
+/// one. The \\?\ drive form is local and stays enforced.
+fn rule_path(path: &str) -> bool {
+    path.len() <= MAX_PATH_LEN
+        && is_rule_path(path)
+        && !(path.starts_with("\\\\") && !path.starts_with("\\\\?\\"))
+        && !path
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+}
+
+/// Side indexes for one profile while parsing, so replacing
+/// an entry is a map lookup instead of a scan of every entry
+/// the profile already holds.
+#[derive(Default)]
+struct ProfileIndex {
+    modes: HashMap<String, usize>,
+    limits: HashMap<String, usize>,
+    blocked: std::collections::HashSet<String>,
+    scheds: std::collections::HashSet<(String, Mode, u16, u16, u8, bool)>,
+}
+
 /// Parse, and hand back every line this build did not understand
 /// so it can be written back unchanged.
+///
+/// A known line is consumed only in the exact shape serialize
+/// writes: exact token count, value in the range serialize
+/// can produce. A known line with extra tokens, an
+/// out-of-range value a clamp would rewrite, a zero limit, or
+/// a Free mode is kept verbatim and changes nothing, like an
+/// unknown line — consuming it and writing back a different
+/// line is how a downgrade silently loses what a newer build
+/// (or a hand edit) meant. Files 0.3.2 wrote are already in
+/// the exact shape and parse identically.
 pub fn parse_full(text: &str) -> (State, Vec<String>) {
     let mut s = State::default();
     let mut unknown: Vec<String> = Vec::new();
+    // Folded profile name -> position, and one side index per
+    // profile: profile_mut used to case-fold every existing
+    // name for every profile line.
+    let mut profile_at: HashMap<String, usize> = HashMap::new();
+    let mut profile_idx: Vec<ProfileIndex> = Vec::new();
+    // The profile a validated line belongs to, minting it
+    // unless the profile cap is already reached.
+    macro_rules! profile_for {
+        ($name:expr) => {{
+            let folded = fold_profile_name($name);
+            match profile_at.get(&folded) {
+                Some(&i) => Some(i),
+                None if s.profiles.len() < MAX_PROFILES => {
+                    let i = s.profiles.len();
+                    s.profiles.push(Profile {
+                        name: $name.to_string(),
+                        ..Profile::default()
+                    });
+                    profile_idx.push(ProfileIndex::default());
+                    profile_at.insert(folded, i);
+                    Some(i)
+                }
+                None => None,
+            }
+        }};
+    }
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
         if line.trim().is_empty() {
             continue;
         }
-        let mut it = line.split(' ');
+        let tok: Vec<&str> = line.split(' ').collect();
         let mut keep = true;
-        match it.next() {
-            Some("airo") => {
-                // Version banner: any version loads.
-                keep = false;
+        match tok[0] {
+            "airo" => {
+                // Version banner: any version loads, in the
+                // exact two-token shape.
+                if tok.len() == 2 && !tok[1].is_empty() {
+                    keep = false;
+                }
             }
-            Some("set") => {
-                let key = it.next().unwrap_or("");
-                let val = it.next().unwrap_or("");
-                let b = val == "1";
+            "set" => {
+                // A value this build cannot read is kept
+                // verbatim and changes nothing, like an unknown
+                // key: "set tray maybe" used to read as off and
+                // the line was then erased, flipping a switch
+                // the file never asked to flip. Only the exact
+                // forms serialize writes are consumed.
+                let key = tok.get(1).copied().unwrap_or("");
+                let val = tok.get(2).copied().unwrap_or("");
+                let b = match val {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                };
+                let exact = tok.len() == 3;
                 match key {
-                    "tray" => s.settings.tray = b,
-                    "focus" => s.settings.focus = b,
-                    "guard" => s.settings.guard = b,
-                    "autoboost" => s.settings.autoboost = b,
-                    "zoom" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            s.settings.zoom = v.clamp(80, 200);
+                    "tray" if exact => {
+                        if let Some(b) = b {
+                            s.settings.tray = b;
+                            keep = false;
                         }
                     }
-                    "limit_kb" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            s.settings.limit_kb = v.clamp(10, 100_000);
+                    "focus" if exact => {
+                        if let Some(b) = b {
+                            s.settings.focus = b;
+                            keep = false;
                         }
                     }
-                    "budget_mb" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            s.settings.budget_mb = v.min(10_000_000);
+                    "guard" if exact => {
+                        if let Some(b) = b {
+                            s.settings.guard = b;
+                            keep = false;
                         }
                     }
-                    "profile" => {
+                    "autoboost" if exact => {
+                        if let Some(b) = b {
+                            s.settings.autoboost = b;
+                            keep = false;
+                        }
+                    }
+                    "zoom" if exact => {
+                        // Out of range is kept, not clamped into
+                        // a different line on the next save.
+                        if let Ok(v) = val.parse::<u32>() {
+                            if (80..=200).contains(&v) {
+                                s.settings.zoom = v;
+                                keep = false;
+                            }
+                        }
+                    }
+                    "limit_kb" if exact => {
+                        if let Ok(v) = val.parse::<u32>() {
+                            if (10..=100_000).contains(&v) {
+                                s.settings.limit_kb = v;
+                                keep = false;
+                            }
+                        }
+                    }
+                    "budget_mb" if exact => {
+                        if let Ok(v) = val.parse::<u32>() {
+                            if v <= 10_000_000 {
+                                s.settings.budget_mb = v;
+                                keep = false;
+                            }
+                        }
+                    }
+                    "profile" if exact => {
                         if let Some(p) = dehex(val) {
-                            s.settings.profile = p;
+                            if p.len() <= MAX_PROFILE_NAME_LEN {
+                                s.settings.profile = p;
+                                keep = false;
+                            }
+                        }
+                    }
+                    "sort" if tok.len() == 4 => {
+                        // Key and direction land together or
+                        // not at all: a junk half is kept
+                        // verbatim and the order in force
+                        // stays, never a guessed direction.
+                        let desc = match tok[3] {
+                            "0" => Some(false),
+                            "1" => Some(true),
+                            _ => None,
+                        };
+                        if let (Some(k), Some(d)) = (SortKey::from_word(val), desc) {
+                            s.settings.sort = k;
+                            s.settings.sort_desc = d;
+                            keep = false;
                         }
                     }
                     // A key from a newer build (or a hand edit):
                     // keep the line, change nothing.
                     _ => {}
                 }
-                if matches!(
-                    key,
-                    "tray" | "focus" | "guard" | "autoboost" | "zoom" | "limit_kb" | "budget_mb" | "profile"
+            }
+            "mode" if tok.len() == 3 => {
+                if let (Some(p), Some(mode)) = (
+                    dehex(tok[1]).filter(|p| rule_path(p)),
+                    Mode::from_word(tok[2]),
                 ) {
-                    keep = false;
+                    // Free is kept verbatim, here and in a
+                    // profile alike: serialize never writes it,
+                    // and consuming it in one place while
+                    // keeping it in the other was the
+                    // inconsistency that lost lines on downgrade.
+                    if mode != Mode::Free {
+                        let p = p.to_lowercase();
+                        if s.modes.contains_key(&p) || s.modes.len() < MAX_RULES {
+                            s.modes.insert(p, mode);
+                            keep = false;
+                        }
+                    }
                 }
             }
-            Some("mode") => {
-                if let (Some(p), Some(m)) = (it.next().and_then(dehex), it.next()) {
-                    if let Some(mode) = Mode::from_word(m) {
-                        if mode != Mode::Free {
-                            s.modes.insert(p.to_lowercase(), mode);
+            "limit" if tok.len() == 3 => {
+                if let (Some(p), Ok(kb)) = (
+                    dehex(tok[1]).filter(|p| rule_path(p)),
+                    tok[2].parse::<u32>(),
+                ) {
+                    // Zero and out-of-range rates are kept,
+                    // not dropped or clamped away.
+                    if (10..=100_000).contains(&kb) {
+                        let p = p.to_lowercase();
+                        if s.limits.contains_key(&p) || s.limits.len() < MAX_RULES {
+                            s.limits.insert(p, kb);
+                            keep = false;
                         }
+                    }
+                }
+            }
+            "block" if tok.len() == 2 => {
+                if let Some(p) = dehex(tok[1]).filter(|p| rule_path(p)) {
+                    let p = p.to_lowercase();
+                    if s.blocked.contains_key(&p) || s.blocked.len() < MAX_RULES {
+                        s.blocked.insert(p, ());
                         keep = false;
                     }
                 }
             }
-            Some("limit") => {
-                if let (Some(p), Some(kb)) = (
-                    it.next().and_then(dehex),
-                    it.next().and_then(|v| v.parse::<u32>().ok()),
-                ) {
-                    if kb > 0 {
-                        s.limits.insert(p.to_lowercase(), kb.clamp(10, 100_000));
-                    }
-                    keep = false;
-                }
-            }
-            Some("block") => {
-                if let Some(p) = it.next().and_then(dehex) {
-                    s.blocked.insert(p.to_lowercase(), ());
-                    keep = false;
-                }
-            }
-            Some("profile") => {
-                if let Some(name) = it.next().and_then(dehex) {
-                    match it.next() {
-                        Some("mode") => {
-                            if let (Some(p), Some(m)) = (it.next().and_then(dehex), it.next()) {
-                                if let Some(mode) = Mode::from_word(m) {
-                                    if mode != Mode::Free {
-                                        let prof = profile_mut(&mut s.profiles, &name);
-                                        let p = p.to_lowercase();
-                                        prof.modes.retain(|(q, _)| q != &p);
-                                        prof.modes.push((p, mode));
+            "profile" if tok.len() >= 3 => {
+                if let Some(name) = dehex(tok[1]).filter(|n| n.len() <= MAX_PROFILE_NAME_LEN) {
+                    match tok[2] {
+                        "mode" if tok.len() == 5 => {
+                            if let (Some(p), Some(mode)) = (
+                                dehex(tok[3]).filter(|p| rule_path(p)),
+                                Mode::from_word(tok[4]),
+                            ) {
+                                if mode != Mode::Free {
+                                    let p = p.to_lowercase();
+                                    let full = profile_at
+                                        .get(&fold_profile_name(&name))
+                                        .is_some_and(|&i| {
+                                            !profile_idx[i].modes.contains_key(&p)
+                                                && s.profiles[i].modes.len() >= MAX_PROFILE_ENTRIES
+                                        });
+                                    if !full {
+                                        if let Some(i) = profile_for!(&name) {
+                                            match profile_idx[i].modes.get(&p) {
+                                                Some(&at) => {
+                                                    s.profiles[i].modes[at].1 = mode;
+                                                }
+                                                None => {
+                                                    profile_idx[i].modes.insert(
+                                                        p.clone(),
+                                                        s.profiles[i].modes.len(),
+                                                    );
+                                                    s.profiles[i].modes.push((p, mode));
+                                                }
+                                            }
+                                            keep = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "block" if tok.len() == 4 => {
+                            if let Some(p) = dehex(tok[3]).filter(|p| rule_path(p)) {
+                                let p = p.to_lowercase();
+                                let full =
+                                    profile_at.get(&fold_profile_name(&name)).is_some_and(|&i| {
+                                        !profile_idx[i].blocked.contains(&p)
+                                            && s.profiles[i].blocked.len() >= MAX_PROFILE_ENTRIES
+                                    });
+                                if !full {
+                                    if let Some(i) = profile_for!(&name) {
+                                        if profile_idx[i].blocked.insert(p.clone()) {
+                                            s.profiles[i].blocked.push(p);
+                                        }
                                         keep = false;
                                     }
                                 }
                             }
                         }
-                        Some("block") => {
-                            if let Some(p) = it.next().and_then(dehex) {
-                                let prof = profile_mut(&mut s.profiles, &name);
-                                let p = p.to_lowercase();
-                                if !prof.blocked.contains(&p) {
-                                    prof.blocked.push(p);
-                                }
-                                keep = false;
-                            }
-                        }
-                        Some("limit") => {
-                            if let (Some(p), Some(kb)) = (
-                                it.next().and_then(dehex),
-                                it.next().and_then(|v| v.parse::<u32>().ok()),
+                        "limit" if tok.len() == 5 => {
+                            if let (Some(p), Ok(kb)) = (
+                                dehex(tok[3]).filter(|p| rule_path(p)),
+                                tok[4].parse::<u32>(),
                             ) {
-                                if kb > 0 {
-                                    let prof = profile_mut(&mut s.profiles, &name);
+                                if (10..=100_000).contains(&kb) {
                                     let p = p.to_lowercase();
-                                    prof.limits.retain(|(q, _)| q != &p);
-                                    prof.limits.push((p, kb.clamp(10, 100_000)));
+                                    let full = profile_at
+                                        .get(&fold_profile_name(&name))
+                                        .is_some_and(|&i| {
+                                            !profile_idx[i].limits.contains_key(&p)
+                                                && s.profiles[i].limits.len() >= MAX_PROFILE_ENTRIES
+                                        });
+                                    if !full {
+                                        if let Some(i) = profile_for!(&name) {
+                                            match profile_idx[i].limits.get(&p) {
+                                                Some(&at) => {
+                                                    s.profiles[i].limits[at].1 = kb;
+                                                }
+                                                None => {
+                                                    profile_idx[i].limits.insert(
+                                                        p.clone(),
+                                                        s.profiles[i].limits.len(),
+                                                    );
+                                                    s.profiles[i].limits.push((p, kb));
+                                                }
+                                            }
+                                            keep = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "rate" if tok.len() == 4 => {
+                            if let Ok(kb) = tok[3].parse::<u32>() {
+                                if (10..=100_000).contains(&kb) {
+                                    if let Some(i) = profile_for!(&name) {
+                                        s.profiles[i].limit_kb = Some(kb);
+                                        keep = false;
+                                    }
+                                }
+                            }
+                        }
+                        "focus" if tok.len() == 4 => {
+                            if let Some(v @ ("0" | "1")) = tok.get(3).copied() {
+                                if let Some(i) = profile_for!(&name) {
+                                    s.profiles[i].focus = Some(v == "1");
+                                    keep = false;
+                                }
+                            }
+                        }
+                        "guard" if tok.len() == 4 => {
+                            if let Some(v @ ("0" | "1")) = tok.get(3).copied() {
+                                if let Some(i) = profile_for!(&name) {
+                                    s.profiles[i].guard = Some(v == "1");
+                                    keep = false;
+                                }
+                            }
+                        }
+                        "autoboost" if tok.len() == 4 => {
+                            if let Some(v @ ("0" | "1")) = tok.get(3).copied() {
+                                if let Some(i) = profile_for!(&name) {
+                                    s.profiles[i].autoboost = Some(v == "1");
+                                    keep = false;
+                                }
+                            }
+                        }
+                        "schedules" if tok.len() == 3 => {
+                            if let Some(i) = profile_for!(&name) {
+                                if s.profiles[i].schedules.is_none() {
+                                    s.profiles[i].schedules = Some(Vec::new());
                                 }
                                 keep = false;
                             }
                         }
-                        Some("empty") => {
-                            profile_mut(&mut s.profiles, &name);
+                        "sched" if tok.len() == 9 => {
+                            let parsed = (
+                                dehex(tok[3]).filter(|p| rule_path(p)),
+                                Mode::from_word(tok[4]),
+                                tok[5].parse::<u16>().ok(),
+                                tok[6].parse::<u16>().ok(),
+                                tok[7].parse::<u8>().ok(),
+                                match tok[8] {
+                                    "0" => Some(false),
+                                    "1" => Some(true),
+                                    _ => None,
+                                },
+                            );
+                            if let (
+                                Some(path),
+                                Some(mode),
+                                Some(start),
+                                Some(end),
+                                Some(days),
+                                Some(enabled),
+                            ) = parsed
+                            {
+                                if mode != Mode::Free
+                                    && start < 1440
+                                    && end <= 1440
+                                    && start != end
+                                    && days <= 0x7f
+                                {
+                                    let sc = Schedule {
+                                        path: path.to_lowercase(),
+                                        mode,
+                                        start_min: start,
+                                        end_min: end,
+                                        days,
+                                        enabled,
+                                    };
+                                    let key = (
+                                        sc.path.clone(),
+                                        sc.mode,
+                                        sc.start_min,
+                                        sc.end_min,
+                                        sc.days,
+                                        sc.enabled,
+                                    );
+                                    let full = profile_at
+                                        .get(&fold_profile_name(&name))
+                                        .is_some_and(|&i| {
+                                            !profile_idx[i].scheds.contains(&key)
+                                                && s.profiles[i]
+                                                    .schedules
+                                                    .as_ref()
+                                                    .is_some_and(|l| l.len() >= MAX_PROFILE_ENTRIES)
+                                        });
+                                    if !full {
+                                        if let Some(i) = profile_for!(&name) {
+                                            if profile_idx[i].scheds.insert(key) {
+                                                s.profiles[i]
+                                                    .schedules
+                                                    .get_or_insert_with(Vec::new)
+                                                    .push(sc);
+                                            }
+                                            keep = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "empty" if tok.len() == 3 && profile_for!(&name).is_some() => {
                             keep = false;
                         }
                         _ => {}
                     }
                 }
             }
-            Some("sched") => {
-                let path = it.next().and_then(dehex);
-                let mode = it.next().and_then(Mode::from_word);
-                let start = it.next().and_then(|v| v.parse::<u16>().ok());
-                let end = it.next().and_then(|v| v.parse::<u16>().ok());
-                let days = it.next().and_then(|v| v.parse::<u8>().ok());
-                let enabled = it.next().map(|v| v == "1").unwrap_or(true);
-                if let (Some(path), Some(mode), Some(start), Some(end), Some(days)) = (path, mode, start, end, days) {
-                    if mode != Mode::Free && start < 1440 && end <= 1440 && start != end {
-                        s.schedules.push(Schedule { path: path.to_lowercase(), mode, start_min: start, end_min: end, days: days & 0x7f, enabled });
+            "sched" if tok.len() == 6 || tok.len() == 7 => {
+                let parsed = (
+                    dehex(tok[1]).filter(|p| rule_path(p)),
+                    Mode::from_word(tok[2]),
+                    tok[3].parse::<u16>().ok(),
+                    tok[4].parse::<u16>().ok(),
+                    tok[5].parse::<u8>().ok(),
+                    // Absent means enabled (older files); a
+                    // present value must be exactly 0 or 1, or
+                    // the line is kept verbatim instead of
+                    // silently disabling the schedule.
+                    match tok.get(6).copied() {
+                        None => Some(true),
+                        Some("0") => Some(false),
+                        Some("1") => Some(true),
+                        Some(_) => None,
+                    },
+                );
+                if let (Some(path), Some(mode), Some(start), Some(end), Some(days), Some(enabled)) =
+                    parsed
+                {
+                    if mode != Mode::Free
+                        && start < 1440
+                        && end <= 1440
+                        && start != end
+                        && days <= 0x7f
+                        && s.schedules.len() < MAX_SCHEDULES
+                    {
+                        s.schedules.push(Schedule {
+                            path: path.to_lowercase(),
+                            mode,
+                            start_min: start,
+                            end_min: end,
+                            days,
+                            enabled,
+                        });
                         keep = false;
                     }
                 }
             }
             _ => {}
         }
-        if keep {
+        if keep && unknown.len() < MAX_UNKNOWN_LINES {
             unknown.push(line.to_string());
         }
     }
     // Exact duplicate schedule lines (a hand edit, a double
     // save) collapse to one; distinct windows for one app stay.
     s.schedules.sort_by(|a, b| {
-        a.path.cmp(&b.path).then(a.start_min.cmp(&b.start_min)).then(a.end_min.cmp(&b.end_min))
+        a.path
+            .cmp(&b.path)
+            .then(a.start_min.cmp(&b.start_min))
+            .then(a.end_min.cmp(&b.end_min))
     });
     s.schedules.dedup_by(|a, b| {
-        a.path == b.path && a.mode == b.mode && a.start_min == b.start_min && a.end_min == b.end_min && a.days == b.days && a.enabled == b.enabled
+        a.path == b.path
+            && a.mode == b.mode
+            && a.start_min == b.start_min
+            && a.end_min == b.end_min
+            && a.days == b.days
+            && a.enabled == b.enabled
     });
     (s, unknown)
 }
 
-fn profile_mut<'a>(profiles: &'a mut Vec<Profile>, name: &str) -> &'a mut Profile {
-    if let Some(i) = profiles.iter().position(|p| p.name == name) {
-        return &mut profiles[i];
-    }
-    profiles.push(Profile { name: name.to_string(), modes: Vec::new(), blocked: Vec::new(), limits: Vec::new() });
-    profiles.last_mut().unwrap()
+/// Profile-name folding for comparison only; the stored name
+/// keeps its typed casing. Greek final sigma folds to sigma,
+/// as case folding (not plain lowercasing) requires.
+fn fold_profile_name(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{03c2}' { '\u{03c3}' } else { c })
+        .collect()
+}
+
+/// One profile identity, letter case aside.
+pub fn same_profile_name(a: &str, b: &str) -> bool {
+    !a.is_empty() && fold_profile_name(a) == fold_profile_name(b)
 }
 
 #[cfg(test)]
@@ -492,9 +1191,17 @@ mod tests {
     }
 
     #[test]
-    fn rate_clamped() {
-        let s = parse("set limit_kb 99999999\n");
-        assert_eq!(s.settings.limit_kb, 100_000);
+    fn an_out_of_range_rate_is_kept_not_clamped() {
+        // Consuming and clamping rewrote the line on the next
+        // save; kept verbatim, it changes nothing this run and
+        // survives for whoever wrote it. Bounds are exact.
+        let (s, unknown) = parse_full("set limit_kb 99999999\n");
+        assert_eq!(s.settings.limit_kb, 100);
+        assert_eq!(unknown, vec!["set limit_kb 99999999"]);
+        assert_eq!(parse("set limit_kb 10\n").settings.limit_kb, 10);
+        assert_eq!(parse("set limit_kb 100000\n").settings.limit_kb, 100_000);
+        assert_eq!(parse("set limit_kb 9\n").settings.limit_kb, 100);
+        assert_eq!(parse("set limit_kb 100001\n").settings.limit_kb, 100);
     }
 
     #[test]
@@ -520,7 +1227,10 @@ mod tests {
         let text = "airo 2\nset limit_kb 250\nset future_flag 1\nset theme midnight\nweird line here\nmode 633a5c612e657865 boost\n";
         let (s, unknown) = parse_full(text);
         assert_eq!(s.settings.limit_kb, 250);
-        assert_eq!(unknown, vec!["set future_flag 1", "set theme midnight", "weird line here"]);
+        assert_eq!(
+            unknown,
+            vec!["set future_flag 1", "set theme midnight", "weird line here"]
+        );
         let out = serialize_with(&s, &unknown);
         assert!(out.contains("set future_flag 1\n"));
         assert!(out.contains("set theme midnight\n"));
@@ -544,7 +1254,10 @@ mod tests {
         let back = parse(&serialize(&s));
         assert_eq!(back.profiles.len(), 2);
         let gaming = back.profiles.iter().find(|p| p.name == "Gaming").unwrap();
-        assert_eq!(gaming.modes, vec![("c:\\game.exe".to_string(), Mode::Boost)]);
+        assert_eq!(
+            gaming.modes,
+            vec![("c:\\game.exe".to_string(), Mode::Boost)]
+        );
         assert_eq!(gaming.blocked, vec!["c:\\ads.exe".to_string()]);
         let work = back.profiles.iter().find(|p| p.name == "Work").unwrap();
         assert_eq!(work.modes, vec![("c:\\work.exe".to_string(), Mode::Limit)]);
@@ -561,6 +1274,11 @@ mod tests {
             modes: vec![("c:\\game.exe".into(), Mode::Boost)],
             blocked: vec!["c:\\ads.exe".into()],
             limits: vec![("c:\\game.exe".into(), 250)],
+            limit_kb: None,
+            focus: None,
+            guard: None,
+            autoboost: None,
+            schedules: None,
         };
         s.apply_profile(&p);
         assert_eq!(s.settings.limit_kb, 777);
@@ -569,6 +1287,288 @@ mod tests {
         assert_eq!(s.modes.len(), 1);
         assert_eq!(s.modes["c:\\game.exe"], Mode::Boost);
         assert!(s.blocked.contains_key("c:\\ads.exe"));
+    }
+
+    #[test]
+    fn changing_a_per_app_rate_ends_the_profile_label() {
+        let mut s = State::default();
+        s.limits.insert("c:\\game.exe".into(), 250);
+        s.settings.profile = "Gaming".into();
+        // Re-entering the rate in force changes nothing.
+        s.set_app_limit("c:\\game.exe", 250);
+        assert_eq!(s.settings.profile, "Gaming");
+        // Clearing a rate that is not set changes nothing.
+        s.set_app_limit("c:\\other.exe", 0);
+        assert_eq!(s.settings.profile, "Gaming");
+        // A real change ends the label: the live rules no
+        // longer match the profile they came from.
+        s.set_app_limit("c:\\game.exe", 500);
+        assert_eq!(s.limits["c:\\game.exe"], 500);
+        assert!(s.settings.profile.is_empty());
+        // Removing a rate is a change too, and rates clamp to
+        // the same bounds the file parser enforces.
+        s.settings.profile = "Gaming".into();
+        s.set_app_limit("c:\\game.exe", 0);
+        assert!(!s.limits.contains_key("c:\\game.exe"));
+        assert!(s.settings.profile.is_empty());
+        s.set_app_limit("c:\\game.exe", 5);
+        assert_eq!(s.limits["c:\\game.exe"], 10);
+        s.set_app_limit("c:\\game.exe", 999_999);
+        assert_eq!(s.limits["c:\\game.exe"], 100_000);
+    }
+
+    #[test]
+    fn a_profile_restores_the_shared_limit_rate_it_captured() {
+        // The shared rate is the effective cap for a Limit app
+        // with no rate of its own, so capture -> change ->
+        // apply must bring the saved cap back, through the
+        // file as well as in memory.
+        let mut s = State::default();
+        s.settings.limit_kb = 250;
+        s.modes.insert("c:\\work.exe".into(), Mode::Limit);
+        let p = s.capture("Work");
+        assert_eq!(p.limit_kb, Some(250));
+        let back = parse(&serialize(&State {
+            profiles: vec![p.clone()],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].limit_kb, Some(250));
+        s.set_limit_rate(1000);
+        assert_eq!(s.settings.limit_kb, 1000);
+        s.apply_profile(&back.profiles[0]);
+        assert_eq!(s.settings.limit_kb, 250);
+        assert_eq!(s.settings.profile, "Work");
+        // Editing the shared rate afterwards ends the label,
+        // like a per-app rate edit; re-entering it does not.
+        s.set_limit_rate(250);
+        assert_eq!(s.settings.profile, "Work");
+        s.set_limit_rate(500);
+        assert!(s.settings.profile.is_empty());
+        // Clamps match the parser bounds.
+        s.set_limit_rate(5);
+        assert_eq!(s.settings.limit_kb, 10);
+        s.set_limit_rate(999_999);
+        assert_eq!(s.settings.limit_kb, 100_000);
+        // A profile from before the rate was captured keeps
+        // the rate in force instead of inventing one.
+        let old = parse("profile 576f726b mode 633a5c612e657865 limit\n");
+        assert_eq!(old.profiles[0].limit_kb, None);
+        s.apply_profile(&old.profiles[0]);
+        assert_eq!(s.settings.limit_kb, 100_000);
+    }
+
+    #[test]
+    fn a_profile_restores_the_focus_it_captured() {
+        // Focus decides whether background apps share the
+        // capped budget at all, so capture -> flip -> apply
+        // must bring the saved switch back, through the file.
+        let mut s = State::default();
+        s.settings.focus = true;
+        let p = s.capture("Gaming");
+        assert_eq!(p.focus, Some(true));
+        let back = parse(&serialize(&State {
+            profiles: vec![p],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].focus, Some(true));
+        s.settings.profile = "Gaming".into();
+        // Setting the state in force keeps the label; a real
+        // flip ends it, like a rate edit does.
+        s.set_focus(true);
+        assert_eq!(s.settings.profile, "Gaming");
+        s.set_focus(false);
+        assert!(!s.settings.focus);
+        assert!(s.settings.profile.is_empty());
+        s.apply_profile(&back.profiles[0]);
+        assert!(s.settings.focus);
+        assert_eq!(s.settings.profile, "Gaming");
+        // A profile from before Focus was captured keeps the
+        // switch as it stands instead of inventing a state.
+        let old = parse("profile 576f726b mode 633a5c612e657865 limit\n");
+        assert_eq!(old.profiles[0].focus, None);
+        s.apply_profile(&old.profiles[0]);
+        assert!(s.settings.focus);
+        // A junk focus value is kept verbatim, never guessed,
+        // and does not mint a profile out of nothing.
+        let (junk, unknown) = parse_full("profile 576f726b focus maybe\n");
+        assert!(junk.profiles.is_empty());
+        assert_eq!(unknown.len(), 1);
+    }
+
+    #[test]
+    fn a_profile_restores_the_latency_guard_it_captured() {
+        // Guard scales the Focus budget, so capture -> flip ->
+        // apply must bring the saved switch back, through the
+        // file; the default is on, so save the off state.
+        let mut s = State::default();
+        s.settings.guard = false;
+        let p = s.capture("Gaming");
+        assert_eq!(p.guard, Some(false));
+        let back = parse(&serialize(&State {
+            profiles: vec![p],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].guard, Some(false));
+        s.settings.guard = true;
+        s.settings.profile = "Gaming".into();
+        // Setting the state in force keeps the label; a real
+        // flip ends it, like a Focus flip does.
+        s.set_guard(true);
+        assert_eq!(s.settings.profile, "Gaming");
+        s.set_guard(false);
+        assert!(!s.settings.guard);
+        assert!(s.settings.profile.is_empty());
+        s.settings.guard = true;
+        s.apply_profile(&back.profiles[0]);
+        assert!(!s.settings.guard);
+        assert_eq!(s.settings.profile, "Gaming");
+        // A profile from before Guard was captured keeps the
+        // switch as it stands instead of inventing a state.
+        let old = parse("profile 576f726b mode 633a5c612e657865 limit\n");
+        assert_eq!(old.profiles[0].guard, None);
+        s.settings.guard = true;
+        s.apply_profile(&old.profiles[0]);
+        assert!(s.settings.guard);
+        // A junk guard value is kept verbatim, never guessed,
+        // and does not mint a profile out of nothing.
+        let (junk, unknown) = parse_full("profile 576f726b guard maybe\n");
+        assert!(junk.profiles.is_empty());
+        assert_eq!(unknown.len(), 1);
+    }
+
+    #[test]
+    fn a_profile_restores_the_auto_boost_it_captured() {
+        // Auto-boost overlays a Boost on a foreground game, so
+        // capture -> flip -> apply must bring the saved switch
+        // back, through the file; the default is off, so save
+        // the on state.
+        let mut s = State::default();
+        s.settings.autoboost = true;
+        let p = s.capture("Gaming");
+        assert_eq!(p.autoboost, Some(true));
+        let back = parse(&serialize(&State {
+            profiles: vec![p],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].autoboost, Some(true));
+        s.settings.profile = "Gaming".into();
+        // Setting the state in force keeps the label; a real
+        // flip ends it, like a Guard flip does.
+        s.set_autoboost(true);
+        assert_eq!(s.settings.profile, "Gaming");
+        s.set_autoboost(false);
+        assert!(!s.settings.autoboost);
+        assert!(s.settings.profile.is_empty());
+        s.apply_profile(&back.profiles[0]);
+        assert!(s.settings.autoboost);
+        assert_eq!(s.settings.profile, "Gaming");
+        // A profile from before auto-boost was captured keeps
+        // the switch as it stands instead of inventing a state.
+        let old = parse("profile 576f726b mode 633a5c612e657865 limit\n");
+        assert_eq!(old.profiles[0].autoboost, None);
+        s.apply_profile(&old.profiles[0]);
+        assert!(s.settings.autoboost);
+        // A junk auto-boost value is kept verbatim, never
+        // guessed, and does not mint a profile out of nothing.
+        let (junk, unknown) = parse_full("profile 576f726b autoboost maybe\n");
+        assert!(junk.profiles.is_empty());
+        assert_eq!(unknown.len(), 1);
+    }
+
+    #[test]
+    fn a_profile_restores_the_schedules_it_captured() {
+        // A schedule overlays its mode on the manual rules, so
+        // capture -> change -> apply must bring the saved set
+        // back through the file, and a captured empty set must
+        // clear schedules added later, not read as "unknown".
+        let sc = Schedule {
+            path: "c:\\steam.exe".into(),
+            mode: Mode::Limit,
+            start_min: 1080,
+            end_min: 1380,
+            days: 0x1f,
+            enabled: true,
+        };
+        let mut s = State::default();
+        s.schedules.push(sc.clone());
+        let p = s.capture("Gaming");
+        assert_eq!(p.schedules, Some(vec![sc.clone()]));
+        let back = parse(&serialize(&State {
+            profiles: vec![p],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].schedules, Some(vec![sc.clone()]));
+        s.settings.profile = "Gaming".into();
+        // Re-saving the schedule in force keeps the label; a
+        // real change ends it, and clearing a missing one
+        // changes nothing.
+        s.set_schedule(sc.clone());
+        assert_eq!(s.settings.profile, "Gaming");
+        s.clear_schedule("c:\\other.exe");
+        assert_eq!(s.settings.profile, "Gaming");
+        s.clear_schedule("c:\\steam.exe");
+        assert!(s.schedules.is_empty());
+        assert!(s.settings.profile.is_empty());
+        s.apply_profile(&back.profiles[0]);
+        assert_eq!(s.schedules, vec![sc]);
+        // Captured-empty clears; pre-capture keeps.
+        let empty = State::default().capture("Clean");
+        let back = parse(&serialize(&State {
+            profiles: vec![empty],
+            ..State::default()
+        }));
+        assert_eq!(back.profiles[0].schedules, Some(Vec::new()));
+        s.apply_profile(&back.profiles[0]);
+        assert!(s.schedules.is_empty());
+        s.schedules.push(Schedule {
+            path: "c:\\steam.exe".into(),
+            mode: Mode::Boost,
+            start_min: 60,
+            end_min: 120,
+            days: 0x7f,
+            enabled: false,
+        });
+        let old = parse("profile 576f726b mode 633a5c612e657865 limit\n");
+        assert_eq!(old.profiles[0].schedules, None);
+        s.apply_profile(&old.profiles[0]);
+        assert_eq!(s.schedules.len(), 1);
+        // A junk schedule line is kept verbatim and mints no
+        // profile.
+        let (junk, unknown) =
+            parse_full("profile 576f726b sched 633a5c612e657865 limit 9 9 127 maybe\n");
+        assert!(junk.profiles.is_empty());
+        assert_eq!(unknown.len(), 1);
+    }
+
+    #[test]
+    fn a_tick_takes_the_rules_and_profile_names_only() {
+        let mut s = State::default();
+        s.settings.limit_kb = 250;
+        s.modes.insert("c:\\a.exe".into(), Mode::Limit);
+        s.limits.insert("c:\\a.exe".into(), 90);
+        s.blocked.insert("c:\\b.exe".into(), ());
+        s.schedules.push(Schedule {
+            path: "c:\\a.exe".into(),
+            mode: Mode::Boost,
+            start_min: 1080,
+            end_min: 1380,
+            days: 0x7f,
+            enabled: true,
+        });
+        let mut p = s.capture("Gaming");
+        p.modes.push(("c:\\c.exe".into(), Mode::Boost));
+        s.profiles = vec![p, s.capture("Work")];
+        let t = s.tick_rules();
+        assert_eq!(t.settings.limit_kb, 250);
+        assert_eq!(t.modes, s.modes);
+        assert_eq!(t.limits, s.limits);
+        assert_eq!(t.blocked, s.blocked);
+        assert_eq!(t.schedules, s.schedules);
+        // Names in saved order; the captured rules stay behind.
+        assert_eq!(t.profile_names, ["Gaming", "Work"]);
+        // Empty state stays empty, nothing invented.
+        let t = State::default().tick_rules();
+        assert!(t.modes.is_empty() && t.profile_names.is_empty() && t.schedules.is_empty());
     }
 
     #[test]
@@ -594,7 +1594,14 @@ mod tests {
 
     #[test]
     fn schedule_window_edges() {
-        let day = Schedule { path: "x".into(), mode: Mode::Limit, start_min: 1080, end_min: 1380, days: 0x7f, enabled: true };
+        let day = Schedule {
+            path: "x".into(),
+            mode: Mode::Limit,
+            start_min: 1080,
+            end_min: 1380,
+            days: 0x7f,
+            enabled: true,
+        };
         assert!(!day.active(0, 1079));
         assert!(day.active(0, 1080));
         assert!(day.active(0, 1379));
@@ -604,14 +1611,25 @@ mod tests {
         off.enabled = false;
         assert!(!off.active(0, 1200));
         // Zero-length window is not "always".
-        let empty = Schedule { start_min: 600, end_min: 600, ..day.clone() };
+        let empty = Schedule {
+            start_min: 600,
+            end_min: 600,
+            ..day.clone()
+        };
         assert!(!empty.active(0, 600));
     }
 
     #[test]
     fn schedule_wrapping_midnight_belongs_to_its_start_day() {
         // Friday 22:00 -> Saturday 06:00, Friday only.
-        let night = Schedule { path: "x".into(), mode: Mode::Limit, start_min: 1320, end_min: 360, days: 1 << 4, enabled: true };
+        let night = Schedule {
+            path: "x".into(),
+            mode: Mode::Limit,
+            start_min: 1320,
+            end_min: 360,
+            days: 1 << 4,
+            enabled: true,
+        };
         assert!(night.active(4, 1320)); // Friday 22:00
         assert!(night.active(4, 1439)); // Friday 23:59
         assert!(night.active(5, 0)); // Saturday 00:00, still Friday's window
@@ -623,7 +1641,14 @@ mod tests {
 
     #[test]
     fn schedule_day_labels() {
-        let mk = |days: u8| Schedule { path: "x".into(), mode: Mode::Limit, start_min: 0, end_min: 60, days, enabled: true };
+        let mk = |days: u8| Schedule {
+            path: "x".into(),
+            mode: Mode::Limit,
+            start_min: 0,
+            end_min: 60,
+            days,
+            enabled: true,
+        };
         assert_eq!(mk(0x7f).days_label(), "Every day");
         assert_eq!(mk(0x1f).days_label(), "Weekdays");
         assert_eq!(mk(0x60).days_label(), "Weekends");
@@ -639,14 +1664,325 @@ mod tests {
         assert_eq!(unknown.len(), 1);
     }
     #[test]
+    fn a_profile_name_is_one_preset_whatever_its_case() {
+        let mut s = State::default();
+        s.modes.insert("c:\\game.exe".into(), Mode::Boost);
+        assert!(s.save_profile("Gaming"));
+        s.modes.clear();
+        assert!(s.save_profile("gaming"));
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.profiles[0].name, "gaming");
+        assert!(s.profiles[0].modes.is_empty());
+        assert_eq!(s.settings.profile, "gaming");
+        assert!(s.save_profile("Work"));
+        assert_eq!(s.profiles.len(), 2);
+        // Greek: capital sigma folds to final sigma when
+        // lowercased, so plain lowercasing would split these.
+        assert!(same_profile_name(
+            "\u{039f}\u{0394}\u{039f}\u{03a3}",
+            "\u{03bf}\u{03b4}\u{03bf}\u{03c3}"
+        ));
+        assert!(!same_profile_name("Gaming", "Work"));
+        assert!(!same_profile_name("", ""));
+        assert!(!s.save_profile("  "));
+        assert_eq!(s.profiles.len(), 2);
+        // A file naming both casings loads as one profile, and
+        // deleting by either casing removes it and its label.
+        let text = format!(
+            "profile {} empty\nprofile {} rate 250\n",
+            hex("Gaming"),
+            hex("gaming")
+        );
+        let mut back = parse(&text);
+        assert_eq!(back.profiles.len(), 1);
+        assert_eq!(back.profiles[0].limit_kb, Some(250));
+        back.settings.profile = "GAMING".into();
+        back.delete_profile("gaming");
+        assert!(back.profiles.is_empty());
+        assert!(back.settings.profile.is_empty());
+    }
+
+    #[test]
     fn empty_profile_round_trips() {
         let mut s = State::default();
-        s.profiles.push(Profile { name: "clean".into(), modes: Vec::new(), blocked: Vec::new(), limits: Vec::new() });
+        s.profiles.push(Profile {
+            name: "clean".into(),
+            modes: Vec::new(),
+            blocked: Vec::new(),
+            limits: Vec::new(),
+            limit_kb: None,
+            focus: None,
+            guard: None,
+            autoboost: None,
+            schedules: None,
+        });
         s.settings.profile = "clean".into();
         let back = parse(&serialize_with(&s, &[]));
         assert_eq!(back.profiles.len(), 1);
         assert_eq!(back.profiles[0].name, "clean");
         assert!(back.profiles[0].modes.is_empty() && back.profiles[0].blocked.is_empty());
         assert_eq!(back.settings.profile, "clean");
+    }
+
+    #[test]
+    fn rules_for_non_file_paths_are_kept_not_enforced() {
+        // A hand-edited config naming the "system" pseudo-app or
+        // a relative name must not become a live rule: the
+        // firewall resolves relative names against the launch
+        // folder, and kernel traffic is not a file to limit.
+        // The lines survive verbatim; the real rule beside
+        // them still loads.
+        let text = format!(
+            "block {}\nmode {} limit\nblock {}\nsched {} limit 60 120 127 1\nblock {}\n",
+            hex("system"),
+            hex("chrome.exe"),
+            hex("c:\\apps\\chrome.exe"),
+            hex("system"),
+            hex("\\\\server\\share\\app.exe"),
+        );
+        let (s, unknown) = parse_full(&text);
+        // The UNC rule is kept, not enforced: enforcing it
+        // would send elevated Airo to a network share for a
+        // path planted in a file unelevated software writes.
+        assert_eq!(s.blocked.len(), 1);
+        assert!(s.blocked.contains_key("c:\\apps\\chrome.exe"));
+        assert!(s.modes.is_empty());
+        assert!(s.schedules.is_empty());
+        assert_eq!(unknown.len(), 4);
+        // Written back unchanged, so the hand edit is the
+        // user's to fix, not silently destroyed.
+        let out = serialize_with(&s, &unknown);
+        for line in &unknown {
+            assert!(out.contains(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_junk_setting_value_is_kept_not_read_as_off() {
+        // Defaults: tray on, guard on, focus/autoboost off.
+        // A hand-edited value outside the exact forms written
+        // must change nothing and survive verbatim, never
+        // flip a switch to off and vanish.
+        let text = "set tray maybe\nset guard yes\nset focus 2\nset zoom big\nset limit_kb -5\nset budget_mb lots\nset profile zz\nsched 633a5c612e657865 limit 60 120 127 maybe\nset tray 0\n";
+        let (s, unknown) = parse_full(text);
+        assert!(!s.settings.tray); // the real 0 still lands
+        assert!(s.settings.guard);
+        assert!(!s.settings.focus);
+        assert_eq!(s.settings.zoom, 100);
+        assert_eq!(s.settings.limit_kb, 100);
+        assert_eq!(s.settings.budget_mb, 0);
+        assert!(s.settings.profile.is_empty());
+        assert!(s.schedules.is_empty());
+        assert_eq!(unknown.len(), 8);
+        let out = serialize_with(&s, &unknown);
+        for line in &unknown {
+            assert!(out.contains(line), "{line}");
+        }
+        // And exact values still consume cleanly.
+        let (ok, unk) =
+            parse_full("set guard 0\nset zoom 125\nsched 633a5c612e657865 limit 60 120 127 0\n");
+        assert!(!ok.settings.guard);
+        assert_eq!(ok.settings.zoom, 125);
+        assert_eq!(ok.schedules.len(), 1);
+        assert!(!ok.schedules[0].enabled);
+        assert!(unk.is_empty());
+    }
+
+    #[test]
+    fn the_sort_order_survives_a_restart_as_one_choice() {
+        // Every heading, both directions, through the file.
+        for (key, desc) in [
+            (SortKey::Name, false),
+            (SortKey::Name, true),
+            (SortKey::Down, true),
+            (SortKey::Up, false),
+            (SortKey::Session, true),
+            (SortKey::Total, false),
+        ] {
+            let mut s = State::default();
+            s.settings.sort = key;
+            s.settings.sort_desc = desc;
+            let back = parse(&serialize(&s));
+            assert_eq!((back.settings.sort, back.settings.sort_desc), (key, desc));
+        }
+        // No line (an older file) keeps the busiest-first
+        // default; a junk half changes nothing and is kept.
+        let old = parse("airo 2\nset tray 1\n");
+        assert_eq!(
+            (old.settings.sort, old.settings.sort_desc),
+            (SortKey::Total, true)
+        );
+        for junk in [
+            "set sort name maybe\n",
+            "set sort sideways 1\n",
+            "set sort name\n",
+        ] {
+            let (s, unknown) = parse_full(junk);
+            assert_eq!(
+                (s.settings.sort, s.settings.sort_desc),
+                (SortKey::Total, true),
+                "{junk}"
+            );
+            assert_eq!(unknown.len(), 1, "{junk}");
+        }
+    }
+
+    #[test]
+    fn remove_all_rules_also_turns_auto_boost_off() {
+        // Auto-boost overlays a Boost on a foreground game, so
+        // a remove-all that left it on put a Boost straight
+        // back. Everything rule-shaped goes; saved profiles
+        // and plain preferences stay.
+        let mut s = State::default();
+        s.modes.insert("c:\\game.exe".into(), Mode::Boost);
+        s.blocked.insert("c:\\bad.exe".into(), ());
+        s.limits.insert("c:\\dl.exe".into(), 250);
+        s.schedules.push(Schedule {
+            path: "c:\\dl.exe".into(),
+            mode: Mode::Limit,
+            start_min: 60,
+            end_min: 120,
+            days: 0x7f,
+            enabled: true,
+        });
+        s.settings.focus = true;
+        s.settings.autoboost = true;
+        s.settings.profile = "Gaming".into();
+        s.settings.limit_kb = 500;
+        s.settings.budget_mb = 9000;
+        s.save_profile("Gaming");
+        s.remove_all_rules();
+        assert!(s.modes.is_empty() && s.blocked.is_empty());
+        assert!(s.limits.is_empty() && s.schedules.is_empty());
+        assert!(!s.settings.focus && !s.settings.autoboost);
+        assert!(s.settings.profile.is_empty());
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.settings.limit_kb, 500);
+        assert_eq!(s.settings.budget_mb, 9000);
+        assert!(s.settings.guard && s.settings.tray);
+        // Through the file too: no rule lines survive.
+        let back = parse(&serialize(&s));
+        assert!(back.modes.is_empty() && !back.settings.autoboost);
+    }
+
+    #[test]
+    fn a_known_line_with_extra_tokens_is_kept_verbatim() {
+        // Every line shape serialize writes, plus one extra
+        // token: none is consumed, none changes state, all
+        // survive for the build that meant them.
+        let a = hex("c:\\a.exe");
+        let prof = hex("Gaming");
+        let lines = [
+            "airo 2 extra".to_string(),
+            "set tray 0 extra".to_string(),
+            "set sort name 1 extra".to_string(),
+            format!("mode {a} boost extra"),
+            format!("limit {a} 250 extra"),
+            format!("block {a} extra"),
+            format!("profile {prof} mode {a} boost extra"),
+            format!("profile {prof} block {a} extra"),
+            format!("profile {prof} limit {a} 250 extra"),
+            format!("profile {prof} rate 250 extra"),
+            format!("profile {prof} focus 1 extra"),
+            format!("profile {prof} schedules extra"),
+            format!("profile {prof} sched {a} limit 60 120 127 1 extra"),
+            format!("profile {prof} empty extra"),
+            format!("sched {a} limit 60 120 127 1 extra"),
+            // A trailing space is an extra empty token too.
+            "set tray 0 ".to_string(),
+        ];
+        let text = lines.join("\n") + "\n";
+        let (s, unknown) = parse_full(&text);
+        assert_eq!(unknown.len(), lines.len(), "{unknown:?}");
+        assert!(s.settings.tray, "extra-token line flipped tray");
+        assert!(s.modes.is_empty() && s.blocked.is_empty());
+        assert!(s.limits.is_empty() && s.schedules.is_empty());
+        assert!(s.profiles.is_empty());
+        // The exact shapes beside them still load.
+        let (s, unknown) = parse_full(&format!(
+            "airo 2\nset tray 0\nmode {a} boost\nsched {a} limit 60 120 127\n"
+        ));
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(!s.settings.tray);
+        assert_eq!(s.modes.len(), 1);
+        assert_eq!(s.schedules.len(), 1);
+        assert!(s.schedules[0].enabled, "absent enabled means on");
+    }
+
+    #[test]
+    fn free_and_zero_limit_lines_are_kept_the_same_everywhere() {
+        let a = hex("c:\\a.exe");
+        let prof = hex("Gaming");
+        let text = format!(
+            "mode {a} free\nlimit {a} 0\nprofile {prof} mode {a} free\nprofile {prof} limit {a} 0\nprofile {prof} rate 0\nlimit {a} 9\nlimit {a} 100001\n"
+        );
+        let (s, unknown) = parse_full(&text);
+        assert_eq!(unknown.len(), 7, "{unknown:?}");
+        assert!(s.modes.is_empty() && s.limits.is_empty());
+        assert!(s.profiles.is_empty(), "kept lines mint no profile");
+        // Exact bounds load.
+        let (s, unknown) = parse_full(&format!("limit {a} 10\nprofile {prof} rate 100000\n"));
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(s.limits["c:\\a.exe"], 10);
+        assert_eq!(s.profiles[0].limit_kb, Some(100_000));
+    }
+
+    #[test]
+    fn unc_rule_paths_are_kept_not_enforced() {
+        for path in [
+            "\\\\server\\share\\app.exe",
+            "\\\\?\\UNC\\server\\share\\app.exe",
+            "\\\\?\\unc\\server\\share\\app.exe",
+        ] {
+            let (s, unknown) = parse_full(&format!("block {}\n", hex(path)));
+            assert!(s.blocked.is_empty(), "{path}");
+            assert_eq!(unknown.len(), 1, "{path}");
+        }
+        // The verbatim drive form is local and still enforced.
+        let (s, unknown) = parse_full(&format!("block {}\n", hex("\\\\?\\c:\\apps\\a.exe")));
+        assert_eq!(s.blocked.len(), 1);
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn parse_caps_keep_the_excess_verbatim() {
+        // Profiles: exactly MAX_PROFILES load, the next line
+        // is kept verbatim and mints nothing.
+        let mut text = String::new();
+        for i in 0..=MAX_PROFILES {
+            text.push_str(&format!("profile {} empty\n", hex(&format!("p{i}"))));
+        }
+        let (s, unknown) = parse_full(&text);
+        assert_eq!(s.profiles.len(), MAX_PROFILES);
+        assert_eq!(unknown.len(), 1);
+        // Rules: exactly MAX_RULES load.
+        let mut text = String::new();
+        for i in 0..=MAX_RULES {
+            text.push_str(&format!("block {}\n", hex(&format!("c:\\a{i}.exe"))));
+        }
+        let (s, unknown) = parse_full(&text);
+        assert_eq!(s.blocked.len(), MAX_RULES);
+        assert_eq!(unknown.len(), 1);
+        // Replacing an existing rule at the cap still loads.
+        let (s, unknown) = parse_full(&format!("{}mode {} boost\n", text, hex("c:\\a0.exe")));
+        assert_eq!(s.modes.len(), 1);
+        assert_eq!(unknown.len(), 1);
+        // Unknown lines themselves are capped.
+        let text = "junk\n".repeat(MAX_UNKNOWN_LINES + 5);
+        let (_, unknown) = parse_full(&text);
+        assert_eq!(unknown.len(), MAX_UNKNOWN_LINES);
+        // Path and profile-name lengths are exact bounds.
+        let long_path = format!("c:\\{}.exe", "a".repeat(MAX_PATH_LEN));
+        let (s, unknown) = parse_full(&format!("block {}\n", hex(&long_path)));
+        assert!(s.blocked.is_empty());
+        assert_eq!(unknown.len(), 1);
+        let long_name = "n".repeat(MAX_PROFILE_NAME_LEN + 1);
+        let (s, unknown) = parse_full(&format!("profile {} empty\n", hex(&long_name)));
+        assert!(s.profiles.is_empty());
+        assert_eq!(unknown.len(), 1);
+        let name = "n".repeat(MAX_PROFILE_NAME_LEN);
+        let (s, unknown) = parse_full(&format!("profile {} empty\n", hex(&name)));
+        assert_eq!(s.profiles.len(), 1);
+        assert!(unknown.is_empty());
     }
 }

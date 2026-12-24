@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 //! Benchmarks for the pure hot paths, runnable on any host:
-//! `cargo run --release --bin bench`. Numbers go in AUDIT.md.
+//! `cargo run --release --bin bench`.
 //!
 //! Everything here is the logic the packet engine and the UI
 //! run per packet or per paint, so a regression shows up as a
@@ -13,9 +13,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use crate::core::pkt;
+use crate::core::settings::SortKey;
 use crate::core::shape::{split_budget, Pacer};
 use crate::core::usage::Usage;
-use crate::core::settings::SortKey;
 use crate::model::AppRow;
 
 #[path = "../core/mod.rs"]
@@ -34,7 +34,10 @@ fn bench<F: FnMut()>(name: &str, iters: u32, mut f: F) {
     }
     let dt = t0.elapsed();
     let ns = dt.as_nanos() as f64 / iters as f64;
-    println!("{name:<44} {ns:>10.1} ns/op   ({iters} iters, {:.1} ms total)", dt.as_secs_f64() * 1000.0);
+    println!(
+        "{name:<44} {ns:>10.1} ns/op   ({iters} iters, {:.1} ms total)",
+        dt.as_secs_f64() * 1000.0
+    );
 }
 
 fn tcp_packet(payload: usize) -> Vec<u8> {
@@ -101,11 +104,20 @@ fn main() {
             limit_kb: 100,
             running: true,
             focus_share: None,
-            hist: Vec::new(),
-            long_hist: Vec::new(),
+            long_hist: std::sync::Arc::default(),
             scheduled: None,
         })
         .collect();
+    // The Apps list held still under the pointer: 500 rows
+    // put back into the remembered order, every repaint.
+    let frozen: Vec<String> = apps.iter().map(|a| a.path.clone()).collect();
+    let reversed: Vec<&AppRow> = apps.iter().rev().collect();
+    bench("hold_order (500 rows, reversed)", 2_000, || {
+        let mut rows = reversed.clone();
+        crate::model::hold_order(&mut rows, &frozen, |a| &a.path);
+        black_box(rows);
+    });
+
     bench("sort 500 AppRows by total speed", 2_000, || {
         let mut v = apps.clone();
         v.sort_by(|a, b| AppRow::order(a, b, SortKey::Total, true));
@@ -115,7 +127,13 @@ fn main() {
     let mut u = Usage::default();
     for d in 0..30u32 {
         for i in 0..40 {
-            u.add(d, &format!("c:\\app{i}.exe"), &format!("app{i}.exe"), 1_000_000, 200_000);
+            u.add(
+                d,
+                &format!("c:\\app{i}.exe"),
+                &format!("app{i}.exe"),
+                1_000_000,
+                200_000,
+            );
         }
     }
     // add() runs per pid per tick: measure it in place, not on a
@@ -128,13 +146,17 @@ fn main() {
     });
     // The 0.2.0 add(): two linear scans with string compares, no
     // clone in the loop (the scan is what the sampler paid).
-    bench("usage::add, 0.2.0 linear scan (for reference)", 200_000, || {
-        let day = 29u32;
-        let path = "c:\\app7.exe";
-        let di = u.days.iter().position(|d| d.day == day).unwrap();
-        let ai = u.days[di].apps.iter().position(|a| a.path == path).unwrap();
-        black_box((di, ai));
-    });
+    bench(
+        "usage::add, 0.2.0 linear scan (for reference)",
+        200_000,
+        || {
+            let day = 29u32;
+            let path = "c:\\app7.exe";
+            let di = u.days.iter().position(|d| d.day == day).unwrap();
+            let ai = u.days[di].apps.iter().position(|a| a.path == path).unwrap();
+            black_box((di, ai));
+        },
+    );
     bench("usage::export_csv (30 days x 40 apps)", 500, || {
         black_box(crate::core::usage::export_csv(black_box(&u)));
     });

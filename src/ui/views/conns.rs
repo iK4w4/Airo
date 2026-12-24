@@ -1,5 +1,5 @@
 //! Connections: where each app is talking, names first. The
-//! toolbar's search filters by app, name, address or protocol;
+//! toolbar's search filters by app, name, address, protocol or state;
 //! clicking an app narrows the list to that app.
 
 use crate::core::fmt;
@@ -18,39 +18,94 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let rh = layout::conn_row_height(s);
     let cols = layout::conn_cols(body, s);
 
-    // Headings.
+    // Headings. Hovering one explains it in plain words;
+    // the region takes no clicks and no Tab stop, like the
+    // Latency tiles.
     let hh = sc(layout::LIST_HEAD_H);
     let y = body.y;
-    p.text(Rect::new(cols.app.x, y, cols.app.w, hh), "APP", p.fonts.small, theme::FAINT);
-    p.text(Rect::new(cols.remote.x, y, cols.remote.w, hh), "REMOTE", p.fonts.small, theme::FAINT);
-    p.text(Rect::new(cols.proto.x, y, cols.proto.w, hh), "PROTOCOL", p.fonts.small, theme::FAINT);
-    p.text_right(Rect::new(cols.age.x, y, cols.age.w, hh), "AGE", p.fonts.small, theme::FAINT);
-    p.line(body.x + pad, y + hh - 1, body.right() - pad, y + hh - 1, theme::BORDER);
+    let head_cols = [
+        (cols.app, false),
+        (cols.remote, false),
+        (cols.proto, false),
+        (cols.age, true),
+    ];
+    for ((col, right), (label, tip)) in head_cols.into_iter().zip(fmt::CONN_HEADINGS) {
+        let r = Rect::new(col.x, y, col.w, hh);
+        if right {
+            p.text_right(r, label, p.fonts.small, theme::FAINT);
+        } else {
+            p.text(r, label, p.fonts.small, theme::FAINT);
+        }
+        ui.push(r, Act::None);
+        ui.tip(tip);
+    }
+    p.line(
+        body.x + pad,
+        y + hh - 1,
+        body.right() - pad,
+        y + hh - 1,
+        theme::BORDER,
+    );
 
     let list = Rect::new(body.x, y + hh, body.w, (body.h - hh).max(0));
     let q = ui.search().to_lowercase();
     let rows: Vec<&ConnRow> = snap
         .conns
         .iter()
-        .filter(|c| ui.conn_filter.as_ref().map(|f| *f == c.path).unwrap_or(true))
+        .filter(|c| {
+            ui.conn_filter
+                .as_ref()
+                .map(|f| *f == c.path)
+                .unwrap_or(true)
+        })
         .filter(|c| {
             q.is_empty()
-                || c.app.to_lowercase().contains(&q)
-                || c.remote_ip.contains(&q)
-                || format!("{}:{}", c.remote_ip, c.remote_port).contains(&q)
-                || c.remote_name.as_ref().map(|n| n.contains(&q)).unwrap_or(false)
-                || c.proto.to_lowercase().contains(&q)
+                || fmt::contains_lower(&c.app, &q)
+                || fmt::addr_matches(&c.remote_ip, c.remote_port, &q)
+                || c.remote_name
+                    .as_ref()
+                    .map(|n| fmt::contains_lower(n, &q))
+                    .unwrap_or(false)
+                || fmt::proto_matches(c.proto, c.state, &q)
         })
         .collect();
-    ui.conn_rows = rows.iter().map(|c| (c.path.clone(), c.remote_ip.clone(), c.remote_name.clone(), c.remote_port)).collect();
+    ui.conn_rows = rows
+        .iter()
+        .map(|c| {
+            (
+                c.path.clone(),
+                c.remote_ip.clone(),
+                c.remote_name.clone(),
+                c.remote_port,
+            )
+        })
+        .collect();
 
     if rows.is_empty() {
         if !q.is_empty() {
-            chrome::empty(p, ui, list, &format!("No connections match \u{201c}{}\u{201d}", ui.search()), "Search matches app names, host names, addresses and protocols.");
+            chrome::empty(
+                p,
+                ui,
+                list,
+                &format!("No connections match \u{201c}{}\u{201d}", ui.search()),
+                "Search matches app names, host names, addresses, protocols and states.",
+            );
         } else if ui.conn_filter.is_some() {
-            chrome::empty(p, ui, list, "This app has no open connections", "Clear the filter to see every app.");
+            chrome::empty(
+                p,
+                ui,
+                list,
+                "This app has no open connections",
+                "Clear the filter to see every app.",
+            );
         } else {
-            chrome::empty(p, ui, list, "No open connections", "");
+            chrome::empty(
+                p,
+                ui,
+                list,
+                "No open connections",
+                fmt::CONNECTIONS_EMPTY_HINT,
+            );
         }
         return;
     }
@@ -72,15 +127,38 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let hov = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
         ui.push_ctx(rr, Act::None, Act::ConnMenu(i));
         if hov {
-            p.round(Rect::new(rr.x + pad / 2, rr.y + sc(2), rr.w - pad - sc(6), rr.h - sc(4)), sc(7), theme::SURFACE, None);
+            p.round(
+                Rect::new(
+                    rr.x + pad / 2,
+                    rr.y + sc(2),
+                    rr.w - pad - sc(6),
+                    rr.h - sc(4),
+                ),
+                sc(7),
+                theme::SURFACE,
+                None,
+            );
         }
 
         // App: click to show only this app.
         let ar = Rect::new(cols.app.x, rr.y, cols.app.w, rh);
         let aidx = ui.next();
         let app_hov = ui.conn_filter.is_none() && ui.hovered(aidx);
-        let name = c.app.get(..c.app.len().saturating_sub(4)).filter(|_| c.app.to_lowercase().ends_with(".exe")).unwrap_or(&c.app);
-        p.text(ar, name, p.fonts.text, if app_hov { theme::ACCENT_SOFT } else { theme::TEXT });
+        let name = c
+            .app
+            .get(..c.app.len().saturating_sub(4))
+            .filter(|_| c.app.to_lowercase().ends_with(".exe"))
+            .unwrap_or(&c.app);
+        p.text(
+            ar,
+            name,
+            p.fonts.text,
+            if app_hov {
+                theme::ACCENT_SOFT
+            } else {
+                theme::TEXT
+            },
+        );
         if ui.conn_filter.is_none() {
             ui.push_ctx(ar, Act::ConnFilter(c.path.clone()), Act::ConnMenu(i));
         }
@@ -94,17 +172,46 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         match &c.remote_name {
             Some(n) => {
                 let nw = p.text_width(n, p.fonts.text).min(cols.remote.w);
-                p.text(Rect::new(cols.remote.x, rr.y, nw, rh), n, p.fonts.text, theme::TEXT);
+                p.text(
+                    Rect::new(cols.remote.x, rr.y, nw, rh),
+                    n,
+                    p.fonts.text,
+                    theme::TEXT,
+                );
                 let rest = cols.remote.w - nw - sc(10);
                 if rest > sc(40) {
-                    p.text(Rect::new(cols.remote.x + nw + sc(10), rr.y, rest, rh), &addr, p.fonts.small, theme::FAINT);
+                    p.text(
+                        Rect::new(cols.remote.x + nw + sc(10), rr.y, rest, rh),
+                        &addr,
+                        p.fonts.small,
+                        theme::FAINT,
+                    );
                 }
             }
-            None => p.text(Rect::new(cols.remote.x, rr.y, cols.remote.w, rh), &addr, p.fonts.num, theme::MUTED),
+            None => p.text(
+                Rect::new(cols.remote.x, rr.y, cols.remote.w, rh),
+                &addr,
+                p.fonts.num,
+                theme::MUTED,
+            ),
         }
-        let proto = if c.state.is_empty() || c.state == "Established" { c.proto.to_string() } else { format!("{} \u{b7} {}", c.proto, c.state) };
-        p.text(Rect::new(cols.proto.x, rr.y, cols.proto.w, rh), &proto, p.fonts.small, theme::MUTED);
-        p.text_right(Rect::new(cols.age.x, rr.y, cols.age.w, rh), &fmt::age(c.age_secs), p.fonts.num, theme::FAINT);
+        let proto = if c.state.is_empty() || c.state == "Established" {
+            c.proto.to_string()
+        } else {
+            format!("{} \u{b7} {}", c.proto, c.state)
+        };
+        p.text(
+            Rect::new(cols.proto.x, rr.y, cols.proto.w, rh),
+            &proto,
+            p.fonts.small,
+            theme::MUTED,
+        );
+        p.text_right(
+            Rect::new(cols.age.x, rr.y, cols.age.w, rh),
+            &fmt::age(c.age_secs),
+            p.fonts.num,
+            theme::FAINT,
+        );
     }
     ui.clip = None;
     p.restore(saved);

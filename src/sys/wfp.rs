@@ -2,10 +2,15 @@
 //! layers, keyed by app path. Persistent, verified, exact-key
 //! removal. No firewall UI, no command line: straight fwpuclnt.
 
-use windows_sys::Win32::Foundation::{HANDLE, FWP_E_ALREADY_EXISTS};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
-use windows_sys::core::GUID;
+
+use crate::core::policy::{
+    classify_filter, unblock_step, FilterFacts, FilterReadback, UnblockStep,
+    FWP_E_FILTER_NOT_FOUND, SWEEP_ENUM_FLAGS, WFP_TXN_WAIT_MS,
+};
 
 use super::wide;
 
@@ -44,7 +49,12 @@ fn filter_key(path: &str, layer: usize) -> GUID {
     }
     let mut data4 = [0u8; 8];
     data4.copy_from_slice(&h2.to_le_bytes());
-    GUID { data1: (h >> 32) as u32, data2: (h >> 16) as u16, data3: h as u16, data4 }
+    GUID {
+        data1: (h >> 32) as u32,
+        data2: (h >> 16) as u16,
+        data3: h as u16,
+        data4,
+    }
 }
 
 impl Wfp {
@@ -58,10 +68,20 @@ impl Wfp {
                 description: desc.as_mut_ptr(),
             },
             flags: 0,
+            // Bounded lock wait (see core::policy): the
+            // zeroed default waits 15 seconds for the
+            // transaction lock on the one control thread.
+            txnWaitTimeoutInMSec: WFP_TXN_WAIT_MS,
             ..unsafe { std::mem::zeroed() }
         };
         let rc = unsafe {
-            FwpmEngineOpen0(std::ptr::null(), RPC_C_AUTHN_WINNT, std::ptr::null(), &session, &mut engine)
+            FwpmEngineOpen0(
+                std::ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                std::ptr::null(),
+                &session,
+                &mut engine,
+            )
         };
         if rc != 0 {
             return Err(format!("filter engine open failed ({rc})"));
@@ -91,23 +111,54 @@ impl Wfp {
 
     /// Add all four block filters in one transaction; verify by
     /// read-back; on any failure abort and leave nothing behind.
-    pub fn block(&self, path: &str) -> Result<(), String> {
+    /// True when this call created or repaired at least one
+    /// filter (the block newly enforces, so the caller ends the
+    /// app's open connections); false when every filter already
+    /// read back exact (a healthy re-block must not reset
+    /// connections on every retry cadence).
+    pub fn block(&self, path: &str) -> Result<bool, String> {
         let wpath = wide(path);
         let mut appid: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
         let rc = unsafe { FwpmGetAppIdFromFileName0(wpath.as_ptr(), &mut appid) };
         if rc != 0 || appid.is_null() {
             return Err(format!("app id failed ({rc})"));
         }
-        let result = self.block_inner(path, appid);
+        // One repair pass: a stale filter of ours (disabled, or
+        // naming an app-id the path no longer resolves to) reads
+        // back under our key, so the add above it reports
+        // ALREADY_EXISTS and the app stays unblocked while the
+        // rule reads enforced. Delete only those keys and add
+        // fresh; a second stale read-back is a real failure and
+        // the caller keeps the rule queued for retry.
+        let mut repaired = false;
+        let result = loop {
+            match self.block_inner(path, appid) {
+                Err(BlockFailure::Stale(keys)) if !repaired => {
+                    repaired = true;
+                    self.remove_keys(&keys);
+                }
+                Err(BlockFailure::Stale(_)) => {
+                    break Err("block filter read back stale after repair".into());
+                }
+                Err(BlockFailure::Msg(e)) => break Err(e),
+                // A repair re-adds the stale keys, so `created`
+                // already covers it; OR both so the answer never
+                // depends on that overlap.
+                Ok(created) => break Ok(created || repaired),
+            }
+        };
         unsafe { FwpmFreeMemory0(&mut appid as *mut _ as *mut _) };
         result
     }
 
-    fn block_inner(&self, path: &str, appid: *mut FWP_BYTE_BLOB) -> Result<(), String> {
+    /// Ok(true) when at least one filter was created by this
+    /// call; Ok(false) when all four already existed and read
+    /// back exact.
+    fn block_inner(&self, path: &str, appid: *mut FWP_BYTE_BLOB) -> Result<bool, BlockFailure> {
         unsafe {
             let rc = FwpmTransactionBegin0(self.engine, 0);
             if rc != 0 {
-                return Err(format!("txn begin failed ({rc})"));
+                return Err(BlockFailure::Msg(format!("txn begin failed ({rc})")));
             }
             let mut added: Vec<GUID> = Vec::new();
             let mut name = wide("Airo block");
@@ -133,7 +184,9 @@ impl Wfp {
                     subLayerKey: SUBLAYER,
                     weight: FWP_VALUE0 {
                         r#type: FWP_UINT64,
-                        Anonymous: FWP_VALUE0_0 { uint64: &mut weight },
+                        Anonymous: FWP_VALUE0_0 {
+                            uint64: &mut weight,
+                        },
                     },
                     numFilterConditions: 1,
                     filterCondition: &mut cond,
@@ -143,10 +196,15 @@ impl Wfp {
                     },
                     ..std::mem::zeroed()
                 };
-                let rc = FwpmFilterAdd0(self.engine, &filter, std::ptr::null_mut(), std::ptr::null_mut());
+                let rc = FwpmFilterAdd0(
+                    self.engine,
+                    &filter,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
                 if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
                     FwpmTransactionAbort0(self.engine);
-                    return Err(format!("filter add failed ({rc})"));
+                    return Err(BlockFailure::Msg(format!("filter add failed ({rc})")));
                 }
                 // Only filters this call created may be removed
                 // on a later failure: deleting pre-existing ones
@@ -159,55 +217,111 @@ impl Wfp {
             let rc = FwpmTransactionCommit0(self.engine);
             if rc != 0 {
                 FwpmTransactionAbort0(self.engine);
-                return Err(format!("txn commit failed ({rc})"));
+                return Err(BlockFailure::Msg(format!("txn commit failed ({rc})")));
             }
             // Verify what Windows actually has: existence is not
-            // enough — a same-key filter with a different action
-            // (ALREADY_EXISTS above) must not read as our block.
-            for (i, _) in LAYERS.iter().enumerate() {
-                let key = &filter_key(path, i);
+            // enough. A same-key filter that is disabled, on the
+            // wrong layer, not persistent, or conditioned on a
+            // different app-id does not block this app, however
+            // block-shaped its action is.
+            let mut stale: Vec<GUID> = Vec::new();
+            for (i, layer) in LAYERS.iter().enumerate() {
+                let key = filter_key(path, i);
                 let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
-                let rc = FwpmFilterGetByKey0(self.engine, key, &mut got);
+                let rc = FwpmFilterGetByKey0(self.engine, &key, &mut got);
                 if rc != 0 || got.is_null() {
                     self.remove_keys(&added);
-                    return Err(format!("read-back failed ({rc})"));
+                    return Err(BlockFailure::Msg(format!("read-back failed ({rc})")));
                 }
-                let sub = (*got).subLayerKey;
-                let ours = (*got).action.r#type == FWP_ACTION_BLOCK
-                    && sub.data1 == SUBLAYER.data1
-                    && sub.data2 == SUBLAYER.data2
-                    && sub.data3 == SUBLAYER.data3
-                    && sub.data4 == SUBLAYER.data4;
+                let verdict = classify_filter(FilterFacts {
+                    in_our_sublayer: guid_eq(&(*got).subLayerKey, &SUBLAYER),
+                    layer_ok: guid_eq(&(*got).layerKey, layer),
+                    persistent: (*got).flags & FWPM_FILTER_FLAG_PERSISTENT != 0,
+                    disabled: (*got).flags & FWPM_FILTER_FLAG_DISABLED != 0,
+                    action_block: (*got).action.r#type == FWP_ACTION_BLOCK,
+                    condition_exact: condition_exact(&*got, appid),
+                });
                 FwpmFreeMemory0(&mut got as *mut _ as *mut _);
-                if !ours {
-                    self.remove_keys(&added);
-                    return Err("a different filter already uses this key".into());
+                match verdict {
+                    FilterReadback::Exact => {}
+                    FilterReadback::Foreign => {
+                        self.remove_keys(&added);
+                        return Err(BlockFailure::Msg(
+                            "a different filter already uses this key".into(),
+                        ));
+                    }
+                    FilterReadback::StaleOurs => stale.push(key),
                 }
             }
-            Ok(())
+            if !stale.is_empty() {
+                // A filter this call just added reading back
+                // stale is a failure, not a repair: remove what
+                // this call created and let the retry queue own
+                // it. Pre-existing stale filters are ours to
+                // replace, so hand their keys to the caller.
+                if stale.iter().any(|k| added.iter().any(|a| guid_eq(k, a))) {
+                    self.remove_keys(&added);
+                    return Err(BlockFailure::Msg("block filter read back stale".into()));
+                }
+                return Err(BlockFailure::Stale(stale));
+            }
+            Ok(!added.is_empty())
         }
     }
 
     pub fn unblock(&self, path: &str) -> Result<(), String> {
-        // FWP_E_FILTER_NOT_FOUND: the only answer that proves
-        // absence. Any other error (engine dead, RPC failure)
-        // proves nothing, and treating it as "gone" left apps
-        // blocked while Airo said they were allowed.
-        const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
-        let keys: Vec<GUID> = (0..4).map(|i| filter_key(path, i)).collect();
-        self.remove_keys(&keys);
-        for key in &keys {
-            let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
-            let rc = unsafe { FwpmFilterGetByKey0(self.engine, key, &mut got) };
-            if rc == 0 && !got.is_null() {
-                unsafe { FwpmFreeMemory0(&mut got as *mut _ as *mut _) };
-                return Err("filter still present after removal".into());
-            }
-            if rc != FWP_E_FILTER_NOT_FOUND {
-                return Err(format!("could not verify filter removal ({rc})"));
+        // Ownership first, delete second: deleting by key
+        // removes whoever owns that GUID, and the old blind
+        // delete would have removed a foreign filter that
+        // happened to sit under our key (then reported the
+        // layer still blocked if the delete was refused).
+        // Only a filter read back in our sublayer is deleted;
+        // a foreign one means our block is already absent on
+        // that layer. After deleting, absence is verified the
+        // same way — any other answer (engine dead, RPC
+        // failure) proves nothing and the removal stays queued
+        // instead of reading as allowed while still blocked.
+        for i in 0..LAYERS.len() {
+            let key = filter_key(path, i);
+            match self.filter_step(&key) {
+                (UnblockStep::Gone | UnblockStep::LeaveForeign, _) => {}
+                (UnblockStep::DeleteOurs, _) => {
+                    let rc = unsafe { FwpmFilterDeleteByKey0(self.engine, &key) };
+                    if rc != 0 && rc != FWP_E_FILTER_NOT_FOUND {
+                        return Err(format!("filter removal failed ({rc})"));
+                    }
+                    match self.filter_step(&key) {
+                        (UnblockStep::Gone | UnblockStep::LeaveForeign, _) => {}
+                        (UnblockStep::DeleteOurs, _) => {
+                            return Err("filter still present after removal".into());
+                        }
+                        (UnblockStep::Unknown, rc) => {
+                            return Err(format!("could not verify filter removal ({rc})"));
+                        }
+                    }
+                }
+                (UnblockStep::Unknown, rc) => {
+                    return Err(format!("could not verify filter removal ({rc})"));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Read one filter key back and classify what unblocking
+    /// may do with it, with the raw result code for errors.
+    fn filter_step(&self, key: &GUID) -> (UnblockStep, u32) {
+        let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
+        let rc = unsafe { FwpmFilterGetByKey0(self.engine, key, &mut got) };
+        let ours = if rc == 0 && !got.is_null() {
+            Some(guid_eq(unsafe { &(*got).subLayerKey }, &SUBLAYER))
+        } else {
+            None
+        };
+        if !got.is_null() {
+            unsafe { FwpmFreeMemory0(&mut got as *mut _ as *mut _) };
+        }
+        (unblock_step(rc, ours), rc)
     }
 
     fn remove_keys(&self, keys: &[GUID]) {
@@ -220,7 +334,7 @@ impl Wfp {
 
     /// Remove every filter in our sublayer (startup hygiene and
     /// "remove all rules"). Only Airo's own filters can match.
-    pub fn sweep(&self) -> usize {
+    pub fn sweep(&self) -> Result<usize, String> {
         self.sweep_except(&[])
     }
 
@@ -228,12 +342,23 @@ impl Wfp {
     /// startup this replaces "sweep everything, then re-add":
     /// blocked apps no longer get a moment of network access
     /// while Airo starts.
-    pub fn sweep_except(&self, keep_paths: &[String]) -> usize {
-        let keep: Vec<GUID> = keep_paths.iter().flat_map(|p| (0..LAYERS.len()).map(move |i| filter_key(p, i))).collect();
+    pub fn sweep_except(&self, keep_paths: &[String]) -> Result<usize, String> {
+        // Hash set of GUID bytes: the keep list is checked
+        // against every enumerated filter on every retry, and a
+        // linear scan made that quadratic in blocked apps.
+        let keep: std::collections::HashSet<[u8; 16]> = keep_paths
+            .iter()
+            .flat_map(|p| (0..LAYERS.len()).map(move |i| guid_bytes(&filter_key(p, i))))
+            .collect();
         unsafe {
             let template = FWPM_FILTER_ENUM_TEMPLATE0 {
                 layerKey: std::mem::zeroed(),
                 enumType: FWP_FILTER_ENUM_FULLY_CONTAINED,
+                // Disabled filters included: the default
+                // enumeration hides them, and a disabled stale
+                // block of ours must not survive a sweep that
+                // reads as proven (see core::policy).
+                flags: SWEEP_ENUM_FLAGS,
                 actionMask: u32::MAX,
                 ..std::mem::zeroed()
             };
@@ -244,8 +369,14 @@ impl Wfp {
                 let mut t = template;
                 t.layerKey = layer;
                 let mut eh: HANDLE = std::ptr::null_mut();
-                if FwpmFilterCreateEnumHandle0(self.engine, &t, &mut eh) != 0 {
-                    continue;
+                let rc = FwpmFilterCreateEnumHandle0(self.engine, &t, &mut eh);
+                if rc != 0 {
+                    // A layer that cannot be listed proves
+                    // nothing about its filters: report the
+                    // sweep as failed so callers keep the
+                    // removals queued instead of believing
+                    // the apps are unblocked.
+                    return Err(format!("filter list failed ({rc})"));
                 }
                 // Collect first, delete after: deleting entries
                 // from under an open enum handle shifts the
@@ -257,12 +388,19 @@ impl Wfp {
                 loop {
                     let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
                     let mut n = 0u32;
-                    if FwpmFilterEnum0(self.engine, eh, 256, &mut entries, &mut n) != 0 || n == 0 {
+                    let rc = FwpmFilterEnum0(self.engine, eh, 256, &mut entries, &mut n);
+                    if rc != 0 {
+                        FwpmFilterDestroyEnumHandle0(self.engine, eh);
+                        return Err(format!("filter list failed ({rc})"));
+                    }
+                    if n == 0 {
                         break;
                     }
                     let slice = std::slice::from_raw_parts(entries, n as usize);
                     for &f in slice {
-                        if guid_eq(&(*f).subLayerKey, &SUBLAYER) && !keep.iter().any(|k| guid_eq(k, &(*f).filterKey)) {
+                        if guid_eq(&(*f).subLayerKey, &SUBLAYER)
+                            && !keep.contains(&guid_bytes(&(*f).filterKey))
+                        {
                             keys.push((*f).filterKey);
                         }
                     }
@@ -273,22 +411,118 @@ impl Wfp {
                 }
                 FwpmFilterDestroyEnumHandle0(self.engine, eh);
                 for k in keys {
-                    if FwpmFilterDeleteByKey0(self.engine, &k) == 0 {
+                    // Only ERROR_SUCCESS (or already-gone)
+                    // proves a filter was removed; any other
+                    // answer leaves an app blocked while the
+                    // sweep read as done.
+                    let rc = FwpmFilterDeleteByKey0(self.engine, &k);
+                    if rc == 0 || rc == FWP_E_FILTER_NOT_FOUND {
                         removed += 1;
+                    } else {
+                        return Err(format!("filter removal failed ({rc})"));
                     }
                 }
             }
-            removed
+            Ok(removed)
         }
     }
+}
+
+enum BlockFailure {
+    Msg(String),
+    /// Pre-existing filters in our sublayer that do not prove
+    /// this block; the caller deletes exactly these and retries.
+    Stale(Vec<GUID>),
+}
+
+/// The one condition a block filter must carry: ALE app-id,
+/// equal match, byte-blob value identical to the app-id Windows
+/// resolves for the path right now.
+unsafe fn condition_exact(filter: &FWPM_FILTER0, appid: *mut FWP_BYTE_BLOB) -> bool {
+    if filter.numFilterConditions != 1 || filter.filterCondition.is_null() || appid.is_null() {
+        return false;
+    }
+    let cond = &*filter.filterCondition;
+    if !guid_eq(&cond.fieldKey, &FWPM_CONDITION_ALE_APP_ID)
+        || cond.matchType != FWP_MATCH_EQUAL
+        || cond.conditionValue.r#type != FWP_BYTE_BLOB_TYPE
+    {
+        return false;
+    }
+    let blob = cond.conditionValue.Anonymous.byteBlob;
+    if blob.is_null() || (*blob).size != (*appid).size {
+        return false;
+    }
+    if (*blob).size == 0 {
+        return true;
+    }
+    if (*blob).data.is_null() || (*appid).data.is_null() {
+        return false;
+    }
+    std::slice::from_raw_parts((*blob).data, (*blob).size as usize)
+        == std::slice::from_raw_parts((*appid).data, (*appid).size as usize)
 }
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+/// A GUID as hashable bytes (GUID itself has no Hash impl).
+fn guid_bytes(g: &GUID) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&g.data1.to_le_bytes());
+    b[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    b[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    b[8..16].copy_from_slice(&g.data4);
+    b
+}
+
 impl Drop for Wfp {
     fn drop(&mut self) {
         unsafe { FwpmEngineClose0(self.engine) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guid_bytes_match_guid_equality_exactly() {
+        // Same path + layer: same key, same bytes (the sweep
+        // keep set must recognise its own filters).
+        let a = filter_key("c:\\a.exe", 0);
+        let b = filter_key("c:\\a.exe", 0);
+        assert!(guid_eq(&a, &b));
+        assert_eq!(guid_bytes(&a), guid_bytes(&b));
+        // Another layer or another path: different bytes, so a
+        // keep entry never shields a filter it does not name.
+        for other in [
+            filter_key("c:\\a.exe", 1),
+            filter_key("c:\\a.exe", 3),
+            filter_key("c:\\b.exe", 0),
+        ] {
+            assert!(!guid_eq(&a, &other));
+            assert_ne!(guid_bytes(&a), guid_bytes(&other));
+        }
+        // Every field lands in the bytes: flipping any one
+        // changes them.
+        let base = GUID {
+            data1: 1,
+            data2: 2,
+            data3: 3,
+            data4: [4; 8],
+        };
+        for flipped in [
+            GUID { data1: 9, ..base },
+            GUID { data2: 9, ..base },
+            GUID { data3: 9, ..base },
+            GUID {
+                data4: [9; 8],
+                ..base
+            },
+        ] {
+            assert_ne!(guid_bytes(&base), guid_bytes(&flipped));
+        }
     }
 }

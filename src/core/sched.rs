@@ -31,8 +31,16 @@ pub fn resolve(
 /// The schedule firing for this path right now, if one is.
 /// Last active wins, exactly as resolve() applies them: the
 /// schedule the UI names must be the one being enforced.
-pub fn firing<'a>(schedules: &'a [Schedule], path: &str, weekday: u8, minute: u16) -> Option<&'a Schedule> {
-    schedules.iter().rev().find(|s| s.path == path && s.active(weekday, minute))
+pub fn firing<'a>(
+    schedules: &'a [Schedule],
+    path: &str,
+    weekday: u8,
+    minute: u16,
+) -> Option<&'a Schedule> {
+    schedules
+        .iter()
+        .rev()
+        .find(|s| s.path == path && s.active(weekday, minute))
 }
 
 /// Minutes until this schedule's window closes, for "until 23:00"
@@ -74,7 +82,14 @@ mod tests {
     use super::*;
 
     fn sc(path: &str, mode: Mode, start: u16, end: u16, days: u8) -> Schedule {
-        Schedule { path: path.into(), mode, start_min: start, end_min: end, days, enabled: true }
+        Schedule {
+            path: path.into(),
+            mode,
+            start_min: start,
+            end_min: end,
+            days,
+            enabled: true,
+        }
     }
 
     #[test]

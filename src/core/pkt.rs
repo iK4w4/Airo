@@ -18,6 +18,28 @@ pub struct Pkt {
     pub ihl: usize,
     /// First fragment or unfragmented: ports are meaningful.
     pub has_ports: bool,
+    /// IP identification (v4 header ID, widened; v6 fragment
+    /// header ID). Only meaningful when `fragmented`.
+    pub frag_id: u32,
+    /// A fragment of a larger datagram (first or later), as
+    /// opposed to an unfragmented packet. The first fragment
+    /// carries the ports the later ones lack, so the engine
+    /// seeds its fragment cache from it (see
+    /// core::attrib::FragCache); without that, every later
+    /// fragment attributed to nobody and rode past caps and
+    /// Block unshaped and uncharged.
+    pub fragmented: bool,
+}
+
+/// What ties the fragments of one datagram together: family,
+/// protocol, both addresses in packet order (so the two
+/// directions seed separately), and the IP identification.
+pub type FragKey = (bool, u8, [u8; 16], [u8; 16], u32);
+
+impl Pkt {
+    pub fn frag_key(&self) -> FragKey {
+        (self.v6, self.proto, self.src, self.dst, self.frag_id)
+    }
 }
 
 /// Normalize an IPv4-mapped v6 address to a v4 key.
@@ -72,6 +94,10 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             cksum_off: 10,
             ihl,
             has_ports: !more_or_offset,
+            frag_id: u16::from_be_bytes([p[4], p[5]]) as u32,
+            // More-Fragments or a nonzero offset. Don't-
+            // Fragment (0x4000) alone is not fragmentation.
+            fragmented: frag & 0x2000 != 0 || more_or_offset,
         })
     } else if ver == 6 {
         if p.len() < 40 {
@@ -80,6 +106,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         let plen = u16::from_be_bytes([p[4], p[5]]) as usize;
         let mut next = p[6];
         let mut off = 40usize;
+        let mut frag_id = 0u32;
+        let mut fragmented = false;
         // Extension header chain.
         loop {
             match next {
@@ -96,6 +124,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                     }
                     next = p[off];
                     let frag = u16::from_be_bytes([p[off + 2], p[off + 3]]);
+                    frag_id = u32::from_be_bytes([p[off + 4], p[off + 5], p[off + 6], p[off + 7]]);
+                    fragmented = true;
                     if frag & 0xfff8 != 0 {
                         let mut src = [0u8; 16];
                         let mut dst = [0u8; 16];
@@ -114,6 +144,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                             cksum_off: 0,
                             ihl: 40,
                             has_ports: false,
+                            frag_id,
+                            fragmented,
                         });
                     }
                     off += 8;
@@ -150,6 +182,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             cksum_off: 0,
             ihl: off,
             has_ports: true,
+            frag_id,
+            fragmented,
         })
     } else {
         None
@@ -321,8 +355,8 @@ mod tests {
         p[0] = 0x60;
         p[4..6].copy_from_slice(&20u16.to_be_bytes());
         p[6] = 6; // tcp
-        // Traffic class low bits (ECN) = 0b10, in byte 1's
-        // high nibble; byte 1's low nibble is flow label.
+                  // Traffic class low bits (ECN) = 0b10, in byte 1's
+                  // high nibble; byte 1's low nibble is flow label.
         p[1] = 0x20; // ECN = 2 (ECT(0)), flow label high bits 0
         p[48] = 0x50;
         let k = parse(&p).unwrap();
@@ -342,6 +376,61 @@ mod tests {
         let (v6, n) = unmapped(true, a);
         assert!(!v6);
         assert_eq!(&n[..4], &[192, 168, 1, 5]);
+    }
+
+    #[test]
+    fn fragment_identity_is_exact() {
+        // Unfragmented, Don't-Fragment set: not a fragment.
+        let mut b = v4_tcp(100);
+        b[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        b[6] = 0x40;
+        let k = parse(&b).unwrap();
+        assert!(!k.fragmented);
+        assert_eq!(k.frag_id, 0x1234);
+        // First fragment: More-Fragments, offset zero, ports kept.
+        b[6] = 0x20;
+        let first = parse(&b).unwrap();
+        assert!(first.fragmented && first.has_ports);
+        assert_eq!((first.sport, first.dport), (1234, 80));
+        // Later fragment of the same datagram: same key, no ports.
+        b[6] = 0x00;
+        b[7] = 0xB9; // offset 185 units = 1480 bytes
+        let later = parse(&b).unwrap();
+        assert!(later.fragmented && !later.has_ports);
+        assert_eq!((later.sport, later.dport), (0, 0));
+        assert_eq!(later.frag_key(), first.frag_key());
+        assert_eq!(later.frag_key().4, 0x1234);
+        // A different ID is a different datagram.
+        b[5] = 0x35;
+        assert_ne!(parse(&b).unwrap().frag_key(), first.frag_key());
+    }
+
+    #[test]
+    fn v6_fragment_identity_is_exact() {
+        // 40-byte header, fragment header, then TCP.
+        let mut p = vec![0u8; 40 + 8 + 20];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&28u16.to_be_bytes());
+        p[6] = 44; // fragment header
+        p[8] = 0x20; // src 2001:...
+        p[24] = 0x20; // dst 2001:...
+        p[40] = 6; // next: tcp
+        p[44..48].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        p[48..50].copy_from_slice(&5555u16.to_be_bytes());
+        p[50..52].copy_from_slice(&443u16.to_be_bytes());
+        p[60] = 0x50;
+        // First fragment: offset zero, M bit set.
+        p[43] = 0x01;
+        let first = parse(&p).unwrap();
+        assert!(first.fragmented && first.has_ports);
+        assert_eq!(first.frag_id, 0xdead_beef);
+        assert_eq!((first.sport, first.dport), (5555, 443));
+        // Later fragment: offset 185 (0xB9 << 3), M clear.
+        p[42] = 0x05;
+        p[43] = 0xc8;
+        let later = parse(&p).unwrap();
+        assert!(later.fragmented && !later.has_ports);
+        assert_eq!(later.frag_key(), first.frag_key());
     }
 
     #[test]

@@ -4,8 +4,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::{ImageList_GetIcon, HIMAGELIST, ILD_TRANSPARENT};
@@ -39,16 +43,42 @@ pub fn create_time(pid: u32) -> Option<u64> {
         if h.is_null() {
             return None;
         }
-        let mut c = std::mem::zeroed();
-        let mut e = std::mem::zeroed();
-        let mut k = std::mem::zeroed();
-        let mut u = std::mem::zeroed();
-        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let t = create_time_of(h);
         CloseHandle(h);
-        if ok == 0 {
-            return None;
-        }
-        Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+        t
+    }
+}
+
+/// Create time of the process a handle refers to. A handle
+/// stays bound to its process object until closed, even after
+/// that process terminates; a pid does not — it is valid only
+/// until termination and can then be handed to another app.
+unsafe fn create_time_of(h: HANDLE) -> Option<u64> {
+    let mut c = std::mem::zeroed();
+    let mut e = std::mem::zeroed();
+    let mut k = std::mem::zeroed();
+    let mut u = std::mem::zeroed();
+    if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) == 0 {
+        return None;
+    }
+    Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+}
+
+/// Open `pid` and prove, on that same handle, that it is the
+/// process created at `created`. Checking the pid first and
+/// opening it second leaves a window where the pid is recycled
+/// and the action lands on a different app; verifying on the
+/// handle that will be acted on closes it. Caller closes.
+unsafe fn open_verified(pid: u32, created: u64, access: u32) -> Option<HANDLE> {
+    let h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return None;
+    }
+    if crate::core::attrib::may_act(created, create_time_of(h)) {
+        Some(h)
+    } else {
+        CloseHandle(h);
+        None
     }
 }
 
@@ -63,14 +93,56 @@ fn query_path(pid: u32) -> Option<String> {
         if h.is_null() {
             return None;
         }
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+        let path = path_of_handle(h);
         CloseHandle(h);
-        if ok == 0 {
+        path
+    }
+}
+
+/// Image path of the process a handle refers to. A path too
+/// long for the first buffer grows it once to the maximum
+/// instead of failing: an unidentified process gets no row,
+/// no usage and no rules, which is worse than one retry.
+unsafe fn path_of_handle(h: HANDLE) -> Option<String> {
+    let mut size = crate::core::attrib::PATH_BUF_FIRST;
+    loop {
+        let mut buf = vec![0u16; size];
+        let mut n = size as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0 {
+            return Some(String::from_utf16_lossy(&buf[..n as usize]));
+        }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
             return None;
         }
-        Some(String::from_utf16_lossy(&buf[..n as usize]))
+        size = crate::core::attrib::next_path_buf(size)?;
+    }
+}
+
+/// Identity of `pid`, read from ONE handle: create time and
+/// image path of the same process object. Reading them
+/// through two opens pairs the dead app's create time with
+/// the recycled pid's new path, and every check downstream
+/// then proves the wrong identity very convincingly.
+pub fn identity_of(pid: u32) -> Option<Identity> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let created = create_time_of(h);
+        let path = path_of_handle(h);
+        CloseHandle(h);
+        let created = created?;
+        let path = path?;
+        if path.is_empty() {
+            return None;
+        }
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        Some(Identity {
+            name,
+            path: path.to_lowercase(),
+            created,
+        })
     }
 }
 
@@ -82,7 +154,11 @@ impl ProcCache {
         // image path. It is listed as "System" so the per-app rows
         // add up to the header totals.
         if pid == SYSTEM_PID {
-            return Some(Identity { name: "System".into(), path: SYSTEM_PATH.into(), created: 0 });
+            return Some(Identity {
+                name: "System".into(),
+                path: SYSTEM_PATH.into(),
+                created: 0,
+            });
         }
         if let Some((id, _at)) = self.map.get(&pid) {
             // Verify identity on every hit: a recycled pid inside
@@ -94,13 +170,7 @@ impl ProcCache {
             }
             self.map.remove(&pid);
         }
-        let created = create_time(pid)?;
-        let path = query_path(pid).unwrap_or_default();
-        if path.is_empty() {
-            return None;
-        }
-        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
-        let id = Identity { name, path: path.to_lowercase(), created };
+        let id = identity_of(pid)?;
         self.map.insert(pid, (id.clone(), Instant::now()));
         Some(id)
     }
@@ -158,28 +228,24 @@ pub fn extract_icon(path: &str) -> HICON {
     }
 }
 
-/// Processes that must never be killed from here.
+/// Processes that must never be killed from here; the list
+/// itself lives in core so the menu can grey End process out
+/// with the same rule the kill path enforces.
 fn protected(name: &str) -> bool {
-    const LIST: [&str; 10] = [
-        "system", "registry", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe",
-        "lsass.exe", "smss.exe", "memory compression", "secure system",
-    ];
-    let n = name.to_lowercase();
-    LIST.iter().any(|p| n == *p)
+    crate::core::attrib::never_kill(name)
 }
 
-/// Kill every process of `path` and their children, deepest
-/// first. Returns how many were terminated.
-pub fn kill_tree(path: &str, self_pid: u32) -> usize {
-    let target = path.to_lowercase();
+/// One process snapshot: pid -> (parent pid, exe name). A
+/// snapshot entry carries no path and no create time, so it
+/// names a child only by those three values together.
+fn snapshot_processes() -> Option<HashMap<u32, (u32, String)>> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return 0;
+            return None;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        // pid -> (parent, exe name)
         let mut all: HashMap<u32, (u32, String)> = HashMap::new();
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
@@ -191,35 +257,86 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
             }
         }
         CloseHandle(snap);
+        Some(all)
+    }
+}
+
+/// Whether a snapshot child may join the kill set: never
+/// the kernel/system pids, never Airo itself, never a
+/// protected name. Roots get the same checks plus the
+/// target guard in kill_tree; child expansion used to skip
+/// the pid floor, so a child claim on pid 4 was only
+/// stopped by its name.
+fn child_killable(pid: u32, self_pid: u32, name: &str) -> bool {
+    pid > 4 && pid != self_pid && !protected(name)
+}
+
+/// Kill every process of `path` and their children, deepest
+/// first. Returns how many were terminated.
+pub fn kill_tree(path: &str, self_pid: u32) -> usize {
+    // The target itself is guarded first: a protected path
+    // (every svchost shares one) ends nothing, however the
+    // caller reached here. The per-root name check below
+    // stays as the second line.
+    if protected(path) {
+        return 0;
+    }
+    let target = path.to_lowercase();
+    unsafe {
+        let Some(all) = snapshot_processes() else {
+            return 0;
+        };
         // Roots: processes whose image path matches. Each
         // root's create time is captured AT the match: a pid
         // alone is not an identity, (pid, create time) is.
-        let mut set: Vec<(u32, u64)> = Vec::new();
+        // A child also carries its snapshot claim (parent pid,
+        // exe name) so a second snapshot can re-check it;
+        // roots carry None — path + create time already prove
+        // them on the handle that will be terminated.
+        // (pid, create time, child claim: parent pid + exe name)
+        type KillSet = Vec<(u32, u64, Option<(u32, String)>)>;
+        let mut set: KillSet = Vec::new();
         for (&pid, (_, name)) in &all {
             if pid == self_pid || pid <= 4 || protected(name) {
                 continue;
             }
-            if let Some(p) = query_path(pid) {
-                if p.to_lowercase() == target {
-                    if let Some(t) = create_time(pid) {
-                        set.push((pid, t));
-                    }
+            // Path and create time from one handle: matching
+            // the path, then reading the time through a
+            // second open, can capture a recycled pid's new
+            // owner and verify it as the target.
+            if let Some(id) = identity_of(pid) {
+                // The live identity's own name, not just the
+                // snapshot's: a snapshot name is a claim, the
+                // identity is the process that would end.
+                if id.path == target && !protected(&id.name) {
+                    set.push((pid, id.created, None));
                 }
             }
         }
         // Expand to children (parent pid + create-time check).
-        loop {
+        // Never from the shell: explorer.exe created nearly
+        // every app the user opened, so its children are the
+        // session's independent apps, not parts of Explorer.
+        while crate::core::attrib::kill_expands_to_children(&target) {
             let before = set.len();
             for (&pid, (parent, name)) in &all {
-                if set.iter().any(|&(p, _)| p == pid) || protected(name) || pid == self_pid {
+                if set.iter().any(|&(p, _, _)| p == pid) || !child_killable(pid, self_pid, name) {
                     continue;
                 }
-                if let Some(&(_, ptime)) = set.iter().find(|&&(p, _)| p == *parent) {
+                if let Some(&(_, ptime, _)) = set.iter().find(|&&(p, _, _)| p == *parent) {
                     // Parent pid alone can be reused; require the
-                    // child to have been born after the parent.
-                    if let Some(c) = create_time(pid) {
-                        if c >= ptime {
-                            set.push((pid, c));
+                    // child to have been born after the parent,
+                    // and to still wear the name the snapshot
+                    // gave it. That still cannot tell the child
+                    // from a same-named app in another folder
+                    // that took the recycled pid, so the claim
+                    // is kept for the second-snapshot check
+                    // below, which places the stranger under
+                    // whoever launched it instead.
+                    if let Some(id) = identity_of(pid) {
+                        if crate::core::attrib::is_snapshot_child(ptime, id.created, name, &id.name)
+                        {
+                            set.push((pid, id.created, Some((*parent, name.clone()))));
                         }
                     }
                 }
@@ -228,18 +345,36 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
                 break;
             }
         }
+        // Re-check every claimed child against a fresh
+        // snapshot before ending anything: a same-named
+        // stranger on a recycled pid passed the name+age claim
+        // above, but the fresh snapshot names its real parent.
+        // Roots need no re-check (path + create time on the
+        // terminating handle). A failed snapshot keeps roots
+        // only: ending one process too few is the safe side.
+        if set.iter().any(|(_, _, claim)| claim.is_some()) {
+            let second = snapshot_processes();
+            set.retain(|(pid, _, claim)| match claim {
+                None => true,
+                Some((parent, name)) => crate::core::attrib::snapshot_still_names_child(
+                    *parent,
+                    name,
+                    second
+                        .as_ref()
+                        .and_then(|s| s.get(pid))
+                        .map(|(p, n)| (*p, n.as_str())),
+                ),
+            });
+        }
         // Deepest first: youngest first.
         set.sort_by_key(|x| std::cmp::Reverse(x.1));
         let mut killed = 0;
-        for (pid, t) in set {
-            // Re-verify identity at the moment of the kill: if
-            // the pid was recycled since the match, its create
-            // time differs and it is NOT the app the user picked.
-            if create_time(pid) != Some(t) {
-                continue;
-            }
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
+        for (pid, t, _) in set {
+            // Verify identity on the handle that will be
+            // terminated: if the pid was recycled since the
+            // match, the handle holds a different app and the
+            // kill does not happen.
+            if let Some(h) = open_verified(pid, t, PROCESS_TERMINATE) {
                 if TerminateProcess(h, 1) != 0 {
                     killed += 1;
                 }
@@ -250,30 +385,12 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
     }
 }
 
-/// Set CPU priority class; returns the previous class.
-pub fn set_priority(pid: u32, high: bool) -> Option<u32> {
+/// Set an exact priority class on the process created at
+/// `created` (used to restore originals); a recycled pid is
+/// left alone.
+pub fn set_priority_class(pid: u32, created: u64, class: u32) {
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let old = GetPriorityClass(h);
-        let want = if high { HIGH_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
-        let ok = if old != 0 && old != want { SetPriorityClass(h, want) != 0 } else { true };
-        CloseHandle(h);
-        if ok && old != 0 {
-            Some(old)
-        } else {
-            None
-        }
-    }
-}
-
-/// Set an exact priority class (used to restore originals).
-pub fn set_priority_class(pid: u32, class: u32) {
-    unsafe {
-        let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if !h.is_null() {
+        if let Some(h) = open_verified(pid, created, PROCESS_SET_INFORMATION) {
             SetPriorityClass(h, class);
             CloseHandle(h);
         }
@@ -302,4 +419,26 @@ pub fn is_elevated() -> bool {
 
 pub fn self_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_guards_exact() {
+        // Protected targets end nothing, by name or by path.
+        assert_eq!(kill_tree("svchost.exe", 9999), 0);
+        assert_eq!(kill_tree("C:\\Windows\\System32\\svchost.exe", 9999), 0);
+        assert_eq!(kill_tree("system", 9999), 0);
+        assert_eq!(kill_tree("C:\\Windows\\System32\\lsass.exe", 9999), 0);
+        // Child expansion floor: pid 4 and below never join,
+        // nor Airo itself, nor a protected name at any pid.
+        assert!(!child_killable(0, 9999, "chrome.exe"));
+        assert!(!child_killable(4, 9999, "chrome.exe"));
+        assert!(child_killable(5, 9999, "chrome.exe"));
+        assert!(!child_killable(9999, 9999, "chrome.exe"));
+        assert!(!child_killable(1234, 9999, "svchost.exe"));
+        assert!(child_killable(1234, 9999, "chrome.exe"));
+    }
 }
