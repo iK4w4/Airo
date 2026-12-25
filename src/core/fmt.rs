@@ -447,7 +447,7 @@ pub const STATUS_READY_TIP: &str =
 pub const STATUS_RUNNING_TIP: &str =
     "A Boost or Limit rule is active, so Airo is holding that app's traffic to the rule. Turn the rule off and this goes back to Ready.";
 pub const STATUS_FOCUS_TIP: &str =
-    "Focus is protecting the app you are using: every other app shares the rate shown, and Boosted apps are protected too.";
+    "Focus keeps Boosted apps fast while every other app shares the rate shown; only when nothing is Boosted is the app in front protected instead.";
 pub const STATUS_SCHEDULE_TIP: &str =
     "A schedule is holding this rule right now. It lifts by itself when the scheduled hours end; edit the schedule in the app's detail to change it.";
 pub const STATUS_SESSION_TIP: &str =
@@ -736,6 +736,9 @@ mod tests {
         assert!(STATUS_READY_TIP.contains("only watching speeds"));
         assert!(STATUS_RUNNING_TIP.contains("goes back to Ready"));
         assert!(STATUS_SCHEDULE_TIP.contains("lifts by itself"));
+        // Focus protects Boosted apps first; the app in
+        // front only when nothing is Boosted (sample.rs).
+        assert!(STATUS_FOCUS_TIP.contains("only when nothing is Boosted"));
         assert!(STATUS_SESSION_TIP.contains("Closing Airo resets it"));
         for (i, a) in tips.iter().enumerate() {
             for b in &tips[i + 1..] {

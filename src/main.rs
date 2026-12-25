@@ -94,14 +94,44 @@ fn main() {
         );
     }
 
+    // The freshly installed copy is spawned with this
+    // argument (and only it): it waits for the old copy's
+    // lock instead of signalling it and exiting.
+    let updated = std::env::args().any(|a| a == core::update::UPDATED_ARG);
+
+    // Interrupted-swap recovery first, before elevation: a
+    // crash between the swap renames leaves no exe at the exe
+    // path, and any Airo copy launched from the folder
+    // (Airo-new.exe included) puts a verified exe back from
+    // the journal before anything else runs.
+    match sys::updater::recover_interrupted_swap() {
+        sys::updater::Recovery::Run => {}
+        sys::updater::Recovery::Relaunch(exe) => {
+            if let Err(e) = sys::updater::relaunch(&exe) {
+                message_box(&format!(
+                    "Airo's interrupted update was recovered, but reopening it failed: {e}. Open Airo.exe yourself to continue."
+                ));
+            }
+            return;
+        }
+        sys::updater::Recovery::Stranded(message) => {
+            message_box(&message);
+            return;
+        }
+    }
+
     // The manifest asks for admin; if something stripped it,
     // relaunch elevated once. This comes before the single-
     // instance lock: taking the lock first meant the elevated
     // child could find it still held by this exiting parent,
     // decide another Airo was running, and quit — nothing ran.
+    // An updated copy never signals the old one, elevated or
+    // not: the argument rides along to the elevated child.
     if !sys::proc::is_elevated() {
-        if !sys::single::signal_existing() {
-            relaunch_elevated();
+        if updated {
+            relaunch_elevated(true);
+        } else if !sys::single::signal_existing() {
+            relaunch_elevated(false);
         }
         return;
     }
@@ -109,24 +139,45 @@ fn main() {
     // One Airo at a time; a second launch shows the first.
     // A squatted single-instance name fails loudly: exiting
     // silently is exactly what the squatter wants.
-    let instance = match sys::single::acquire() {
+    let instance = match if updated {
+        sys::single::acquire_wait(std::time::Duration::from_secs(15))
+    } else {
+        sys::single::acquire()
+    } {
         Ok(i) => i,
-        Err(sys::single::AcquireError::AlreadyRunning) => return,
-        Err(sys::single::AcquireError::Blocked(msg)) => {
-            let text = sys::wide(&msg);
-            let caption = sys::wide("Airo");
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                    std::ptr::null_mut(),
-                    text.as_ptr(),
-                    caption.as_ptr(),
-                    windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
-                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        Err(sys::single::AcquireError::AlreadyRunning) => {
+            if updated {
+                message_box(
+                    "Airo updated, but the previous copy is still running after 15 seconds, so the new copy could not start. Close Airo completely, then open it again.",
                 );
             }
             return;
         }
+        Err(sys::single::AcquireError::Blocked(msg)) => {
+            message_box(&msg);
+            return;
+        }
     };
+
+    // Pending-update journal, AFTER the single-instance lock
+    // is held: only a launch that actually becomes the
+    // running copy counts an attempt, and only when it is
+    // the new version. Extra launches, tray clicks and a
+    // manual --airo-updated on the old exe burn nothing.
+    // Past the limit, roll back and relaunch the previous
+    // exe (it waits for this copy's lock to free).
+    if let sys::updater::LaunchGate::RolledBack(exe) = sys::updater::launch_gate() {
+        if let Err(e) = sys::updater::relaunch(&exe) {
+            message_box(&format!(
+                "The update could not start, so Airo rolled back to the previous version, but reopening it failed: {e}. Open Airo.exe yourself to continue."
+            ));
+        }
+        return;
+    }
+    // Sweep staged downloads a crashed or quit attempt left.
+    // Only the lock holder sweeps, so an extra launch can
+    // never delete the running copy's download.
+    sys::updater::sweep_leftovers();
 
     let app = app::App::new();
     app.store
@@ -163,6 +214,48 @@ fn main() {
         app.traffic.set_error(Some(sys::etw::describe(rc)));
     }
     sys::dns::start(app.names.clone());
+
+    // Automatic update checks (at most once per 6 hours, only
+    // while the setting is on). A found update waits as a
+    // banner and badge; the window is never forced open.
+    app::spawn_auto_update(app.clone());
+
+    // Prove a swapped-in copy healthy once the window has
+    // really painted and the sampler seq advances past the
+    // paint: that clears the pending journal and the
+    // previous exe. The window is long and renewable (a
+    // busy lock retries), and a clean user quit after the
+    // window is up confirms on the shutdown path instead of
+    // burning attempts. A copy that never gets there counts
+    // toward rollback.
+    {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            let mut seq_at_paint: Option<u64> = None;
+            for _ in 0..18_000 {
+                if a.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if a.healthy_proof() {
+                    let seq = sys::lock(&a.snap).seq;
+                    match seq_at_paint {
+                        None => seq_at_paint = Some(seq),
+                        Some(first) if seq > first => {
+                            if sys::updater::confirm_healthy() {
+                                return;
+                            }
+                            // Lock busy / journal write failed:
+                            // retry on a slow cadence.
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    }
 
     // Sleep out a restart wait in short slices, so quitting
     // never waits on a backoff: quit() sets stop before the
@@ -225,7 +318,7 @@ fn main() {
     }
     supervise(&app, sample::sampler);
     supervise(&app, sample::latency_loop);
-    {
+    let engine_thread = {
         let a = app.clone();
         let dir = app.store.path("");
         let writable = app.store.writable;
@@ -250,10 +343,11 @@ fn main() {
                 }
                 wait_restart(&a, backoff.wait_after(started.elapsed().as_secs()));
             }
-        });
-    }
+        })
+    };
 
     let hwnd = ui::window::run(app.clone(), &instance);
+    app.window_gone.store(true, Ordering::Relaxed);
     unsafe {
         windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(gdiplus_token);
     }
@@ -264,17 +358,124 @@ fn main() {
     // pass, never after it.
     app.send(app::Cmd::Quit);
     let _ = control_thread.join();
+    // A clean user quit after the window painted confirms a
+    // swapped-in copy healthy: quick quits must not burn all
+    // rollback attempts. (No-op for a normal copy.)
+    if app.healthy_proof() {
+        let _ = sys::updater::confirm_healthy();
+    }
     app.stop.store(true, Ordering::Relaxed);
-    app.engine.publish(model::Policy::default());
+    // Stop the engine WITHOUT publishing an empty policy: the
+    // hand-back flush must see the real rules, or a blocked
+    // app's held packets ride back into its authorized flow.
+    // Held packets are handed back, blocked ones dropped,
+    // and the capture close fails open — the internet is
+    // never dropped. The join is bounded: a wedged engine
+    // must not hang shutdown, and an update does not install
+    // over an engine that did not stop.
     app.engine.stop.store(true, Ordering::Relaxed);
     {
         let g = sys::lock(&app.engine.wake_m);
         app.engine.wake.notify_all();
         drop(g);
     }
+    let engine_stopped = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !engine_thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if engine_thread.is_finished() {
+            let _ = engine_thread.join();
+            true
+        } else {
+            app.store
+                .log_line("traffic engine did not stop within 10 seconds; continuing shutdown");
+            false
+        }
+    };
     sys::etw::stop(&app.traffic);
     sys::dns::stop(&app.names);
-    app::save_and_restore(&app);
+    // Settings and usage saved, Game Boost tweaks restored.
+    // Restore failures are reported, never claimed clean:
+    // their restore points stay on disk and heal next launch.
+    let tweak_failures = app::save_and_restore(&app);
+    for failure in &tweak_failures {
+        app.store
+            .log_line(&format!("Game Boost tweak not restored: {failure}"));
+    }
+
+    // A staged update installs here and only here, and only
+    // when the install flow actually reached Installing and
+    // the staged copy is still fresh: a quit during download
+    // or an aborted close discards it instead. Block filters
+    // stay as they are (persistent, and the new copy
+    // re-asserts them), and the data files beside the exe are
+    // never touched by the swap. Game Boost tweaks stay off
+    // after the update. On failure the old exe is reopened.
+    let installing = matches!(
+        sys::lock(&app.update).phase,
+        app::UpdatePhase::Installing { .. }
+    );
+    let staged = sys::lock(&app.update_staged).take();
+    if let Some(staged) = staged {
+        if !installing || staged.expired() || !engine_stopped {
+            let why = if !engine_stopped {
+                "the traffic engine did not stop"
+            } else if staged.expired() {
+                "the downloaded update waited too long"
+            } else {
+                "the install was cancelled"
+            };
+            app.store
+                .log_line(&format!("staged update discarded: {why}"));
+            sys::updater::discard_staged(&staged);
+            if installing {
+                message_box(&format!(
+                    "The update was not installed because {why}. Airo will reopen with the previous version; check for updates to try again."
+                ));
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = sys::updater::relaunch(&exe);
+                }
+            }
+        } else {
+            match sys::updater::install_staged(&staged) {
+                Ok(exe) => {
+                    app.store
+                        .log_line(&format!("update {} installed; reopening", staged.version));
+                    if !tweak_failures.is_empty() {
+                        message_box(&format!(
+                            "Airo {} is installed. Game Boost could not restore: {}. The restore points are kept and the new copy will heal them on start; Game Boost stays off after the update.",
+                            staged.version,
+                            tweak_failures.join(", ")
+                        ));
+                    }
+                    if let Err(e) = sys::updater::relaunch(&exe) {
+                        message_box(&format!(
+                            "Airo {} is installed, but reopening it failed: {e}. Open Airo.exe yourself to continue.",
+                            staged.version
+                        ));
+                    }
+                }
+                Err(e) => {
+                    app.store.log_line(&format!("update install failed: {e}"));
+                    message_box(&format!(
+                        "The update could not be installed: {e}. Airo will reopen with the previous version."
+                    ));
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = sys::updater::relaunch(&exe);
+                    }
+                }
+            }
+        }
+    } else if installing {
+        // Installing phase with nothing staged should not
+        // happen; reopen rather than vanish.
+        app.store
+            .log_line("installing phase with no staged update; reopening");
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = sys::updater::relaunch(&exe);
+        }
+    }
     unsafe {
         let mut icons = sys::lock(&app.icons);
         for (_, h) in icons.drain() {
@@ -290,17 +491,36 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn relaunch_elevated() {
+fn message_box(msg: &str) {
+    let text = sys::wide(msg);
+    let caption = sys::wide("Airo");
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn relaunch_elevated(updated: bool) {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let exe = std::env::current_exe().unwrap_or_default();
     let verb = sys::wide("runas");
     let path = sys::wide(&exe.to_string_lossy());
+    let params = sys::wide(core::update::UPDATED_ARG);
     unsafe {
         let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
         sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = path.as_ptr();
+        if updated {
+            sei.lpParameters = params.as_ptr();
+        }
         sei.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut sei);
     }

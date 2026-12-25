@@ -133,6 +133,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
             );
             ui.tip("Close without doing anything");
         }
+        // The update dialog has its own view; the window
+        // routes it there and never calls this with it.
+        Prompt::Update { .. } => {}
         Prompt::Text {
             title,
             hint,

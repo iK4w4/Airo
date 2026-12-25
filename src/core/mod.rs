@@ -18,5 +18,7 @@ pub mod policy;
 pub mod rate;
 pub mod sched;
 pub mod settings;
+pub mod sha256;
 pub mod shape;
+pub mod update;
 pub mod usage;

@@ -17,7 +17,7 @@
 //! I/O, no batch buffers, no manual-reset events: the dull
 //! pattern is the one that cannot wedge.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -92,8 +92,30 @@ pub struct EngineShared {
     pub ports_version: AtomicU64,
     /// Exact attribution from flow events, versioned so the
     /// scheduler snapshots it instead of locking per packet.
-    pub flows: Mutex<HashMap<SockKey, Option<AppKey>>>,
+    /// Arc-swapped like the socket table: snapshots (the
+    /// scheduler's, the reader's rollback) are pointer
+    /// clones, never a whole-map clone on the overloaded
+    /// hand-back path. Writers copy on write, once per
+    /// flow event, off the packet path.
+    pub flows: Mutex<Arc<HashMap<SockKey, Option<AppKey>>>>,
     pub flows_version: AtomicU64,
+    /// Bumped by publish_block so a sampler tick that read
+    /// the rules before a manual Block cannot publish its
+    /// stale policy over the block (see publish_block).
+    pub block_version: AtomicU64,
+    /// A packet arrived for a port no table claims: the
+    /// sampler rescans sockets at once (rate-limited on
+    /// both sides) instead of the flow riding unshaped
+    /// until the next 2 s scan.
+    pub ports_want: AtomicBool,
+    ports_want_at: AtomicU64,
+    /// A capture handle is open right now. stop_and_wait
+    /// polls this; the capture guard clears it on close.
+    pub session_live: AtomicBool,
+    /// Pacer/lane debt of shapes removed in the last
+    /// churn window, across sessions: toggling a rule off
+    /// and back on must not grant a fresh burst.
+    pub debt: Mutex<HashMap<AppKey, ShapeDebt>>,
     /// First-fragment ports, so later fragments attribute to
     /// the same app. Locked only for fragmented packets,
     /// which are rare next to the whole capture; the reader's
@@ -114,8 +136,13 @@ impl EngineShared {
             state: Mutex::new(EngineState::Idle),
             ports: Mutex::new((0, Arc::new(HashMap::new()))),
             ports_version: AtomicU64::new(0),
-            flows: Mutex::new(HashMap::new()),
+            flows: Mutex::new(Arc::new(HashMap::new())),
             flows_version: AtomicU64::new(0),
+            block_version: AtomicU64::new(0),
+            ports_want: AtomicBool::new(false),
+            ports_want_at: AtomicU64::new(0),
+            session_live: AtomicBool::new(false),
+            debt: Mutex::new(HashMap::new()),
             frags: Mutex::new(FragCache::default()),
             wake_m: Mutex::new(()),
             wake: Condvar::new(),
@@ -123,11 +150,122 @@ impl EngineShared {
         })
     }
 
+    #[cfg(test)]
     pub fn publish(&self, p: Policy) {
         *lock(&self.policy) = p;
         self.policy_version.fetch_add(1, Ordering::Release);
         let _g = lock(&self.wake_m);
         self.wake.notify_all();
+    }
+
+    /// Apply a manual Block (or unblock) to the running
+    /// policy at once, preserving caps and boosts: the
+    /// sampler only republishes on its tick (2 s hidden),
+    /// and a blocked app's held and new packets rode its
+    /// authorized flow until then. Block alone never opens
+    /// the capture (`any` is unchanged; the firewall owns
+    /// block-only enforcement), it only lands in the rules
+    /// a running session already applies. The sampler's
+    /// next tick rebuilds the same blocked set from state,
+    /// and publish_if_block_version stops a tick that read
+    /// state before this call from undoing it.
+    pub fn publish_block(&self, path: &str, on: bool) {
+        {
+            let mut pol = lock(&self.policy);
+            if on {
+                if !pol.blocked.iter().any(|b| b == path) {
+                    pol.blocked.push(path.to_string());
+                    pol.blocked.sort();
+                }
+            } else {
+                pol.blocked.retain(|b| b != path);
+            }
+        }
+        self.block_version.fetch_add(1, Ordering::Release);
+        self.policy_version.fetch_add(1, Ordering::Release);
+        let _g = lock(&self.wake_m);
+        self.wake.notify_all();
+    }
+
+    pub fn block_version(&self) -> u64 {
+        self.block_version.load(Ordering::Acquire)
+    }
+
+    /// The sampler's publish, guarded: if a manual Block
+    /// landed after this tick read the rules, its built
+    /// policy is stale in exactly the blocked set, so it
+    /// is dropped whole and the next tick (which reads
+    /// fresh state) publishes instead. Caps lag one tick;
+    /// a block is never undone by a stale tick.
+    pub fn publish_if_block_version(&self, p: Policy, seen_block_version: u64) -> bool {
+        {
+            let mut pol = lock(&self.policy);
+            if self.block_version.load(Ordering::Acquire) != seen_block_version {
+                return false;
+            }
+            if *pol == p {
+                return false;
+            }
+            *pol = p;
+        }
+        self.policy_version.fetch_add(1, Ordering::Release);
+        let _g = lock(&self.wake_m);
+        self.wake.notify_all();
+        true
+    }
+
+    /// Ask the sampler for an immediate socket rescan.
+    /// Rate-limited here (one ask per 100 ms, atomic only,
+    /// no lock on the packet path) and again in the
+    /// sampler, so an unknown-port flood cannot turn into
+    /// a scan flood. A new flow's first packets are the
+    /// ones that matter: without this they passed
+    /// unshaped for up to the 2 s scan cadence, and a
+    /// short flow could finish inside that window.
+    pub fn request_ports_refresh(&self) {
+        let now = now_ns();
+        let last = self.ports_want_at.load(Ordering::Relaxed);
+        if refresh_due(last, now)
+            && self
+                .ports_want_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.ports_want.store(true, Ordering::Release);
+        }
+    }
+
+    /// Take a pending rescan ask, if any.
+    pub fn take_ports_want(&self) -> bool {
+        self.ports_want.swap(false, Ordering::AcqRel)
+    }
+
+    /// Stop the engine and wait, bounded, for the capture
+    /// to close: the session-end path (WM_ENDSESSION) may
+    /// be terminated the moment its handler returns, so
+    /// held packets must be handed back and the handle
+    /// closed before then, not whenever the process dies.
+    /// The shaper checks stop every loop (50 ms at most),
+    /// flushes held and channel packets (Block exception
+    /// kept), joins the reader and closes; this only polls
+    /// the guard's live flag, holding no lock, so the
+    /// bound is the caller's timeout even if a driver send
+    /// wedges. True when no capture is open. Never call
+    /// from the engine thread itself.
+    pub fn stop_and_wait(&self, timeout: Duration) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        {
+            let _g = lock(&self.wake_m);
+            self.wake.notify_all();
+        }
+        let deadline = Instant::now() + timeout;
+        while self.session_live.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 
     /// Swap the socket table whole and announce it: the
@@ -154,8 +292,12 @@ impl EngineShared {
     /// otherwise attribute a reused port to its old app
     /// forever (see core::attrib::rollback_flow_table).
     pub fn clear_flows(&self) {
-        attrib::rollback_flow_table(&mut lock(&self.flows));
-        self.flows_version.fetch_add(1, Ordering::Release);
+        let mut f = lock(&self.flows);
+        if !f.is_empty() {
+            *f = Arc::new(HashMap::new());
+            drop(f);
+            self.flows_version.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn wait_wake(&self, ms: u64) {
@@ -171,6 +313,49 @@ fn epoch() -> &'static std::sync::OnceLock<Instant> {
 
 fn now_ns() -> u64 {
     epoch().get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// One rescan ask per 100 ms at most: the sampler's scan
+/// itself is the expensive half, and 100 ms is already
+/// twenty times tighter than the 2 s cadence it replaces
+/// for a new flow. Zero means never asked.
+fn refresh_due(last_ns: u64, now_ns: u64) -> bool {
+    last_ns == 0 || now_ns.saturating_sub(last_ns) >= 100_000_000
+}
+
+/// A removed shape's pacer and lane state, kept for the
+/// churn window so a rule toggled back on resumes its
+/// debt instead of a fresh burst and a full lane.
+#[derive(Clone)]
+pub struct ShapeDebt {
+    up: Pacer,
+    down: Pacer,
+    lanes: Lanes,
+    cap: u64,
+    at: Instant,
+}
+
+/// How long removed-shape debt is kept. Long enough to
+/// cover rule toggling and Focus churn, short enough
+/// that a genuinely new rule next minute starts clean
+/// (the debt would have decayed by then anyway).
+const DEBT_WINDOW: Duration = Duration::from_secs(30);
+const DEBT_MAX: usize = 256;
+
+fn prune_debt(debt: &mut HashMap<AppKey, ShapeDebt>) {
+    debt.retain(|_, d| d.at.elapsed() < DEBT_WINDOW);
+    while debt.len() > DEBT_MAX {
+        let oldest = debt
+            .iter()
+            .min_by_key(|(_, d)| d.at)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                debt.remove(&k);
+            }
+            None => break,
+        }
+    }
 }
 
 struct Held {
@@ -221,15 +406,31 @@ const CHANNEL_CAP: usize = 2048;
 /// Consecutive send failures that end the session: a send path
 /// that broken must not hold the machine's traffic hostage.
 const SEND_FAIL_LIMIT: u32 = 16;
-/// Scheduler silence (while packets are arriving) after which
-/// the reader force-ends the session.
-const WATCHDOG_NS: u64 = 4_000_000_000;
+/// How long the driver itself queues a packet before
+/// dropping it (PARAM_QUEUE_TIME, milliseconds).
+const QUEUE_TIME_MS: u64 = 2000;
+/// Scheduler silence (while packets are arriving) after
+/// which the reader force-ends the session. Must stay
+/// below the driver queue time, with margin for the
+/// reader's shutdown and drain: at the old 4 s the driver
+/// had already dropped queued packets a full queue-time
+/// before the watchdog fired. The scheduler heartbeats
+/// every loop (50 ms at most), so 1.5 s is thirty missed
+/// beats, never a busy flush.
+const WATCHDOG_NS: u64 = 1_500_000_000;
+const _: () = assert!(WATCHDOG_NS < QUEUE_TIME_MS * 1_000_000);
 
 struct Packet {
     data: Vec<u8>,
     addr: [u8; ADDR_LEN],
 }
 
+/// One counter set per sending thread. The scheduler and
+/// the reader each own one: reader hand-back successes
+/// used to reset the scheduler's consecutive failures, so
+/// a scheduler send path failing on every held packet
+/// never tripped the breaker while overflow traffic kept
+/// succeeding beside it.
 #[derive(Default)]
 struct SendHealth {
     consecutive_failures: u32,
@@ -278,6 +479,118 @@ fn drop_api_after_open_failure(code: u32, consecutive: u32) -> bool {
     code == 2 || consecutive >= 3
 }
 
+/// RAII owner of the capture handle. The shaper's own
+/// faults are caught, but a panic or spawn failure
+/// anywhere else in a session (configure, the flow
+/// thread spawn, the joins) used to unwind past the
+/// shutdown and close below, leaking an open capture:
+/// the supervisor restarted the engine, a second capture
+/// opened, and the first kept diverting packets into a
+/// queue nobody drained — the whole machine offline.
+/// The guard shuts down and closes on every exit path,
+/// unwind included; the normal path closes through it
+/// explicitly after the joins, exactly once.
+struct CaptureGuard {
+    a: Api,
+    handle: Option<isize>,
+    shared: Arc<EngineShared>,
+    flow_stop: Option<Arc<AtomicBool>>,
+    flow_live: Option<Arc<Mutex<LiveFlowSlot>>>,
+}
+
+impl CaptureGuard {
+    fn new(a: Api, handle: isize, shared: Arc<EngineShared>) -> Self {
+        shared.session_live.store(true, Ordering::Release);
+        Self {
+            a,
+            handle: Some(handle),
+            shared,
+            flow_stop: None,
+            flow_live: None,
+        }
+    }
+
+    fn handle(&self) -> isize {
+        self.handle.expect("capture handle used after close")
+    }
+
+    fn watch_flow(&mut self, stop: Arc<AtomicBool>, live: Arc<Mutex<LiveFlowSlot>>) {
+        self.flow_stop = Some(stop);
+        self.flow_live = Some(live);
+    }
+
+    fn shutdown_both(&self) {
+        if let Some(h) = self.handle {
+            unsafe { (self.a.shutdown)(h, SHUTDOWN_BOTH) };
+        }
+    }
+
+    /// Close exactly once; later calls and the drop are
+    /// no-ops. Clears the live flag stop_and_wait polls.
+    fn close_now(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe { (self.a.close)(h) };
+            self.shared.session_live.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            // Unwind or early exit with the capture still
+            // open: stop new queueing, stop the flow loop,
+            // then close, which hands the network back.
+            self.shutdown_both();
+            if let Some(stop) = &self.flow_stop {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(live) = &self.flow_live {
+                let slot = lock(live);
+                if let Some((_, fh)) = slot.target() {
+                    unsafe { (self.a.shutdown)(fh, SHUTDOWN_RECV) };
+                }
+            }
+            self.close_now();
+        }
+    }
+}
+
+/// The live flow handle, generation-stamped. Only the
+/// flow supervisor closes handles it opens; the session
+/// end only shuts the current one down, holding the slot
+/// lock across the call so the supervisor cannot clear
+/// and close (and the value be reused by another open)
+/// between the read and the shutdown. A generation only
+/// ever clears its own slot.
+#[derive(Default)]
+struct LiveFlowSlot {
+    next_gen: u64,
+    current: Option<(u64, isize)>,
+}
+
+impl LiveFlowSlot {
+    fn publish(&mut self, handle: isize) -> u64 {
+        self.next_gen += 1;
+        self.current = Some((self.next_gen, handle));
+        self.next_gen
+    }
+
+    fn target(&self) -> Option<(u64, isize)> {
+        self.current
+    }
+
+    /// Clear only if this generation still owns the slot.
+    fn clear(&mut self, gen: u64) -> bool {
+        if self.current.is_some_and(|(g, _)| g == gen) {
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: bool) {
     let mut api: Option<Api> = None;
     let mut backoff = 2u64;
@@ -306,8 +619,12 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         }
         let a = api.unwrap();
         let filter = b"(tcp or udp) and !loopback\0";
+        // Live from just before the open, so stop_and_wait
+        // cannot slip through the open-to-guard window.
+        shared.session_live.store(true, Ordering::Release);
         let handle = unsafe { (a.open)(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
         if handle == -1 || handle == 0 {
+            shared.session_live.store(false, Ordering::Release);
             let code = unsafe { GetLastError() };
             open_failures += 1;
             if drop_api_after_open_failure(code, open_failures) {
@@ -328,6 +645,11 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // Only a session that actually runs earns the short
         // wait again (see restart_wait).
         let session_started = Instant::now();
+        // From here the guard owns the handle: any panic
+        // or spawn failure below closes the capture
+        // instead of leaking it open (see CaptureGuard).
+        let mut guard = CaptureGuard::new(a, handle, shared.clone());
+        let handle = guard.handle();
         configure(a, handle);
         let flow_stop = Arc::new(AtomicBool::new(false));
         // The flow handle gets a supervisor, not one attempt:
@@ -339,7 +661,8 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // session ends. The live handle is shared so the
         // session end below can shut it down and unblock the
         // loop's receive.
-        let flow_live: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
+        let flow_live: Arc<Mutex<LiveFlowSlot>> = Arc::new(Mutex::new(LiveFlowSlot::default()));
+        guard.watch_flow(flow_stop.clone(), flow_live.clone());
         let ft = {
             let fs = shared.clone();
             let stop = flow_stop.clone();
@@ -365,10 +688,17 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         *lock(&shared.applied) = None;
         // Session over: closing the capture hands every packet
         // back to the machine, whatever state the queues are in.
-        unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+        guard.shutdown_both();
         flow_stop.store(true, Ordering::Relaxed);
-        if let Some(fh) = *lock(&flow_live) {
-            unsafe { (a.shutdown)(fh, SHUTDOWN_RECV) };
+        {
+            // Hold the slot across the shutdown: the
+            // supervisor clears and closes under the same
+            // lock, so this handle cannot be closed and
+            // its value reused before the shutdown lands.
+            let slot = lock(&flow_live);
+            if let Some((_, fh)) = slot.target() {
+                unsafe { (a.shutdown)(fh, SHUTDOWN_RECV) };
+            }
         }
         let _ = ft.join();
         // The flow loop rolls its claims back on exit; do it
@@ -376,7 +706,7 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // handle that never opened over a previous session's
         // table) cannot leave stale attribution behind.
         shared.clear_flows();
-        unsafe { (a.close)(handle) };
+        guard.close_now();
         // The supervisor closed its own flow handle on the
         // way out (it owns every handle it opens).
         if let Some(e) = err {
@@ -410,7 +740,7 @@ fn configure(a: Api, handle: isize) {
     let Some(sp) = a.set_param else { return };
     for (param, value) in [
         (PARAM_QUEUE_LENGTH, 16384u64),
-        (PARAM_QUEUE_TIME, 2000),
+        (PARAM_QUEUE_TIME, QUEUE_TIME_MS),
         (PARAM_QUEUE_SIZE, 16 * 1024 * 1024),
     ] {
         unsafe { sp(handle, param, value) };
@@ -443,6 +773,24 @@ fn reader_loop(
     // snapshot from before the last policy change could
     // hand a newly blocked app its packets back.
     let mut snap_cache: Option<(u64, Instant, Rollback)> = None;
+    // One cached rollback for every hand-back path:
+    // refreshed on a policy change (a snapshot from
+    // before it could hand a newly blocked app its
+    // packets back) and at most every 2 s besides, so
+    // the overflow path never clones tables per packet.
+    fn cached<'c>(
+        cache: &'c mut Option<(u64, Instant, Rollback)>,
+        shared: &EngineShared,
+    ) -> &'c Rollback {
+        let ver = shared.policy_version.load(Ordering::Acquire);
+        let stale = cache
+            .as_ref()
+            .is_none_or(|(v, at, _)| *v != ver || at.elapsed() >= Duration::from_secs(2));
+        if stale {
+            *cache = Some((ver, Instant::now(), rollback_snapshot(shared)));
+        }
+        &cache.as_ref().unwrap().2
+    }
     loop {
         let mut len = 0u32;
         let ok = unsafe {
@@ -479,17 +827,20 @@ fn reader_loop(
             // Send stays open, so the scheduler can still
             // flush what it holds.
             unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-            let snap = rollback_snapshot(&shared);
+            let snap = cached(&mut snap_cache, &shared);
             hand_back(
                 a,
                 handle,
                 &health,
                 &buf[..len as usize],
                 &addr,
-                &snap,
+                snap,
                 &shared,
             );
-            drain_queue(a, handle, &health, &mut buf, &mut addr, &snap, &shared);
+            drain_queue(a, handle, &health, &mut buf, &mut addr, snap, &shared);
+            if lock(&health).broken() {
+                unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+            }
             return;
         }
         let pkt = Packet {
@@ -505,24 +856,29 @@ fn reader_loop(
                 // the firewall filters, the same hole the
                 // held-queue flush closes. Everyone else is
                 // handed back unshaped, fail-open as before.
-                let ver = shared.policy_version.load(Ordering::Acquire);
-                let stale = snap_cache
-                    .as_ref()
-                    .is_none_or(|(v, at, _)| *v != ver || at.elapsed() >= Duration::from_secs(2));
-                if stale {
-                    snap_cache = Some((ver, Instant::now(), rollback_snapshot(&shared)));
-                }
-                let snap = &snap_cache.as_ref().unwrap().2;
+                let snap = cached(&mut snap_cache, &shared);
                 hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared);
+                if lock(&health).broken() {
+                    // The reader's own send path is broken:
+                    // end the session fail-open instead of
+                    // dropping every overflow packet quietly.
+                    // Shutdown both ways; the channel closing
+                    // behind this return ends the scheduler.
+                    unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+                    return;
+                }
             }
             Err(TrySendError::Disconnected(p)) => {
                 // The scheduler is gone: hand this packet and
                 // the queued rest back instead of dropping
                 // them on the way out.
                 unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-                let snap = rollback_snapshot(&shared);
-                hand_back(a, handle, &health, &p.data, &p.addr, &snap, &shared);
-                drain_queue(a, handle, &health, &mut buf, &mut addr, &snap, &shared);
+                let snap = cached(&mut snap_cache, &shared);
+                hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared);
+                drain_queue(a, handle, &health, &mut buf, &mut addr, snap, &shared);
+                if lock(&health).broken() {
+                    unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+                }
                 return;
             }
         }
@@ -560,6 +916,13 @@ fn drain_queue(
             continue;
         }
         hand_back(a, handle, health, &buf[..len as usize], addr, snap, shared);
+        if lock(health).broken() {
+            // Sends are failing outright: stop draining
+            // into a dead path. The caller shuts the
+            // capture down and closing it hands whatever
+            // the driver still queues back untouched.
+            return;
+        }
     }
 }
 
@@ -574,13 +937,15 @@ fn drain_queue(
 struct Rollback {
     rules: HashMap<String, Rule>,
     ports: PortMap,
-    flows: HashMap<SockKey, Option<AppKey>>,
+    flows: Arc<HashMap<SockKey, Option<AppKey>>>,
 }
 
 fn rollback_snapshot(shared: &EngineShared) -> Rollback {
     Rollback {
         rules: rules_of(&lock(&shared.policy)),
         ports: lock(&shared.ports).1.clone(),
+        // Pointer clone, not a map clone: this runs on
+        // the overloaded path.
         flows: lock(&shared.flows).clone(),
     }
 }
@@ -594,10 +959,27 @@ fn hand_back_step(
     snap: &Rollback,
     shared: &EngineShared,
 ) -> HeldStep {
-    let owner_blocked = packet_owner(data, addr, &snap.ports, &snap.flows, shared)
-        .and_then(|(_, _, path)| path)
-        .map(|path| matches!(snap.rules.get(&*path), Some(Rule::Drop)));
-    flush_step(owner_blocked)
+    flush_decision(data, addr, &snap.ports, &snap.flows, &snap.rules, shared)
+}
+
+/// Hand-back decision for one taken packet: a poisoned
+/// tiny-fragment datagram drops, a proven blocked owner
+/// drops, everything else goes back fail-open.
+fn flush_decision(
+    data: &[u8],
+    addr: &[u8; ADDR_LEN],
+    ports: &HashMap<SockKey, Option<AppKey>>,
+    flows: &HashMap<SockKey, Option<AppKey>>,
+    rules: &HashMap<String, Rule>,
+    shared: &EngineShared,
+) -> HeldStep {
+    match packet_owner(data, addr, ports, flows, shared) {
+        Some((info, _, _, _)) if info.frag_poisoned => HeldStep::DropBlocked,
+        Some((_, _, path, _)) => {
+            flush_step(path.map(|path| matches!(rules.get(&*path), Some(Rule::Drop))))
+        }
+        None => flush_step(None),
+    }
 }
 
 /// Hand one taken packet back, unless it is proven to belong
@@ -636,11 +1018,20 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
     *lock(&shared.applied) = Some(pol);
     let mut ports_cache: PortMap = Arc::new(HashMap::new());
     let mut ports_ver = u64::MAX;
-    let mut flows_cache: HashMap<SockKey, Option<AppKey>> = HashMap::new();
+    let mut flows_cache: Arc<HashMap<SockKey, Option<AppKey>>> = Arc::new(HashMap::new());
     let mut flows_ver = u64::MAX;
     let mut flows_at = Instant::now() - Duration::from_secs(1);
+    // An unknown-port packet asks for the next flow
+    // snapshot early (see the refresh below).
+    let mut flows_force = false;
+    // Debt tombstones from the last session / removal.
+    let mut tombstones: HashMap<AppKey, ShapeDebt> = std::mem::take(&mut *lock(&shared.debt));
+    prune_debt(&mut tombstones);
     let mut global_q: usize = 0;
+    // Scheduler and reader send health are separate
+    // counters (see SendHealth).
     let health = Arc::new(Mutex::new(SendHealth::default()));
+    let reader_health = Arc::new(Mutex::new(SendHealth::default()));
     let heartbeat = Arc::new(AtomicU64::new(now_ns()));
     let reader_stop = Arc::new(AtomicBool::new(false));
     let (tx, rx): (SyncSender<Packet>, Receiver<Packet>) = sync_channel(CHANNEL_CAP);
@@ -649,7 +1040,7 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
             a,
             reader_stop.clone(),
             heartbeat.clone(),
-            health.clone(),
+            reader_health.clone(),
             shared.clone(),
         );
         std::thread::spawn(move || reader_loop(a2, handle, tx, stop2, hb2, h2, sh2))
@@ -713,7 +1104,7 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
                                     if matches!(rule, Some(Rule::Boost)) {
                                         let mut v = held.data;
                                         if let Some(info) = pkt::parse(&v) {
-                                            pkt::mark_ef(&mut v, &info);
+                                            mark_boost(&mut v, &info, held.addr[10] & 0x02 != 0);
                                         }
                                         h.send(a, handle, &v, &held.addr);
                                     } else {
@@ -727,9 +1118,31 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
                     }
                 }
             }
-            // Forget shapers of apps no longer capped: their
-            // queues were flushed (or dropped) just above.
-            shapes.retain(|p, s| s.q_bytes() > 0 || matches!(rules.get(&**p), Some(Rule::Cap(_))));
+            // Shapers of apps no longer capped leave the
+            // live set (queues flushed or dropped above),
+            // but their pacer/lane debt is tombstoned for
+            // the churn window: removing and re-adding a
+            // rule used to grant a fresh burst and a full
+            // priority lane every toggle.
+            let mut keep: HashMap<AppKey, AppShape> = HashMap::new();
+            for (p, s) in shapes.drain() {
+                if s.q_bytes() > 0 || matches!(rules.get(&*p), Some(Rule::Cap(_))) {
+                    keep.insert(p, s);
+                } else {
+                    tombstones.insert(
+                        p,
+                        ShapeDebt {
+                            up: s.up,
+                            down: s.down,
+                            lanes: s.lanes,
+                            cap: s.cap,
+                            at: Instant::now(),
+                        },
+                    );
+                }
+            }
+            shapes = keep;
+            prune_debt(&mut tombstones);
         }
         // The socket table: a pointer swap when it changed.
         // The version check is atomic, so the common packet
@@ -739,14 +1152,24 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
             ports_ver = p.0;
             ports_cache = p.1.clone();
         }
-        // The flow table: a snapshot when it changed, at most
-        // every 50 ms — never a lock per packet.
+        // The flow table: a snapshot when it changed, at
+        // most every 50 ms — never a lock per packet. The
+        // snapshot is a pointer clone now, so an
+        // unknown-port packet may pull it forward to a
+        // 5 ms floor: a new flow's claim usually lands
+        // within that window, and waiting the full 50 ms
+        // let its first burst (a whole short flow, at
+        // LAN speed) pass unshaped. The floor bounds the
+        // lock to 200/s worst case, only while unknown
+        // packets and flow changes both keep arriving.
         if shared.flows_version.load(Ordering::Acquire) != flows_ver
-            && flows_at.elapsed() >= Duration::from_millis(50)
+            && (flows_at.elapsed() >= Duration::from_millis(50)
+                || (flows_force && flows_at.elapsed() >= Duration::from_millis(5)))
         {
             flows_cache = lock(&shared.flows).clone();
             flows_ver = shared.flows_version.load(Ordering::Acquire);
             flows_at = Instant::now();
+            flows_force = false;
         }
 
         // Flush due packets first.
@@ -800,19 +1223,24 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
         match rx.recv_timeout(wait) {
             Ok(p) => {
                 let mut h = lock(&health);
-                handle_pkt(
+                let unknown = handle_pkt(
                     a,
                     handle,
                     &p.data,
                     &p.addr,
                     &rules,
                     &mut shapes,
+                    &mut tombstones,
                     &ports_cache,
                     &flows_cache,
                     &mut h,
                     &mut global_q,
                     shared,
                 );
+                if unknown {
+                    flows_force = true;
+                    shared.request_ports_refresh();
+                }
                 if h.broken() {
                     break 'session Some("Rate controls are off: packets could not be handed back to Windows, so the capture was closed and your connection was left untouched.".into());
                 }
@@ -856,44 +1284,89 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
             // Same Block exception as the held queues above:
             // a blocked app's packet that reached the channel
             // is not handed back into its authorized flow.
-            let owner_blocked = packet_owner(&p.data, &p.addr, &ports_cache, &flows_cache, shared)
-                .and_then(|(_, _, path)| path)
-                .map(|path| matches!(rules.get(&*path), Some(Rule::Drop)));
-            if flush_step(owner_blocked) == HeldStep::Send {
+            if flush_decision(&p.data, &p.addr, &ports_cache, &flows_cache, &rules, shared)
+                == HeldStep::Send
+            {
                 h.send(a, handle, &p.data, &p.addr);
             }
         }
     }
+    // Hand the debt tombstones back for the next session:
+    // live shapes join them (queues are flushed or
+    // dropped above), so a rule toggled across a session
+    // boundary still resumes its debt.
+    for (p, s) in shapes.drain() {
+        tombstones.insert(
+            p,
+            ShapeDebt {
+                up: s.up,
+                down: s.down,
+                lanes: s.lanes,
+                cap: s.cap,
+                at: Instant::now(),
+            },
+        );
+    }
+    prune_debt(&mut tombstones);
+    *lock(&shared.debt) = tombstones;
     result
 }
 
-/// Parse a packet and name its owner: exact flow first, then
-/// the socket table (exact local address, wildcard of its
-/// family, dual-stack v6 wildcard carrying v4). A shared port
-/// is a decided answer (attribute to neither), not a miss to
-/// fall through from. None only when the packet does not
-/// parse; an unnamed owner is Some with a None path.
+/// DSCP EF is an outbound marking: inbound packets have
+/// already crossed the network, and rewriting their
+/// traffic class on the way into the stack only lies to
+/// local QoS. Boost still passes inbound unshaped.
+fn mark_boost(data: &mut [u8], info: &pkt::Pkt, outbound: bool) {
+    if outbound {
+        pkt::mark_ef(data, info);
+    }
+}
+
+/// Parse a packet and name its owner. Flow claims are
+/// exact per endpoint but keyed by local address:port
+/// only, so a pre-existing flow sharing that port (its
+/// establish predates the handle) would inherit the
+/// claimer's rule; the socket table sees both sockets,
+/// so its Shared poison — and any outright disagreement
+/// between the tables — attributes to neither (see
+/// combine_owner). None only when the packet does not
+/// parse. The last flag is "no table claimed this port
+/// at all", which asks for an immediate rescan; a
+/// decided shared/unresolved answer does not.
 fn packet_owner(
     data: &[u8],
     addr: &[u8; ADDR_LEN],
     ports: &HashMap<SockKey, Option<AppKey>>,
     flows: &HashMap<SockKey, Option<AppKey>>,
     shared: &EngineShared,
-) -> Option<(pkt::Pkt, bool, Option<AppKey>)> {
+) -> Option<(pkt::Pkt, bool, Option<AppKey>, bool)> {
     let mut info = pkt::parse(data)?;
     // Fragments: the first seeds its ports, later ones (no
     // ports of their own) borrow the seed, so the whole
     // datagram attributes to one app. Without this a capped
     // or blocked app split its traffic into fragments and
     // everything past the first rode unshaped, uncharged
-    // and unblocked. A seed miss stays fail-open.
+    // and unblocked. A seed miss stays fail-open. A first
+    // fragment too small to name its ports seeds the
+    // (0, 0) poison instead: it and every later fragment
+    // of the datagram drop, because passing them would
+    // let a crafted tiny first fragment carry a whole
+    // datagram past every rule, and no owner can be named
+    // to charge or block instead.
     if info.fragmented {
         let mut frags = lock(&shared.frags);
         if info.has_ports {
             frags.seed(info.frag_key(), info.sport, info.dport, now_ns());
+        } else if info.first_fragment {
+            frags.seed(info.frag_key(), 0, 0, now_ns());
+            info.frag_poisoned = true;
         } else if let Some((sport, dport)) = frags.lookup(&info.frag_key(), now_ns()) {
-            info.sport = sport;
-            info.dport = dport;
+            if sport == 0 && dport == 0 {
+                info.frag_poisoned = true;
+            } else {
+                info.sport = sport;
+                info.dport = dport;
+            }
         }
     }
     let outbound = addr[10] & 0x02 != 0;
@@ -910,8 +1383,8 @@ fn packet_owner(
         PortOwner::App(a) => Some(Some(a.clone())),
         PortOwner::Shared => Some(None),
     };
-    let path: Option<AppKey> = decide(flows, &key)
-        .or_else(|| decide(ports, &key))
+    let flow = decide(flows, &key);
+    let port = decide(ports, &key)
         .or_else(|| decide(ports, &(info.proto, v6, [0u8; 16], lport)))
         .or_else(|| {
             if v6 {
@@ -919,9 +1392,30 @@ fn packet_owner(
             } else {
                 decide(ports, &(info.proto, true, [0u8; 16], lport))
             }
-        })
-        .flatten();
-    Some((info, outbound, path))
+        });
+    let unknown = flow.is_none() && port.is_none() && lport != 0;
+    let path = combine_owner(flow, port).flatten();
+    Some((info, outbound, path, unknown))
+}
+
+/// Merge the flow claim and the socket-table claim for
+/// one local address:port. Shared/unresolved in either
+/// table attributes to neither, and two different named
+/// owners do too: the flow key cannot tell their packets
+/// apart, and shaping one app's traffic by another's
+/// Limit, Boost or Block is worse than passing both
+/// unshaped until a rescan sorts the port out. Agreement
+/// and single-table claims attribute as before.
+fn combine_owner(
+    flow: Option<Option<AppKey>>,
+    port: Option<Option<AppKey>>,
+) -> Option<Option<AppKey>> {
+    match (flow, port) {
+        (Some(None), _) | (_, Some(None)) => Some(None),
+        (Some(Some(f)), Some(Some(p))) if f != p => Some(None),
+        (Some(f), _) => Some(f),
+        (None, p) => p,
+    }
 }
 
 /// Move a shaper to a new cap: pacers and lanes rescale
@@ -945,6 +1439,28 @@ fn apply_cap(s: &mut AppShape, cap: u64, now: u64) {
     }
 }
 
+/// A shape for a newly capped app: its tombstoned debt
+/// revived when the removal was inside the churn window
+/// (apply_cap then rescales it to the new rate), a fresh
+/// shape otherwise.
+fn revive_shape(tombstones: &mut HashMap<AppKey, ShapeDebt>, path: &AppKey, cap: u64) -> AppShape {
+    match tombstones.remove(path) {
+        Some(d) if d.at.elapsed() < DEBT_WINDOW => AppShape {
+            up: d.up,
+            down: d.down,
+            q_up: VecDeque::new(),
+            q_down: VecDeque::new(),
+            q_up_bytes: 0,
+            q_down_bytes: 0,
+            cap: d.cap,
+            lanes: d.lanes,
+        },
+        _ => AppShape::new(cap),
+    }
+}
+
+/// True when no table claimed the packet's port at all:
+/// the caller pulls attribution refresh forward.
 #[allow(clippy::too_many_arguments)]
 fn handle_pkt(
     a: Api,
@@ -953,38 +1469,46 @@ fn handle_pkt(
     addr: &[u8; ADDR_LEN],
     rules: &HashMap<String, Rule>,
     shapes: &mut HashMap<AppKey, AppShape>,
+    tombstones: &mut HashMap<AppKey, ShapeDebt>,
     ports: &HashMap<SockKey, Option<AppKey>>,
     flows: &HashMap<SockKey, Option<AppKey>>,
     health: &mut SendHealth,
     global_q: &mut usize,
     shared: &EngineShared,
-) {
-    let Some((info, outbound, path)) = packet_owner(data, addr, ports, flows, shared) else {
+) -> bool {
+    let Some((info, outbound, path, unknown)) = packet_owner(data, addr, ports, flows, shared)
+    else {
         health.send(a, handle, data, addr);
-        return;
+        return false;
     };
+    if info.frag_poisoned {
+        // Tiny first fragment with no readable ports, or
+        // its later fragment: dropped, never handed back.
+        return false;
+    }
     let Some(path) = path else {
         health.send(a, handle, data, addr);
-        return;
+        return unknown;
     };
     let cap = match rules.get(&*path) {
-        Some(Rule::Drop) => return,
+        Some(Rule::Drop) => return false,
         Some(Rule::Boost) => {
             let mut v = data.to_vec();
-            pkt::mark_ef(&mut v, &info);
+            mark_boost(&mut v, &info, outbound);
             health.send(a, handle, &v, addr);
-            return;
+            return false;
         }
         Some(Rule::Cap(c)) => *c,
         None => {
             health.send(a, handle, data, addr);
-            return;
+            return false;
         }
     };
-    let s = match shapes.get_mut(&*path) {
-        Some(s) => s,
-        None => shapes.entry(path).or_insert_with(|| AppShape::new(cap)),
-    };
+    if !shapes.contains_key(&*path) {
+        let shape = revive_shape(tombstones, &path, cap);
+        shapes.insert(path.clone(), shape);
+    }
+    let s = shapes.get_mut(&*path).expect("just ensured present");
     apply_cap(s, cap, now_ns());
     // Control packets (TCP handshakes, bare ACKs, teardown)
     // and fragments whose seed was missed are charged and
@@ -1013,12 +1537,12 @@ fn handle_pkt(
     if small && s.lanes.try_take(outbound, now, wire) {
         let _ = pacer.delay(now, wire);
         health.send(a, handle, data, addr);
-        return;
+        return false;
     }
     if pacer.wait(now) == 0 {
         let _ = pacer.delay(now, wire);
         health.send(a, handle, data, addr);
-        return;
+        return false;
     }
     // A full debt admits no more data queue: past the cap
     // every held packet would share one due instant and
@@ -1038,7 +1562,7 @@ fn handle_pkt(
     // released at its due times; only a queue with no room
     // at all still sends control at once, fail-open.
     if !pacer.admits(now) && !q.is_empty() && !never_drop {
-        return;
+        return false;
     }
     // Make room by dropping the oldest held packets of this
     // direction (head drop keeps the newest data flowing).
@@ -1060,7 +1584,7 @@ fn handle_pkt(
             let _ = pacer.delay(now, wire);
             health.send(a, handle, data, addr);
         }
-        return; // still no room: drop data, uncharged
+        return false; // still no room: drop data, uncharged
     }
     // Charge only on admit: a dropped packet must not push
     // the pacer clock for the packets behind it.
@@ -1073,6 +1597,73 @@ fn handle_pkt(
         due: now + delay,
         queued: now,
     });
+    false
+}
+
+const FLOW_CLAIMS_MAX: usize = 16384;
+
+fn apply_flow_updates(
+    f: &mut HashMap<SockKey, Option<AppKey>>,
+    updates: Vec<(SockKey, Option<Option<AppKey>>)>,
+) {
+    for (k, owner) in updates {
+        match owner {
+            Some(o) => {
+                f.insert(k, o);
+            }
+            None => {
+                f.remove(&k);
+            }
+        }
+    }
+}
+
+/// Evict oldest flow claims until at most `target` keys
+/// remain. Endpoints touching a shared/unresolved key
+/// (a None in the lookup table) are skipped and kept:
+/// their poison is what stops a shared port attributing
+/// to one of its apps, and evicting it would reopen
+/// exactly that hole. Skipped entries keep their order
+/// at the front for the next eviction. Stale queue
+/// entries (endpoint deleted, generation moved on) are
+/// dropped without touching claims.
+fn evict_flow_claims(
+    claims: &mut attrib::FlowClaims<SockKey, AppKey>,
+    order: &mut VecDeque<(u64, u64, Vec<SockKey>)>,
+    live_gen: &mut HashMap<u64, u64>,
+    f: &mut HashMap<SockKey, Option<AppKey>>,
+    target: usize,
+) {
+    let shared_keys: HashSet<SockKey> = f
+        .iter()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| *k)
+        .collect();
+    let mut skipped: Vec<(u64, u64, Vec<SockKey>)> = Vec::new();
+    while claims.len() > target {
+        let Some((endpoint, gen, keys)) = order.pop_front() else {
+            break;
+        };
+        if live_gen.get(&endpoint) != Some(&gen) {
+            continue;
+        }
+        if keys.iter().any(|k| shared_keys.contains(k)) {
+            skipped.push((endpoint, gen, keys));
+            // Every remaining live entry is poison-keeping:
+            // stop rather than spin; the bound yields to
+            // the poison until those flows end.
+            if skipped.len() > order.len() {
+                break;
+            }
+            continue;
+        }
+        live_gen.remove(&endpoint);
+        let updates = claims.delete(endpoint);
+        apply_flow_updates(f, updates);
+    }
+    for entry in skipped.into_iter().rev() {
+        order.push_front(entry);
+    }
 }
 
 /// Own the flow handle for one session: open it, run the
@@ -1086,7 +1677,7 @@ fn flow_supervisor(
     a: Api,
     shared: Arc<EngineShared>,
     stop: Arc<AtomicBool>,
-    live: Arc<Mutex<Option<isize>>>,
+    live: Arc<Mutex<LiveFlowSlot>>,
 ) {
     let mut backoff = RestartBackoff::new();
     while !stop.load(Ordering::Relaxed) {
@@ -1099,19 +1690,34 @@ fn flow_supervisor(
             )
         };
         let ran = if handle != -1 && handle != 0 {
-            *lock(&live) = Some(handle);
+            let gen = lock(&live).publish(handle);
             if stop.load(Ordering::Relaxed) {
                 // The session ended while the open was in
                 // flight; nobody will shut this handle down
-                // for us, so close it here.
-                *lock(&live) = None;
-                unsafe { (a.close)(handle) };
+                // for us, so close it here. Clear and close
+                // under the slot lock: the session end
+                // shuts down under the same lock, so it can
+                // never shut a closed, reused value.
+                let mut slot = lock(&live);
+                if slot.clear(gen) {
+                    unsafe { (a.close)(handle) };
+                }
                 return;
             }
             let started = Instant::now();
-            flow_loop(a, handle, shared.clone(), stop.clone());
-            *lock(&live) = None;
-            unsafe { (a.close)(handle) };
+            // A panic in the loop must not leak the handle
+            // or its claims: catch, clear, close, and let
+            // the supervisor reopen like any other death.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flow_loop(a, handle, shared.clone(), stop.clone())
+            }));
+            shared.clear_flows();
+            {
+                let mut slot = lock(&live);
+                if slot.clear(gen) {
+                    unsafe { (a.close)(handle) };
+                }
+            }
             started.elapsed().as_secs()
         } else {
             0
@@ -1135,6 +1741,14 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
     let mut cache = super::proc::ProcCache::default();
     let mut claims = attrib::FlowClaims::<SockKey, AppKey>::default();
     let mut interned: HashMap<String, AppKey> = HashMap::new();
+    // Establish order for bounded eviction (see
+    // evict_flow_claims): (endpoint, generation, keys).
+    // The generation tells a live claim from a stale
+    // queue entry whose endpoint already deleted (and
+    // may have been reused since).
+    let mut order: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
+    let mut live_gen: HashMap<u64, u64> = HashMap::new();
+    let mut next_gen = 0u64;
     let mut seen = 0u64;
     let mut addr = [0u8; ADDR_LEN];
     while !stop.load(Ordering::Relaxed) {
@@ -1190,6 +1804,11 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
                 // them absent, which lookup would fall through
                 // to another app's wildcard socket claim.
                 let endpoint = u64::from_le_bytes(addr[16..24].try_into().unwrap());
+                if let std::collections::hash_map::Entry::Vacant(slot) = live_gen.entry(endpoint) {
+                    next_gen += 1;
+                    slot.insert(next_gen);
+                    order.push_back((endpoint, next_gen, keys.clone()));
+                }
                 let updates = match id {
                     Some(id) => {
                         let app = interned
@@ -1200,21 +1819,24 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
                     }
                     None => claims.establish_unresolved(endpoint, keys),
                 };
-                if !updates.is_empty() || claims.len() > 16384 {
+                if !updates.is_empty() || claims.len() > FLOW_CLAIMS_MAX {
                     let mut f = lock(&shared.flows);
-                    for (k, owner) in updates {
-                        match owner {
-                            Some(o) => {
-                                f.insert(k, o);
-                            }
-                            None => {
-                                f.remove(&k);
-                            }
-                        }
-                    }
-                    if claims.len() > 16384 {
-                        claims.clear();
-                        f.clear();
+                    apply_flow_updates(Arc::make_mut(&mut f), updates);
+                    if claims.len() > FLOW_CLAIMS_MAX {
+                        // Evict the oldest half instead of
+                        // clearing all: a clear dropped every
+                        // claim and every shared-port poison
+                        // at once, so attribution fell back
+                        // to the socket table for the whole
+                        // machine until flows re-established
+                        // (which pre-existing flows never do).
+                        evict_flow_claims(
+                            &mut claims,
+                            &mut order,
+                            &mut live_gen,
+                            Arc::make_mut(&mut f),
+                            FLOW_CLAIMS_MAX / 2,
+                        );
                         interned.clear();
                     }
                     drop(f);
@@ -1232,19 +1854,11 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
             // predates the handle was never claimed here, and
             // its delete must not remove another app's claim.
             let endpoint = u64::from_le_bytes(addr[16..24].try_into().unwrap());
+            live_gen.remove(&endpoint);
             let updates = claims.delete(endpoint);
             if !updates.is_empty() {
                 let mut f = lock(&shared.flows);
-                for (k, owner) in updates {
-                    match owner {
-                        Some(o) => {
-                            f.insert(k, o);
-                        }
-                        None => {
-                            f.remove(&k);
-                        }
-                    }
-                }
+                apply_flow_updates(Arc::make_mut(&mut f), updates);
                 drop(f);
                 shared.flows_version.fetch_add(1, Ordering::Release);
             }
@@ -1383,7 +1997,7 @@ mod tests {
         let snap = Rollback {
             rules,
             ports: Arc::new(ports),
-            flows: HashMap::new(),
+            flows: Arc::new(HashMap::new()),
         };
         let mut addr = [0u8; ADDR_LEN];
         addr[10] = 0x02; // outbound
@@ -1420,7 +2034,8 @@ mod tests {
         let (mut first, _) = tcp_packet(5001, 100);
         first[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         first[6] = 0x20; // More-Fragments, offset zero
-        let (_, _, path) = packet_owner(&first, &addr, &snap.ports, &snap.flows, &shared).unwrap();
+        let (_, _, path, _) =
+            packet_owner(&first, &addr, &snap.ports, &snap.flows, &shared).unwrap();
         assert_eq!(path.as_deref(), Some("c:\\blocked.exe"));
         assert_eq!(lock(&shared.frags).len(), 1);
         // Later fragment: no ports in the packet, but the
@@ -1430,7 +2045,7 @@ mod tests {
         later[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         later[6] = 0x00;
         later[7] = 0xB9; // offset 185 units
-        let (info, _, path) =
+        let (info, _, path, _) =
             packet_owner(&later, &addr, &snap.ports, &snap.flows, &shared).unwrap();
         assert!(!info.has_ports);
         assert_eq!((info.sport, info.dport), (5001, 443));
@@ -1444,7 +2059,8 @@ mod tests {
         let (mut orphan, _) = tcp_packet(0, 100);
         orphan[4..6].copy_from_slice(&0x9999u16.to_be_bytes());
         orphan[7] = 0xB9;
-        let (_, _, path) = packet_owner(&orphan, &addr, &snap.ports, &snap.flows, &shared).unwrap();
+        let (_, _, path, _) =
+            packet_owner(&orphan, &addr, &snap.ports, &snap.flows, &shared).unwrap();
         assert_eq!(path, None);
         assert_eq!(
             hand_back_step(&orphan, &addr, &snap, &shared),
@@ -1499,6 +2115,7 @@ mod tests {
                 &addr,
                 &rules,
                 &mut shapes,
+                &mut HashMap::new(),
                 &ports,
                 &flows,
                 &mut health,
@@ -1527,6 +2144,7 @@ mod tests {
                 &addr,
                 &rules,
                 &mut shapes,
+                &mut HashMap::new(),
                 &ports,
                 &flows,
                 &mut health,
@@ -1558,6 +2176,7 @@ mod tests {
             &addr,
             &rules,
             &mut shapes,
+            &mut HashMap::new(),
             &ports,
             &flows,
             &mut health,
@@ -1586,6 +2205,7 @@ mod tests {
             &addr,
             &rules,
             &mut shapes,
+            &mut HashMap::new(),
             &ports,
             &flows,
             &mut health,
@@ -1593,6 +2213,339 @@ mod tests {
             &shared,
         );
         assert_eq!(health.sent, 4);
+    }
+
+    #[test]
+    fn capture_guard_closes_exactly_once_on_drop_and_explicitly() {
+        use std::sync::atomic::AtomicUsize;
+        static SHUTDOWNS: AtomicUsize = AtomicUsize::new(0);
+        static CLOSES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn counting_shutdown(_h: isize, _w: i32) -> i32 {
+            SHUTDOWNS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        unsafe extern "system" fn counting_close(_h: isize) -> i32 {
+            CLOSES.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        let mut api = fake_api();
+        api.shutdown = counting_shutdown;
+        api.close = counting_close;
+        // Unwind path: drop alone shuts down and closes,
+        // and clears the live flag.
+        let shared = EngineShared::new();
+        {
+            let _guard = CaptureGuard::new(api, 42, shared.clone());
+            assert!(shared.session_live.load(Ordering::Relaxed));
+        }
+        assert_eq!(SHUTDOWNS.load(Ordering::Relaxed), 1);
+        assert_eq!(CLOSES.load(Ordering::Relaxed), 1);
+        assert!(!shared.session_live.load(Ordering::Relaxed));
+        // Normal path: explicit close, drop is a no-op.
+        {
+            let mut guard = CaptureGuard::new(api, 43, shared.clone());
+            guard.shutdown_both();
+            guard.close_now();
+            guard.close_now();
+        }
+        assert_eq!(SHUTDOWNS.load(Ordering::Relaxed), 2);
+        assert_eq!(CLOSES.load(Ordering::Relaxed), 2);
+        // Panic path: the guard still closes.
+        let shared2 = shared.clone();
+        let r = std::panic::catch_unwind(move || {
+            let _guard = CaptureGuard::new(api, 44, shared2);
+            panic!("session fault outside the shaper");
+        });
+        assert!(r.is_err());
+        assert_eq!(CLOSES.load(Ordering::Relaxed), 3);
+        assert!(!shared.session_live.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn live_flow_slot_only_its_generation_clears_it() {
+        let mut slot = LiveFlowSlot::default();
+        assert_eq!(slot.target(), None);
+        let g1 = slot.publish(10);
+        assert_eq!(slot.target(), Some((g1, 10)));
+        // A stale generation cannot clear the live handle.
+        assert!(!slot.clear(g1 + 99));
+        assert_eq!(slot.target(), Some((g1, 10)));
+        assert!(slot.clear(g1));
+        assert_eq!(slot.target(), None);
+        // The next handle is a new generation, even if the
+        // driver reused the same value.
+        let g2 = slot.publish(10);
+        assert!(g2 > g1);
+        assert!(!slot.clear(g1));
+        assert_eq!(slot.target(), Some((g2, 10)));
+    }
+
+    #[test]
+    fn tiny_first_fragment_is_attributed_and_portless_one_poisons() {
+        let (snap, shared, addr) = rollback_with_blocked();
+        // 8-byte first fragment from the blocked app:
+        // ports readable, owner named, hand-back refuses,
+        // and the seed attributes the later fragment.
+        let (mut first, _) = tcp_packet(5001, 0);
+        first.truncate(20 + 8);
+        first[2..4].copy_from_slice(&28u16.to_be_bytes());
+        first[4..6].copy_from_slice(&0x2222u16.to_be_bytes());
+        first[6] = 0x20;
+        let (info, _, path, _) =
+            packet_owner(&first, &addr, &snap.ports, &snap.flows, &shared).unwrap();
+        assert!(info.has_ports && !info.frag_poisoned);
+        assert_eq!(path.as_deref(), Some("c:\\blocked.exe"));
+        assert_eq!(
+            hand_back_step(&first, &addr, &snap, &shared),
+            HeldStep::DropBlocked
+        );
+        let (mut later, _) = tcp_packet(0, 100);
+        later[4..6].copy_from_slice(&0x2222u16.to_be_bytes());
+        later[7] = 0xB9;
+        assert_eq!(
+            hand_back_step(&later, &addr, &snap, &shared),
+            HeldStep::DropBlocked
+        );
+        // Portless tiny first fragment: nobody can be
+        // named, so it drops and poisons its datagram.
+        let (mut tiny, _) = tcp_packet(5001, 0);
+        tiny.truncate(20 + 2);
+        tiny[2..4].copy_from_slice(&22u16.to_be_bytes());
+        tiny[4..6].copy_from_slice(&0x3333u16.to_be_bytes());
+        tiny[6] = 0x20;
+        let (info, _, path, _) =
+            packet_owner(&tiny, &addr, &snap.ports, &snap.flows, &shared).unwrap();
+        assert!(info.frag_poisoned);
+        assert_eq!(path, None);
+        assert_eq!(
+            hand_back_step(&tiny, &addr, &snap, &shared),
+            HeldStep::DropBlocked
+        );
+        let (mut later, _) = tcp_packet(0, 100);
+        later[4..6].copy_from_slice(&0x3333u16.to_be_bytes());
+        later[7] = 0xB9;
+        assert_eq!(
+            hand_back_step(&later, &addr, &snap, &shared),
+            HeldStep::DropBlocked
+        );
+        // Non-fragment unparseable still passes fail-open.
+        assert_eq!(
+            hand_back_step(&[0u8; 4], &addr, &snap, &shared),
+            HeldStep::Send
+        );
+    }
+
+    #[test]
+    fn shared_socket_poison_and_table_disagreement_attribute_to_neither() {
+        let a: AppKey = Arc::from("c:\\a.exe");
+        let b: AppKey = Arc::from("c:\\b.exe");
+        // Agreement attributes; single-table claims do.
+        assert_eq!(
+            combine_owner(Some(Some(a.clone())), Some(Some(a.clone()))),
+            Some(Some(a.clone()))
+        );
+        assert_eq!(
+            combine_owner(Some(Some(a.clone())), None),
+            Some(Some(a.clone()))
+        );
+        assert_eq!(
+            combine_owner(None, Some(Some(b.clone()))),
+            Some(Some(b.clone()))
+        );
+        assert_eq!(combine_owner(None, None), None);
+        // Socket-table Shared poison beats a flow claim:
+        // the pre-existing shared-port flow must not take
+        // the claimer's rule.
+        assert_eq!(combine_owner(Some(Some(a.clone())), Some(None)), Some(None));
+        assert_eq!(combine_owner(Some(None), Some(Some(a.clone()))), Some(None));
+        // Outright disagreement attributes to neither.
+        assert_eq!(combine_owner(Some(Some(a)), Some(Some(b))), Some(None));
+    }
+
+    #[test]
+    fn publish_block_is_immediate_and_stale_tick_cannot_undo_it() {
+        let shared = EngineShared::new();
+        shared.publish(Policy {
+            caps: vec![("c:\\cap.exe".to_string(), 1000)],
+            boosted: vec![],
+            blocked: vec![],
+            any: true,
+        });
+        let seen = shared.block_version();
+        shared.publish_block("c:\\bad.exe", true);
+        // Caps survive, block lands at once.
+        let pol = lock(&shared.policy).clone();
+        assert_eq!(pol.blocked, vec!["c:\\bad.exe".to_string()]);
+        assert_eq!(pol.caps.len(), 1);
+        assert!(pol.any);
+        // A tick that read rules before the block cannot
+        // publish its stale policy over it.
+        let stale = Policy {
+            caps: vec![("c:\\cap.exe".to_string(), 2000)],
+            boosted: vec![],
+            blocked: vec![],
+            any: true,
+        };
+        assert!(!shared.publish_if_block_version(stale, seen));
+        assert_eq!(lock(&shared.policy).blocked.len(), 1);
+        // A fresh tick publishes normally; unblock too.
+        let fresh_seen = shared.block_version();
+        let fresh = Policy {
+            caps: vec![("c:\\cap.exe".to_string(), 2000)],
+            boosted: vec![],
+            blocked: vec!["c:\\bad.exe".to_string()],
+            any: true,
+        };
+        assert!(shared.publish_if_block_version(fresh, fresh_seen));
+        shared.publish_block("c:\\bad.exe", false);
+        assert!(lock(&shared.policy).blocked.is_empty());
+        // Block alone never opens the capture.
+        let shared = EngineShared::new();
+        shared.publish_block("c:\\bad.exe", true);
+        assert!(!lock(&shared.policy).any);
+    }
+
+    #[test]
+    fn refresh_ask_is_rate_limited_exactly() {
+        assert!(refresh_due(0, 1));
+        assert!(!refresh_due(1_000_000_000, 1_099_999_999));
+        assert!(refresh_due(1_000_000_000, 1_100_000_000));
+    }
+
+    #[test]
+    fn stop_and_wait_is_bounded_and_true_when_idle() {
+        let shared = EngineShared::new();
+        assert!(shared.stop_and_wait(Duration::from_millis(50)));
+        assert!(shared.stop.load(Ordering::Relaxed));
+        // A live session that never closes: bounded false.
+        shared.session_live.store(true, Ordering::Relaxed);
+        let t0 = Instant::now();
+        assert!(!shared.stop_and_wait(Duration::from_millis(60)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        shared.session_live.store(false, Ordering::Relaxed);
+        assert!(shared.stop_and_wait(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn send_breakers_are_per_thread_exactly() {
+        unsafe extern "system" fn failing_send(
+            _h: isize,
+            _d: *const u8,
+            _l: u32,
+            sent: *mut u32,
+            _a: *const u8,
+        ) -> i32 {
+            unsafe { *sent = 0 };
+            0
+        }
+        let mut api = fake_api();
+        api.send = failing_send;
+        let addr = [0u8; ADDR_LEN];
+        let mut scheduler = SendHealth::default();
+        let mut reader = SendHealth::default();
+        for _ in 0..SEND_FAIL_LIMIT - 1 {
+            assert!(!scheduler.send(api, 7, b"x", &addr));
+        }
+        assert!(!scheduler.broken());
+        // Reader successes no longer reset the scheduler.
+        unsafe extern "system" fn ok_send(
+            _h: isize,
+            _d: *const u8,
+            l: u32,
+            sent: *mut u32,
+            _a: *const u8,
+        ) -> i32 {
+            unsafe { *sent = l };
+            1
+        }
+        let mut ok_api = fake_api();
+        ok_api.send = ok_send;
+        assert!(reader.send(ok_api, 7, b"x", &addr));
+        assert_eq!(scheduler.consecutive_failures, SEND_FAIL_LIMIT - 1);
+        assert!(!scheduler.send(api, 7, b"x", &addr));
+        assert!(scheduler.broken());
+        assert!(!reader.broken());
+    }
+
+    #[test]
+    fn eviction_keeps_newest_half_and_shared_poison() {
+        let mut claims = attrib::FlowClaims::<SockKey, AppKey>::default();
+        let mut f: HashMap<SockKey, Option<AppKey>> = HashMap::new();
+        let mut order: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
+        let mut live_gen: HashMap<u64, u64> = HashMap::new();
+        let key = |port: u16| (17u8, false, [0u8; 16], port);
+        // Endpoint 0 is the oldest and shared (two apps):
+        // its poison must survive eviction.
+        for (ep, port, app) in [(0u64, 1000u16, "c:\\a.exe"), (1, 1000, "c:\\b.exe")] {
+            let app: AppKey = Arc::from(app);
+            let updates = claims.establish(ep, vec![key(port)], app);
+            apply_flow_updates(&mut f, updates);
+            live_gen.insert(ep, ep + 1);
+            order.push_back((ep, ep + 1, vec![key(port)]));
+        }
+        assert_eq!(f.get(&key(1000)), Some(&None));
+        for ep in 2..12u64 {
+            let port = 1000 + ep as u16;
+            let app: AppKey = Arc::from("c:\\a.exe");
+            let updates = claims.establish(ep, vec![key(port)], app);
+            apply_flow_updates(&mut f, updates);
+            live_gen.insert(ep, ep + 1);
+            order.push_back((ep, ep + 1, vec![key(port)]));
+        }
+        assert_eq!(claims.len(), 11);
+        evict_flow_claims(&mut claims, &mut order, &mut live_gen, &mut f, 5);
+        assert!(claims.len() <= 5, "len {}", claims.len());
+        // Shared poison kept, newest claims kept, oldest
+        // unshared evicted.
+        assert_eq!(f.get(&key(1000)), Some(&None));
+        assert!(f.contains_key(&key(1011)));
+        assert!(!f.contains_key(&key(1002)));
+    }
+
+    #[test]
+    fn revived_shape_keeps_debt_and_expired_starts_fresh() {
+        let path: AppKey = Arc::from("c:\\cap.exe");
+        let mut tombstones: HashMap<AppKey, ShapeDebt> = HashMap::new();
+        let mut shape = AppShape::new(10_000);
+        let now = now_ns();
+        shape.up.delay(now, 16_200);
+        assert!(shape.up.wait(now) > 0);
+        tombstones.insert(
+            path.clone(),
+            ShapeDebt {
+                up: shape.up.clone(),
+                down: shape.down.clone(),
+                lanes: shape.lanes.clone(),
+                cap: 10_000,
+                at: Instant::now(),
+            },
+        );
+        let revived = revive_shape(&mut tombstones, &path, 10_000);
+        assert_eq!(revived.up.wait(now), shape.up.wait(now));
+        assert!(tombstones.is_empty());
+        // Expired tombstone: fresh shape, no debt.
+        tombstones.insert(
+            path.clone(),
+            ShapeDebt {
+                up: shape.up.clone(),
+                down: shape.down.clone(),
+                lanes: shape.lanes.clone(),
+                cap: 10_000,
+                at: Instant::now() - DEBT_WINDOW - Duration::from_secs(1),
+            },
+        );
+        let fresh = revive_shape(&mut tombstones, &path, 10_000);
+        assert_eq!(fresh.up.wait(now_ns()), 0);
+    }
+
+    #[test]
+    fn boost_marking_is_outbound_only() {
+        let (mut pkt, _) = tcp_packet(5002, 10);
+        let info = pkt::parse(&pkt).unwrap();
+        mark_boost(&mut pkt, &info, false);
+        assert_ne!(pkt[1] >> 2, 46, "inbound must not be marked");
+        mark_boost(&mut pkt, &info, true);
+        assert_eq!(pkt[1] >> 2, 46, "outbound is marked EF");
     }
 
     #[test]

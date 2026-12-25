@@ -29,6 +29,22 @@ pub struct Pkt {
     /// fragment attributed to nobody and rode past caps and
     /// Block unshaped and uncharged.
     pub fragmented: bool,
+    /// Offset zero: this fragment starts the datagram. A
+    /// first fragment too small for the whole transport
+    /// header still parses (ports when at least four
+    /// transport bytes are present) so it can seed the
+    /// fragment cache and take its owner's policy; before,
+    /// it was unparseable and the whole datagram rode past
+    /// Limit and Block. False for later fragments and for
+    /// unfragmented packets.
+    pub first_fragment: bool,
+    /// Set by the engine, never by parsing: a first
+    /// fragment with no readable ports, or a later fragment
+    /// seeded by one. No owner can be named, and passing it
+    /// would let a crafted tiny first fragment carry a
+    /// whole datagram past every rule, so the engine drops
+    /// it. Non-fragment unparseable packets still pass.
+    pub frag_poisoned: bool,
 }
 
 /// What ties the fragments of one datagram together: family,
@@ -74,12 +90,32 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         let mut dst = [0u8; 16];
         src[..4].copy_from_slice(&p[12..16]);
         dst[..4].copy_from_slice(&p[16..20]);
-        let (sport, dport, tcp_flags, payload) = if more_or_offset {
+        let fragmented = frag & 0x2000 != 0 || more_or_offset;
+        let (sport, dport, tcp_flags, payload, has_ports) = if more_or_offset {
             // Non-first fragments carry no ports; treat the rest
             // as data so it stays chargeable.
-            (0, 0, 0, total.saturating_sub(ihl))
+            (0, 0, 0, total.saturating_sub(ihl), false)
         } else {
-            transport(p, ihl, proto, total)?
+            match transport(p, ihl, proto, total) {
+                Some((sp, dp, fl, pl)) => (sp, dp, fl, pl, true),
+                // A first fragment cut inside the transport
+                // header: the ports are readable from four
+                // bytes, and that is enough to attribute and
+                // seed. Fewer than four names nobody; the
+                // engine poisons the datagram instead of
+                // passing it. An unfragmented packet this
+                // short stays unparseable and passes.
+                None if fragmented && (proto == 6 || proto == 17) => {
+                    let (sp, dp, has) = partial_ports(p, ihl);
+                    let fl = if proto == 6 && p.len() > ihl + 13 {
+                        p[ihl + 13]
+                    } else {
+                        0
+                    };
+                    (sp, dp, fl, total.saturating_sub(ihl), has)
+                }
+                None => return None,
+            }
         };
         Some(Pkt {
             v6: false,
@@ -93,11 +129,13 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             tos_off: 1,
             cksum_off: 10,
             ihl,
-            has_ports: !more_or_offset,
+            has_ports,
             frag_id: u16::from_be_bytes([p[4], p[5]]) as u32,
             // More-Fragments or a nonzero offset. Don't-
             // Fragment (0x4000) alone is not fragmentation.
-            fragmented: frag & 0x2000 != 0 || more_or_offset,
+            fragmented,
+            first_fragment: fragmented && !more_or_offset,
+            frag_poisoned: false,
         })
     } else if ver == 6 {
         if p.len() < 40 {
@@ -146,6 +184,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                             has_ports: false,
                             frag_id,
                             fragmented,
+                            first_fragment: false,
+                            frag_poisoned: false,
                         });
                     }
                     off += 8;
@@ -168,7 +208,20 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         src.copy_from_slice(&p[8..24]);
         dst.copy_from_slice(&p[24..40]);
         let total = (40 + plen).min(p.len());
-        let (sport, dport, tcp_flags, payload) = transport(p, off, next, total)?;
+        let (sport, dport, tcp_flags, payload, has_ports) = match transport(p, off, next, total) {
+            Some((sp, dp, fl, pl)) => (sp, dp, fl, pl, true),
+            // Same tiny-first-fragment rule as v4.
+            None if fragmented && (next == 6 || next == 17) => {
+                let (sp, dp, has) = partial_ports(p, off);
+                let fl = if next == 6 && p.len() > off + 13 {
+                    p[off + 13]
+                } else {
+                    0
+                };
+                (sp, dp, fl, total.saturating_sub(off), has)
+            }
+            None => return None,
+        };
         Some(Pkt {
             v6: true,
             proto: next,
@@ -181,12 +234,28 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             tos_off: usize::MAX, // marker: v6 traffic class
             cksum_off: 0,
             ihl: off,
-            has_ports: true,
+            has_ports,
             frag_id,
             fragmented,
+            first_fragment: fragmented,
+            frag_poisoned: false,
         })
     } else {
         None
+    }
+}
+
+/// Ports from a transport header cut short: readable
+/// exactly when four bytes are present.
+fn partial_ports(p: &[u8], off: usize) -> (u16, u16, bool) {
+    if p.len() >= off + 4 {
+        (
+            u16::from_be_bytes([p[off], p[off + 1]]),
+            u16::from_be_bytes([p[off + 2], p[off + 3]]),
+            true,
+        )
+    } else {
+        (0, 0, false)
     }
 }
 
@@ -431,6 +500,67 @@ mod tests {
         let later = parse(&p).unwrap();
         assert!(later.fragmented && !later.has_ports);
         assert_eq!(later.frag_key(), first.frag_key());
+    }
+
+    #[test]
+    fn tiny_first_fragment_still_names_its_ports() {
+        // 8-byte first fragment (ports + sequence start, no
+        // flags): used to be unparseable, so it never seeded
+        // and the whole datagram bypassed Limit and Block.
+        let mut b = v4_tcp(0);
+        b.truncate(20 + 8);
+        b[2..4].copy_from_slice(&28u16.to_be_bytes());
+        b[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        b[6] = 0x20; // More-Fragments, offset zero
+        let k = parse(&b).unwrap();
+        assert!(k.fragmented && k.first_fragment && k.has_ports);
+        assert_eq!((k.sport, k.dport), (1234, 80));
+        assert_eq!(k.frag_id, 0x1234);
+        // Four transport bytes are enough for the ports.
+        b.truncate(20 + 4);
+        b[2..4].copy_from_slice(&24u16.to_be_bytes());
+        let k = parse(&b).unwrap();
+        assert!(k.has_ports);
+        assert_eq!((k.sport, k.dport), (1234, 80));
+        // Under four: parses as a portless first fragment
+        // (the engine poisons it), never as a pass.
+        b.truncate(20 + 2);
+        b[2..4].copy_from_slice(&22u16.to_be_bytes());
+        let k = parse(&b).unwrap();
+        assert!(k.fragmented && k.first_fragment && !k.has_ports);
+        assert_eq!((k.sport, k.dport), (0, 0));
+        // The same truncation unfragmented stays
+        // unparseable: fail-open for non-fragments only.
+        b[6] = 0x00;
+        assert!(parse(&b).is_none());
+        // A tiny UDP first fragment (ports, no length yet).
+        let mut u = vec![0u8; 20 + 4];
+        u[0] = 0x45;
+        u[2..4].copy_from_slice(&24u16.to_be_bytes());
+        u[6] = 0x20;
+        u[9] = 17;
+        u[20..22].copy_from_slice(&5353u16.to_be_bytes());
+        u[22..24].copy_from_slice(&53u16.to_be_bytes());
+        let k = parse(&u).unwrap();
+        assert!(k.has_ports && k.first_fragment);
+        assert_eq!((k.sport, k.dport), (5353, 53));
+    }
+
+    #[test]
+    fn tiny_v6_first_fragment_still_names_its_ports() {
+        let mut p = vec![0u8; 40 + 8 + 8];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&16u16.to_be_bytes());
+        p[6] = 44;
+        p[40] = 6;
+        p[43] = 0x01; // offset zero, M set
+        p[44..48].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        p[48..50].copy_from_slice(&5555u16.to_be_bytes());
+        p[50..52].copy_from_slice(&443u16.to_be_bytes());
+        let k = parse(&p).unwrap();
+        assert!(k.fragmented && k.first_fragment && k.has_ports);
+        assert_eq!((k.sport, k.dport), (5555, 443));
+        assert_eq!(k.frag_id, 0xdead_beef);
     }
 
     #[test]

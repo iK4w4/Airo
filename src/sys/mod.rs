@@ -14,7 +14,9 @@ pub mod single;
 pub mod tables;
 pub mod tray;
 pub mod tweaks;
+pub mod updater;
 pub mod wfp;
+pub mod winhttp;
 
 use std::fs;
 use std::os::windows::fs::MetadataExt;

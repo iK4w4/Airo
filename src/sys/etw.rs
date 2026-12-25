@@ -200,8 +200,17 @@ impl PropsBuf {
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
 // SAFETY: ETW guarantees a valid EVENT_RECORD for the call;
-// every payload read is length-guarded; no panics allowed here.
+// every payload read is length-guarded. A panic must never
+// unwind through this FFI boundary into ProcessTrace, so
+// the body runs under catch_unwind: one bad event costs
+// its counters, not the consumer.
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        on_event_inner(record)
+    }));
+}
+
+unsafe fn on_event_inner(record: *mut EVENT_RECORD) {
     unsafe {
         let rec = &*record;
         let id = rec.EventHeader.EventDescriptor.Id;
@@ -386,75 +395,102 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
     }
     let shared2 = shared.clone();
     std::thread::spawn(move || {
-        let shared = shared2;
-        let mut backoff = crate::core::policy::RestartBackoff::new();
-        // Ok: a session is live, consume it. Err: nothing is
-        // live; wait, then start one. `ran` is how long the
-        // last consumer ran, which sizes the wait.
-        let mut pending = first;
-        let mut ran = 0u64;
+        // Supervised: a panic anywhere in the loop used to
+        // kill this thread outright, leaving measurement
+        // dead (or a session running undrained) until
+        // relaunch. Catch, stop the session, restart.
+        let mut pending = Some(first);
         loop {
-            match pending {
-                Ok(()) => {
-                    let started = std::time::Instant::now();
-                    let rc = consume(&name);
-                    ran = started.elapsed().as_secs();
-                    // The consumer ends when the session stops;
-                    // anything else means measurement died while
-                    // Airo kept running. Stop the session too:
-                    // left running with nobody draining it, it
-                    // would keep taking kernel buffers and
-                    // discarding every one, and the loss watch
-                    // would grow its pool feeding a corpse.
-                    // Then restart instead of staying dead.
-                    match crate::core::loss::consumer_step(
-                        shared.stopped.load(Ordering::Relaxed),
-                        rc,
-                    ) {
-                        crate::core::loss::ConsumerStep::Exit => return,
-                        crate::core::loss::ConsumerStep::Restart => {
-                            shared.set_error(Some(describe(rc)));
-                            stop_session(&shared);
-                            pending = Err(rc);
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Sleep the backoff in short slices so
-                    // quitting never waits on a restart.
-                    let mut left = backoff.wait_after(ran) * 10;
-                    while left > 0 && !shared.stopped.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(100));
-                        left -= 1;
-                    }
-                    if shared.stopped.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match start_session(&shared, &name) {
-                        Ok(()) => {
-                            // A stop that landed while the
-                            // session was starting must not
-                            // leave it running unconsumed.
-                            if shared.stopped.load(Ordering::Relaxed) {
-                                stop_session(&shared);
-                                return;
-                            }
-                            // Live again: only now does the
-                            // error come down.
-                            shared.set_error(None);
-                            pending = Ok(());
-                        }
-                        Err(rc) => {
-                            shared.set_error(Some(describe(rc)));
-                            ran = 0;
-                            pending = Err(rc);
-                        }
-                    }
-                }
+            let shared3 = shared2.clone();
+            let name2 = name.clone();
+            let first_pending = pending.take();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                etw_loop(shared3, name2, first_pending)
+            }));
+            if shared2.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            shared2.set_error(Some(
+                "Traffic measurement hit a fault and restarted.".into(),
+            ));
+            stop_session(&shared2);
+            let mut left = 20;
+            while left > 0 && !shared2.stopped.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                left -= 1;
+            }
+            if shared2.stopped.load(Ordering::Relaxed) {
+                return;
             }
         }
     });
     first
+}
+
+fn etw_loop(shared: Arc<Shared>, name: Vec<u16>, first: Option<Result<(), u32>>) {
+    let mut backoff = crate::core::policy::RestartBackoff::new();
+    // Ok: a session is live, consume it. Err: nothing is
+    // live; wait, then start one. `ran` is how long the
+    // last consumer ran, which sizes the wait.
+    let mut pending = first.unwrap_or(Err(0));
+    let mut ran = 0u64;
+    loop {
+        match pending {
+            Ok(()) => {
+                let started = std::time::Instant::now();
+                let rc = consume(&name);
+                ran = started.elapsed().as_secs();
+                // The consumer ends when the session stops;
+                // anything else means measurement died while
+                // Airo kept running. Stop the session too:
+                // left running with nobody draining it, it
+                // would keep taking kernel buffers and
+                // discarding every one, and the loss watch
+                // would grow its pool feeding a corpse.
+                // Then restart instead of staying dead.
+                match crate::core::loss::consumer_step(shared.stopped.load(Ordering::Relaxed), rc) {
+                    crate::core::loss::ConsumerStep::Exit => return,
+                    crate::core::loss::ConsumerStep::Restart => {
+                        shared.set_error(Some(describe(rc)));
+                        stop_session(&shared);
+                        pending = Err(rc);
+                    }
+                }
+            }
+            Err(_) => {
+                // Sleep the backoff in short slices so
+                // quitting never waits on a restart.
+                let mut left = backoff.wait_after(ran) * 10;
+                while left > 0 && !shared.stopped.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    left -= 1;
+                }
+                if shared.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                match start_session(&shared, &name) {
+                    Ok(()) => {
+                        // A stop that landed while the
+                        // session was starting must not
+                        // leave it running unconsumed.
+                        if shared.stopped.load(Ordering::Relaxed) {
+                            stop_session(&shared);
+                            return;
+                        }
+                        // Live again: only now does the
+                        // error come down.
+                        shared.set_error(None);
+                        pending = Ok(());
+                    }
+                    Err(rc) => {
+                        shared.set_error(Some(describe(rc)));
+                        ran = 0;
+                        pending = Err(rc);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn stop(shared: &Shared) {

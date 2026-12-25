@@ -87,7 +87,20 @@ impl Wfp {
             return Err(format!("filter engine open failed ({rc})"));
         }
         let w = Self { engine };
-        // Idempotent sublayer add.
+        if let Err(e) = w.ensure_sublayer() {
+            // Close the engine handle: returning Err used to drop
+            // it on the floor and leak the WFP session.
+            unsafe { FwpmEngineClose0(engine) };
+            return Err(e);
+        }
+        Ok(w)
+    }
+
+    /// Idempotent sublayer add. Called on open and before
+    /// every block: a remove-all sweep deletes the empty
+    /// sublayer, and the same Wfp object must be able to
+    /// block again afterwards.
+    fn ensure_sublayer(&self) -> Result<(), String> {
         let mut sl_name = wide("Airo");
         let sub = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
@@ -99,14 +112,11 @@ impl Wfp {
             weight: 0x8000,
             ..unsafe { std::mem::zeroed() }
         };
-        let rc = unsafe { FwpmSubLayerAdd0(engine, &sub, std::ptr::null_mut()) };
+        let rc = unsafe { FwpmSubLayerAdd0(self.engine, &sub, std::ptr::null_mut()) };
         if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
-            // Close the engine handle: returning Err used to drop
-            // it on the floor and leak the WFP session.
-            unsafe { FwpmEngineClose0(engine) };
             return Err(format!("sublayer add failed ({rc})"));
         }
-        Ok(w)
+        Ok(())
     }
 
     /// Add all four block filters in one transaction; verify by
@@ -117,6 +127,7 @@ impl Wfp {
     /// read back exact (a healthy re-block must not reset
     /// connections on every retry cadence).
     pub fn block(&self, path: &str) -> Result<bool, String> {
+        self.ensure_sublayer()?;
         let wpath = wide(path);
         let mut appid: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
         let rc = unsafe { FwpmGetAppIdFromFileName0(wpath.as_ptr(), &mut appid) };
@@ -135,7 +146,17 @@ impl Wfp {
             match self.block_inner(path, appid) {
                 Err(BlockFailure::Stale(keys)) if !repaired => {
                     repaired = true;
-                    self.remove_keys(&keys);
+                    // Delete and re-add in ONE transaction:
+                    // deleting first and adding after left
+                    // a window with no filter at all, and a
+                    // stale-but-blocking filter (wrong
+                    // layer, non-persistent) was the only
+                    // thing holding the app in that window.
+                    // On failure the transaction aborts and
+                    // the stale filter stays as it was.
+                    if let Err(e) = self.repair_stale(path, appid, &keys) {
+                        break Err(e);
+                    }
                 }
                 Err(BlockFailure::Stale(_)) => {
                     break Err("block filter read back stale after repair".into());
@@ -151,6 +172,99 @@ impl Wfp {
         result
     }
 
+    /// Add one layer's block filter. Caller owns any
+    /// surrounding transaction. Returns the raw code;
+    /// ALREADY_EXISTS is the caller's to interpret.
+    ///
+    /// # Safety
+    /// `appid` must be a live app-id blob from
+    /// FwpmGetAppIdFromFileName0.
+    unsafe fn add_filter(&self, path: &str, appid: *mut FWP_BYTE_BLOB, i: usize) -> u32 {
+        unsafe {
+            let mut name = wide("Airo block");
+            let mut cond = FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_BYTE_BLOB_TYPE,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: appid },
+                },
+            };
+            let mut weight: u64 = u64::MAX - 1;
+            let filter = FWPM_FILTER0 {
+                filterKey: filter_key(path, i),
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: name.as_mut_ptr(),
+                    description: std::ptr::null_mut(),
+                },
+                flags: FWPM_FILTER_FLAG_PERSISTENT,
+                layerKey: LAYERS[i],
+                subLayerKey: SUBLAYER,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT64,
+                    Anonymous: FWP_VALUE0_0 {
+                        uint64: &mut weight,
+                    },
+                },
+                numFilterConditions: 1,
+                filterCondition: &mut cond,
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_BLOCK,
+                    Anonymous: std::mem::zeroed(),
+                },
+                ..std::mem::zeroed()
+            };
+            FwpmFilterAdd0(
+                self.engine,
+                &filter,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Replace stale filters atomically: delete the stale
+    /// keys and add fresh filters for their layers in one
+    /// transaction, so no instant exists with neither.
+    fn repair_stale(
+        &self,
+        path: &str,
+        appid: *mut FWP_BYTE_BLOB,
+        keys: &[GUID],
+    ) -> Result<(), String> {
+        unsafe {
+            let rc = FwpmTransactionBegin0(self.engine, 0);
+            if rc != 0 {
+                return Err(format!("txn begin failed ({rc})"));
+            }
+            for key in keys {
+                let rc = FwpmFilterDeleteByKey0(self.engine, key);
+                if rc != 0 && rc != FWP_E_FILTER_NOT_FOUND {
+                    FwpmTransactionAbort0(self.engine);
+                    return Err(format!("stale filter removal failed ({rc})"));
+                }
+            }
+            for key in keys {
+                let Some(i) = (0..LAYERS.len()).find(|&i| guid_eq(&filter_key(path, i), key))
+                else {
+                    FwpmTransactionAbort0(self.engine);
+                    return Err("stale filter key names no layer".into());
+                };
+                let rc = self.add_filter(path, appid, i);
+                if rc != 0 {
+                    FwpmTransactionAbort0(self.engine);
+                    return Err(format!("filter add failed ({rc})"));
+                }
+            }
+            let rc = FwpmTransactionCommit0(self.engine);
+            if rc != 0 {
+                FwpmTransactionAbort0(self.engine);
+                return Err(format!("txn commit failed ({rc})"));
+            }
+            Ok(())
+        }
+    }
+
     /// Ok(true) when at least one filter was created by this
     /// call; Ok(false) when all four already existed and read
     /// back exact.
@@ -161,47 +275,9 @@ impl Wfp {
                 return Err(BlockFailure::Msg(format!("txn begin failed ({rc})")));
             }
             let mut added: Vec<GUID> = Vec::new();
-            let mut name = wide("Airo block");
-            for (i, layer) in LAYERS.iter().enumerate() {
+            for i in 0..LAYERS.len() {
                 let key = filter_key(path, i);
-                let mut cond = FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_BYTE_BLOB_TYPE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: appid },
-                    },
-                };
-                let mut weight: u64 = u64::MAX - 1;
-                let filter = FWPM_FILTER0 {
-                    filterKey: key,
-                    displayData: FWPM_DISPLAY_DATA0 {
-                        name: name.as_mut_ptr(),
-                        description: std::ptr::null_mut(),
-                    },
-                    flags: FWPM_FILTER_FLAG_PERSISTENT,
-                    layerKey: *layer,
-                    subLayerKey: SUBLAYER,
-                    weight: FWP_VALUE0 {
-                        r#type: FWP_UINT64,
-                        Anonymous: FWP_VALUE0_0 {
-                            uint64: &mut weight,
-                        },
-                    },
-                    numFilterConditions: 1,
-                    filterCondition: &mut cond,
-                    action: FWPM_ACTION0 {
-                        r#type: FWP_ACTION_BLOCK,
-                        Anonymous: std::mem::zeroed(),
-                    },
-                    ..std::mem::zeroed()
-                };
-                let rc = FwpmFilterAdd0(
-                    self.engine,
-                    &filter,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
+                let rc = self.add_filter(path, appid, i);
                 if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
                     FwpmTransactionAbort0(self.engine);
                     return Err(BlockFailure::Msg(format!("filter add failed ({rc})")));
@@ -365,6 +441,7 @@ impl Wfp {
             // Enumerate per layer; the template cannot filter by
             // sublayer directly, so check each entry's sublayer.
             let mut removed = 0;
+            let mut remaining_ours = 0usize;
             for layer in LAYERS {
                 let mut t = template;
                 t.layerKey = layer;
@@ -389,19 +466,31 @@ impl Wfp {
                     let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
                     let mut n = 0u32;
                     let rc = FwpmFilterEnum0(self.engine, eh, 256, &mut entries, &mut n);
-                    if rc != 0 {
+                    if rc != 0 || (n > 0 && entries.is_null()) {
+                        // Free on every path: the enum may
+                        // allocate the buffer even when it
+                        // then reports an error or zero
+                        // entries, and both used to leak it.
+                        if !entries.is_null() {
+                            FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
+                        }
                         FwpmFilterDestroyEnumHandle0(self.engine, eh);
                         return Err(format!("filter list failed ({rc})"));
                     }
                     if n == 0 {
+                        if !entries.is_null() {
+                            FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
+                        }
                         break;
                     }
                     let slice = std::slice::from_raw_parts(entries, n as usize);
                     for &f in slice {
-                        if guid_eq(&(*f).subLayerKey, &SUBLAYER)
-                            && !keep.contains(&guid_bytes(&(*f).filterKey))
-                        {
-                            keys.push((*f).filterKey);
+                        if guid_eq(&(*f).subLayerKey, &SUBLAYER) {
+                            if keep.contains(&guid_bytes(&(*f).filterKey)) {
+                                remaining_ours += 1;
+                            } else {
+                                keys.push((*f).filterKey);
+                            }
                         }
                     }
                     FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
@@ -423,9 +512,31 @@ impl Wfp {
                     }
                 }
             }
+            if sublayer_removable(keep_paths.is_empty(), remaining_ours) {
+                // Remove-all left the persistent sublayer
+                // behind forever. It is empty by the
+                // enumeration above, and no concurrent add
+                // can race this: Wfp is not Send/Sync (raw
+                // engine handle) and every caller runs on
+                // the one control thread, so block() cannot
+                // interleave. A filter another tool planted
+                // in our sublayer since the enumeration
+                // makes Windows refuse the delete, which is
+                // fine: the sweep already proved the apps
+                // unblocked, and an empty sublayer is only
+                // litter. The next block() re-adds it via
+                // ensure_sublayer.
+                FwpmSubLayerDeleteByKey0(self.engine, &SUBLAYER);
+            }
             Ok(removed)
         }
     }
+}
+
+/// The sublayer may go only when a remove-all (nothing
+/// kept) enumeration proved no filter of ours remains.
+fn sublayer_removable(keep_empty: bool, remaining_ours: usize) -> bool {
+    keep_empty && remaining_ours == 0
 }
 
 enum BlockFailure {
@@ -486,6 +597,14 @@ impl Drop for Wfp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sublayer_removed_only_when_proven_empty() {
+        assert!(sublayer_removable(true, 0));
+        assert!(!sublayer_removable(true, 1));
+        assert!(!sublayer_removable(false, 0));
+        assert!(!sublayer_removable(false, 4));
+    }
 
     #[test]
     fn guid_bytes_match_guid_equality_exactly() {

@@ -7,14 +7,16 @@
 <p align="center">
   Per-app internet priority for Windows.<br>
   See what is using the network right now, then Boost, Limit, Block or Kill any app.<br>
-  One portable exe — no installer, no accounts, no cloud.
+  One portable exe — no installer, no accounts. Your data stays in its folder;
+  the only requests Airo makes are its ping test and, unless you turn it off,
+  a GitHub update check.
 </p>
 
 <p align="center">
   <a href="https://github.com/iK4w4/Airo/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Airo" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11_64--bit-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~1.9_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.5_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
 </p>
 
@@ -47,7 +49,7 @@ file — drop it in any folder you can write to. Its files live next to the exe 
 
 ## Features
 
-Defaults: tray mode and Latency Guard on; Focus and auto-boost off.
+Defaults: tray mode, Latency Guard and automatic update checks on; Focus and auto-boost off.
 
 | | |
 |---|---|
@@ -55,7 +57,7 @@ Defaults: tray mode and Latency Guard on; Focus and auto-boost off.
 | **Boost** | A boosted app's traffic goes first |
 | **Limit** | Cap any app, each way — one shared rate, or a rate of its own per app. Rates run from 10 to 100,000 KB/s; the shared rate starts at 100 KB/s |
 | **Block** | Firewall block. Open IPv4 TCP connections are cut at once; UDP and IPv6 are blocked from then on, so a connection already open may take a little while to die. Blocked apps stay listed so you can always unblock them |
-| **End process** | Right-click an app to end every process of it, children included (Explorer's children are left alone — they are the apps you opened) — after a confirm that says what will be lost. For the processes Windows itself cannot run without, End process is shown greyed out and cannot be used |
+| **End process** | Right-click an app to end every process of it, children included (Explorer's children are left alone — they are the apps you opened) — after you type CONFIRM in a dialog that says what will be lost. For the processes Windows itself cannot run without, End process is shown greyed out and cannot be used |
 | **Focus** | Off by default. While it is on, background apps share one capped budget — fairly, with room to grow. What stays fast: if any app is Boosted, the Boosted apps are protected and the app in front is not; only when nothing is Boosted is the app in front protected |
 | **Schedules** | Limit or Boost an app only during set hours and days; a window may run past midnight. One schedule per app. While a schedule is active it overrides the app's manual rule; a Block still wins over both |
 | **Profiles** | Save the current rules under a name and apply them from the Profile button's menu (the button, then the profile — two clicks). The first one is saved from the ⋯ menu (**Save current rules as profile…**); after that a **Profile** button appears in the toolbar, named for the profile in force. Click it to apply another profile, save the current rules as one (saving under an existing name replaces it, whatever its letter case), or delete one — deleting asks you to type CONFIRM and never touches the rules in force; deleting the profile in force takes its name off the button. A profile captures Boost / Limit / Block, per-app and shared Limit rates, Focus, Latency Guard, auto-boost and schedules; changing any of those afterwards takes the profile's name off the button, since what is in force is no longer what it saved |
@@ -66,13 +68,14 @@ Defaults: tray mode and Latency Guard on; Focus and auto-boost off.
 | **Usage** | Bytes per day and per app for 30 days as a chart — hover any day's bar to see its date and download / upload split — share of total per app, and a monthly budget bar counted on the wire that reads used of budget, the percent spent, and how much is left (or how far over, past the budget); plus a one-click CSV export. Usage is counted only while Airo is running. Each day keeps its 40 busiest apps; the rest are folded into one Other row. The per-day chart appears once there is more than one day of history |
 | **App details** | Six minutes of history for one app, its numbers, its rules and its schedule |
 | **Diagnostics** | A plain-text report of exactly what Airo thinks is true, a drift check between your rules and the engine, and one-click copy or save |
-| **Auto-boost a game** | Opt-in and off by default: boosts a known game while it is in front, without ever touching a rule you set — a manual rule, a schedule or a Block always wins. The list of known games is built in; there is no way to add your own |
+| **Auto-boost a game** | Opt-in and off by default: boosts a known game while it is in front, without ever touching a rule you set — a manual rule, a schedule or a Block always wins. Known games are recognised by name, and anything running from the usual game folders (Steam, Epic, GOG, Riot, Xbox, EA and Ubisoft libraries) counts too; launchers never count, and there is no way to add your own |
 | **Sort by column** | Click the APP, DOWN, UP, SESSION or ACTIVITY heading to sort by it — the arrow shows the direction, a second click reverses it. ACTIVITY (download and upload together, busiest first) is the default, and the choice is remembered when Airo closes |
 | **Rows hold still** | The list never reorders under your pointer, so a click can't land on an app that just slid into place |
 | **Search & keys** | Type on Apps, Connections or Usage to search. On Apps a state word works too — `blocked`, `boosted`, `limited`, `closed`, or `schedule` for a rule a schedule is holding — so one word lists every app a rule holds. On Connections the app, host name, address, protocol and state all match (`time wait`, `tcp established`, `udp`); on Usage, names and paths. Every shortcut is listed under [Keyboard](#keyboard) below |
 | **Rules are kept** | If the rate driver can't load, your saved Boost and Limit rules stay saved and the rows say so; a Block Windows refuses is kept and retried until it lands |
-| **Tray** | On by default ("Keep running in the tray when closed" in the ⋯ menu): closing or minimizing only hides Airo to the tray and your rules keep working — it has not quit. Click the tray icon to show or hide the window; right-click it for Open Airo, Remove all rules and Quit, plus a checked "Minimize to tray" item that turns tray mode itself on or off — it is a setting, not a minimize action. Turn tray mode off and close/minimize behave normally again. Launching Airo a second time just brings the running window back. The ⋯ menu also covers auto-boost, the monthly budget, zoom reset, opening Airo's folder, saving a profile, removing all rules and quit |
-| **Remove all rules** | Clears every Boost / Limit / Block rule, per-app rates and schedules, and turns Focus and auto-boost off. Saved profiles, the shared Limit rate, the monthly budget, Latency Guard, tray mode, zoom and sort order stay as they are |
+| **Tray** | On by default ("Keep running in the tray when closed" in the ⋯ menu): closing or minimizing only hides Airo to the tray and your rules keep working — it has not quit. Click the tray icon to show or hide the window; right-click it for Open Airo, Remove all rules and Quit, plus a checked "Minimize to tray" item that turns tray mode itself on or off — it is a setting, not a minimize action. Turn tray mode off and close/minimize behave normally again. Launching Airo a second time just brings the running window back. The ⋯ menu has ten items: keep running in the tray, auto-boost a foreground game, the monthly budget, reset zoom, open Airo's folder, check for updates (or open the waiting update), check for updates automatically, save current rules as a profile, remove all rules, and quit |
+| **Auto-update** | On by default: Airo checks GitHub for a newer release at most once every 6 hours (turn it off with **Check for updates automatically** in the ⋯ menu; **Check for updates** there asks by hand and makes one extra request even if automatic checks are off or a check just ran — unless a check or download is already running; a waiting update is refreshed, so a newer release replaces it). A newer version shows as a banner and a dot on the ⋯ button — never a forced window, and nothing downloads until you click **Install** in the update dialog, which shows the release notes first. Prerelease versions (a `-beta`-style suffix counts, even if GitHub does not flag it) are never offered to a stable copy. The plain `Airo.exe` from the release is downloaded over HTTPS from GitHub hosts only and must match its SHA-256 checksum or it is thrown away. Installing saves your settings and usage, hands held packets back (a blocked app's held packets are dropped, as Block requires), restores Game Boost tweaks — **Game Boost stays off after the update** — swaps only the exe (your settings, usage, tweaks file, logs and `engine/` are untouched; Block filters stay in force) and reopens Airo. The previous exe is kept until the new copy has painted its window and started cleanly; if it cannot start after three real attempts, Airo rolls back to it and never offers that version again. **Later** (or the banner's ✕) is remembered: the banner returns next launch, even inside the 6 hours and even with automatic checks off. **Dismiss** never offers that version again — no banner, no dot, and the menu goes back to plain **Check for updates**; a manual check only reports that it was dismissed. A read-only folder cannot update in place — Airo says so and does not replace the exe |
+| **Remove all rules** | Asks you to type CONFIRM first, then clears every Boost / Limit / Block rule, per-app rates and schedules, and turns Focus and auto-boost off. Saved profiles, the shared Limit rate, the monthly budget, Latency Guard, tray mode, zoom, sort order and the update settings (automatic checks, dismissed and Later versions, last-check time) stay as they are |
 
 ## Keyboard
 
@@ -82,7 +85,7 @@ Defaults: tray mode and Latency Guard on; Focus and auto-boost off.
 | Ctrl+F | Jump to the search box (opens Apps from a view without one) |
 | Ctrl+V | Paste into the search, the rate box or a name prompt (on a view with search, starts searching for the pasted text) |
 | Ctrl+Backspace | Delete the previous word in the search, the rate box or a name prompt |
-| Esc | Close a dialog or the app detail panel, clear the search, or — on Connections — clear the show-only-this-app filter |
+| Esc | Close a dialog or the app detail panel, clear the search, or — on Connections — clear the show-only-this-app filter. In the update dialog Esc cancels a check or download in flight and stays in the dialog, acts as **Later** on a waiting update, and does nothing while installing |
 | Enter / Tab in the rate box | Commit the typed Limit rate; Enter or Tab also leaves the search box |
 | Tab / Shift+Tab | Move through the controls on screen (the schedule editor's too); Enter or Space presses the focused one, and its tip shows, like hovering it |
 | Enter / Space | Activate the focused control |
@@ -92,6 +95,7 @@ Defaults: tray mode and Latency Guard on; Focus and auto-boost off.
 | ↑ / ↓, Page Up / Page Down, Home / End | Scroll the list |
 | Ctrl+wheel, Ctrl + +, Ctrl + − | Zoom in or out, from 80% to 200% |
 | Ctrl+0 | Reset zoom to 100% |
+| While a dialog or the schedule editor is open | Only Tab / Shift+Tab, Enter / Space and Esc work it — view, search and zoom shortcuts do nothing behind it. In the update dialog, ↑ / ↓, Page Up / Page Down and Home / End scroll the release notes |
 
 ## Right-click
 
@@ -117,17 +121,35 @@ airo-tweaks.bak     the original value of every Game Boost tweak, for exact rest
 airo.log            a plain log; past 1 MB it moves to airo.log.1 (one older log is kept)
 airo-crash.log      written only if Airo crashes; past 1 MB it moves to airo-crash.log.1
 engine/             two packet-driver files (a DLL and a SYS), extracted from the exe the first time rate controls run
+airo-update.txt     the pending-update record, only while an update is proving it can start
+Airo.exe.old        the previous exe, kept until an update starts cleanly, then removed
+Airo.exe.old.marker marks Airo.exe.old as Airo's own, so rollback never touches a stranger's file
+Airo-new.exe        the verified new exe, staged beside Airo.exe during the swap (transient)
+airo-update.lock    update lock file, only while an update step runs (transient)
+Airo-update/        staging folder for a downloading update, removed after install or on the next start
+Airo.exe.failed     a new exe that could not start, kept aside after a rollback (numbered if needed)
+airo-update.txt.corrupt  an unreadable pending-update record, kept aside (numbered if needed)
+airo-update.offer   a waiting update, remembered so the banner returns next launch
+airo-update.attempts  backup count of failed starts, only if the pending record cannot be written
+airo-update.new.marker  marks a staged Airo-new.exe as Airo's own, like the .old marker
 ```
 
 `airo-usage.csv` and `airo-diagnostics.txt` are written only when you
-press Export or Save. A leftover `*.tmp` file is an interrupted save —
-the real file beside it is the last complete one, and the `.tmp` is
-safe to delete while Airo is closed. A leftover `airo.probe` file can also appear; it is a write test and safe to delete while Airo is closed.
+press Export or Save. A leftover temporary file — a name ending in
+`.tmp`, or `.tmp-` followed by numbers, like
+`airo-update.txt.tmp-1234-1` — is an interrupted save or update
+step: the real file beside it is the last complete one, and the
+temporary file is safe to delete while Airo is closed. A leftover `airo.probe` file can also appear; it is a write test and safe to delete while Airo is closed.
 
-No user data is sent anywhere. The one exception is the Latency
-view's ping: small ICMP probes (the word `airo` as payload) go to
-your router and to public ping reflectors, so Airo can measure
-ping, jitter and loss. Nothing about you or your apps is in them.
+No user data is sent anywhere. Two exceptions, neither carrying
+anything about you or your apps: the Latency view's ping (small
+ICMP probes with the word `airo` as payload, to your router and
+to public ping reflectors), and the update check — a plain HTTPS
+request to GitHub's public release list naming only Airo and its
+version, at most once every 6 hours while automatic checks are
+on, plus one extra request when you check by hand, and the
+`Airo.exe` download itself when you click Install.
+No account, no identifier, no telemetry.
 
 To move Airo, move the whole folder, not just `Airo.exe` — your rules
 live in `airo.cfg` beside it, so a lone exe starts fresh. Keep Airo in
@@ -135,10 +157,16 @@ a folder you can write to: in a read-only folder settings cannot be
 saved (Airo says so in the window), and only the packet driver and the
 Game Boost restore points fall back to `%LOCALAPPDATA%\Airo\`.
 
+If power dies in the middle of an update swap and `Airo.exe` is
+missing, launch `Airo-new.exe` in the same folder: it puts a
+verified exe back (or restores `Airo.exe.old`) from the update
+record, then reopens Airo. Renaming `Airo.exe.old` back to
+`Airo.exe` by hand also works.
+
 ## Build from source
 
 Pure Rust over native Windows APIs (ETW, WFP, IpHelper, ICMP,
-registry, power, setupapi, GDI/GDI+, DWM, Shell, COM), plus the
+WinHTTP, registry, power, setupapi, GDI/GDI+, DWM, Shell, COM), plus the
 embedded packet driver (a DLL and a SYS, extracted at runtime) —
 no PowerShell and no command-line tools at runtime. You need Rust (stable, MSVC):
 

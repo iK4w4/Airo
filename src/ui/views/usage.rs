@@ -27,19 +27,32 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     if inner.w <= 0 || inner.h <= 0 {
         return;
     }
+    // Fixed cards compress (the chart yields first) in a
+    // clamped window, so nothing paints under the status
+    // bar; the clip is the belt to that brace.
+    let (budget_h, chart_h, header_h, card_gap, _list_h) =
+        layout::usage_flow(inner.h, s, snap.budget_mb > 0, usage.days.len() > 1);
+    let saved_all = p.save();
+    p.clip(inner);
+    ui.clip = Some(inner);
 
     // Budget bar, when a budget is set.
     let mut y = inner.y;
     if snap.budget_mb > 0 {
-        let bh = sc(58);
+        let bh = budget_h;
         let bar = Rect::new(inner.x, y, inner.w, bh);
         p.round(bar, sc(10), theme::SURFACE, Some(theme::BORDER));
         let budget_bytes = snap.budget_mb as u64 * 1_000_000;
         let used = snap.month_bytes;
         let frac = (used as f64 / budget_bytes as f64).clamp(0.0, 1.0);
         let over = used > budget_bytes;
+        // Label and track are one block (18 + 4 gap + 8)
+        // centered in the card at every height, compressed
+        // or not, instead of fixed offsets that painted the
+        // track past a shorter card's border.
+        let label_y = (bh - sc(30)) / 2;
         p.text(
-            Rect::new(bar.x + sc(16), bar.y + sc(10), sc(120), sc(18)),
+            Rect::new(bar.x + sc(16), bar.y + label_y, sc(120), sc(18)),
             "THIS MONTH",
             p.fonts.small,
             theme::FAINT,
@@ -51,7 +64,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         p.text_right(
             Rect::new(
                 bar.right() - sc(16) - line_w,
-                bar.y + sc(10),
+                bar.y + label_y,
                 line_w,
                 sc(18),
             ),
@@ -59,7 +72,12 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
             p.fonts.small,
             if over { theme::BAD } else { theme::MUTED },
         );
-        let track = Rect::new(bar.x + sc(16), bar.y + sc(32), bar.w - sc(32), sc(8));
+        let track = Rect::new(
+            bar.x + sc(16),
+            bar.y + label_y + sc(22),
+            bar.w - sc(32),
+            sc(8),
+        );
         p.round(track, sc(4), theme::SURFACE_HI, None);
         let fill_w = ((track.w as f64 * frac) as i32).max(if frac > 0.0 { sc(4) } else { 0 });
         if fill_w > 0 {
@@ -76,14 +94,14 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
                 None,
             );
         }
-        y += bh + sc(10);
+        y += bh + card_gap;
     }
 
     // 30-day chart: one bar per day, wire bytes, today lit.
     // The shape of the month at a glance — a spike day should
     // not need a spreadsheet to notice.
-    if usage.days.len() > 1 {
-        let ch = sc(86);
+    if usage.days.len() > 1 && chart_h > 0 {
+        let ch = chart_h;
         let card = Rect::new(inner.x, y, inner.w, ch);
         p.round(card, sc(10), theme::SURFACE, Some(theme::BORDER));
         let max = usage
@@ -140,11 +158,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
             ui.push(Rect::new(bx, plot.y, bw2, plot.h), Act::None);
             ui.tip(usage::day_tip(d));
         }
-        y += ch + sc(10);
+        y += ch + card_gap;
     }
 
     // Header row: title, budget, export.
-    let hh = sc(30);
+    let hh = header_h;
     let (tv, tu) = fmt::bytes(snap.today_bytes);
     p.text(
         Rect::new(inner.x, y, sc(300), hh),
@@ -211,6 +229,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
                 "Bytes are counted per app and per day while Airo runs, and kept for 30 days.",
             );
         }
+        ui.clip = None;
+        p.restore(saved_all);
         return;
     }
 
@@ -263,7 +283,14 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         if path.is_empty() {
             ui.push(rr, Act::None);
         } else {
-            ui.push(rr, Act::AppDetail(path.clone()));
+            // The whole row clicks; the ring hugs the app
+            // name, like the Apps list, not the full row
+            // over its numbers.
+            ui.push_ring(
+                rr,
+                Act::AppDetail(path.clone()),
+                Rect::new(cols.app.x, rr.y, cols.app.w, rh),
+            );
             ui.tip(format!("{path} — click for detail and rules"));
         }
         if hov {
@@ -315,6 +342,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     }
     ui.clip = None;
     p.restore(saved);
+    p.restore(saved_all);
     chrome::scrollbar(
         p,
         ui,

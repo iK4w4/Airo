@@ -82,6 +82,18 @@ pub enum Act {
     DiagSave,
     /// Dismiss the one-line notice.
     NoticeDismiss,
+    /// Open the update dialog (banner click).
+    UpdateOpen,
+    /// Update dialog: download and install.
+    UpdateInstall,
+    /// Update dialog: Later / Close (banner hidden this run).
+    UpdateLater,
+    /// Update dialog: Dismiss this version for good.
+    UpdateDismiss,
+    /// Update dialog: cancel the download.
+    UpdateCancel,
+    /// Banner ✕: dismiss this version for good.
+    UpdateBannerDismiss,
     /// Confirm-dialog buttons.
     ConfirmAccept,
     ConfirmCancel,
@@ -100,6 +112,13 @@ pub struct Region {
     /// focus ring stays inside it: a half-scrolled row's ring
     /// must not paint over the headings or the status bar.
     pub clip: Option<Rect>,
+    /// The exact control the focus ring hugs, when it is
+    /// smaller than the clickable rect: a switch inside its
+    /// labeled row, the name inside a list row, a banner's
+    /// open chevron. The whole rect still clicks and hovers;
+    /// only the ring shrinks, so it never runs around a
+    /// whole row, card or banner over its text.
+    pub ring: Option<Rect>,
 }
 
 /// A modal prompt the window draws over everything else.
@@ -107,6 +126,10 @@ pub struct Region {
 pub enum Prompt {
     /// Type CONFIRM to run a destructive action.
     Confirm(Confirm),
+    /// The update dialog: release notes, progress, and the
+    /// Install / Later / Dismiss controls. `scroll` is the
+    /// notes offset in pixels.
+    Update { scroll: i32 },
     /// A one-line text field (profile name, budget).
     Text {
         title: String,
@@ -212,6 +235,19 @@ pub struct UiState {
     /// click point for the mouse, the focused control for
     /// the keyboard. Consumed by the menu that opens.
     pub menu_at: Option<(i32, i32)>,
+    /// Notes scroll range the update dialog measured at the
+    /// last paint, so wheel and keys clamp to what is real.
+    pub update_max_scroll: i32,
+    /// Update notes scrollbar at the last paint: (track,
+    /// thumb, grab, total_h, viewport_h). Draggable, with
+    /// track clicks, like every other scrollbar.
+    pub update_scrollbar: Option<(Rect, Rect, Rect, i32, i32)>,
+    /// Active update-notes thumb drag: (grab offset, track,
+    /// total_h, viewport_h).
+    pub update_drag: Option<(i32, Rect, i32, i32)>,
+    /// Parsed release notes, cached by their exact text so a
+    /// repaint does not re-parse markdown every frame.
+    pub update_notes_cache: Option<(String, Vec<crate::core::update::NoteBlock>)>,
 }
 
 impl UiState {
@@ -250,6 +286,10 @@ impl UiState {
             scrollbar: None,
             drag_scroll: None,
             menu_at: None,
+            update_max_scroll: 0,
+            update_scrollbar: None,
+            update_drag: None,
+            update_notes_cache: None,
         }
     }
 
@@ -369,6 +409,7 @@ impl UiState {
     /// ring ran off both window edges.
     pub fn focusable(&self) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
+        // (filled below; update dialog order applied after)
         for (i, r) in self.regions.iter().enumerate() {
             if !self.in_top(i) || r.act == Act::None || r.rect.w <= 0 || r.rect.h <= 0 {
                 continue;
@@ -377,6 +418,19 @@ impl UiState {
                 out.remove(prev);
             }
             out.push(i);
+        }
+        // Update dialog Tab order is Install, Later, Dismiss
+        // (the default button first), whatever the visual
+        // left-to-right button order is.
+        if matches!(self.prompt, Some(Prompt::Update { .. })) {
+            let rank = |act: &Act| match act {
+                Act::UpdateInstall => 0,
+                Act::UpdateLater => 1,
+                Act::UpdateDismiss => 2,
+                Act::UpdateCancel => 3,
+                _ => 4,
+            };
+            out.sort_by_key(|&i| rank(&self.regions[i].act));
         }
         out
     }
@@ -400,6 +454,7 @@ impl UiState {
         // The view repaints its scrollbar if it has one; a
         // stale track from another view must not answer clicks.
         self.scrollbar = None;
+        self.update_scrollbar = None;
     }
 
     /// While a scrolled list is being drawn, every region is
@@ -424,6 +479,23 @@ impl UiState {
             ctx: None,
             tip: None,
             clip: self.clip,
+            ring: None,
+        });
+    }
+
+    /// Push a clickable rect whose focus ring hugs `ring`
+    /// (the exact control inside it) instead of the whole
+    /// rect. See the field.
+    pub fn push_ring(&mut self, rect: Rect, act: Act, ring: Rect) {
+        let rect = self.clipped(rect);
+        let ring = self.clipped(ring);
+        self.regions.push(Region {
+            rect,
+            act,
+            ctx: None,
+            tip: None,
+            clip: self.clip,
+            ring: Some(ring),
         });
     }
 
@@ -435,6 +507,7 @@ impl UiState {
             ctx: Some(ctx),
             tip: None,
             clip: self.clip,
+            ring: None,
         });
     }
 
@@ -614,6 +687,7 @@ mod tests {
             ctx: None,
             tip: None,
             clip: None,
+            ring: None,
         }
     }
 
@@ -629,6 +703,30 @@ mod tests {
         ];
         assert_eq!(ui.focusable(), vec![1, 2]);
         assert_eq!(ui.region_for_act(&Act::AppDetail("a.exe".into())), Some(1));
+    }
+
+    #[test]
+    fn the_ring_hugs_the_exact_control_inside_a_wide_rect() {
+        // A labeled switch: the row clicks, the switch rings.
+        let mut ui = UiState::new();
+        let row = Rect::new(20, 100, 300, 32);
+        let switch = Rect::new(284, 106, 36, 20);
+        ui.push_ring(row, Act::Focus, switch);
+        ui.tip("tip");
+        assert_eq!(ui.regions.len(), 1);
+        assert_eq!(ui.regions[0].rect, row);
+        assert_eq!(ui.regions[0].ring, Some(switch));
+        assert_eq!(ui.regions[0].tip.as_deref(), Some("tip"));
+        // One Tab stop, and clicks anywhere on the row hit it.
+        assert_eq!(ui.focusable(), vec![0]);
+        assert_eq!(ui.hit(30, 110), Some(0));
+        assert_eq!(ui.hit(300, 110), Some(0));
+        // Under a list clip both rects clip together, so a
+        // half-scrolled card's ring stays in the list.
+        ui.clip = Some(Rect::new(0, 110, 900, 200));
+        ui.push_ring(row, Act::Guard, switch);
+        assert_eq!(ui.regions[1].rect, Rect::new(20, 110, 300, 22));
+        assert_eq!(ui.regions[1].ring, Some(Rect::new(284, 110, 36, 16)));
     }
 
     #[test]

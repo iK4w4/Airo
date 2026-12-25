@@ -334,11 +334,6 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> FlowClaims<K, V> {
     pub fn len(&self) -> usize {
         self.claims.len()
     }
-
-    pub fn clear(&mut self) {
-        self.endpoints.clear();
-        self.claims.clear();
-    }
 }
 
 /// Roll the flow lookup table back to empty when the flow
@@ -353,6 +348,7 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> FlowClaims<K, V> {
 /// back to the socket table until the new handle reports
 /// fresh flows, the fail-open answer. Returns how many
 /// entries were rolled back.
+#[cfg(test)]
 pub fn rollback_flow_table<K, V>(table: &mut HashMap<K, Option<V>>) -> usize {
     let n = table.len();
     table.clear();

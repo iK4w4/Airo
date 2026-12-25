@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::core::settings::{Mode, SortKey, State};
+use crate::core::update::{self, Release};
 use crate::model::{LatencySnap, Snapshot, TweakId};
 use crate::sys::engine::EngineShared;
-use crate::sys::{dns, etw, persist, proc, tables, tweaks, wfp};
+use crate::sys::{dns, etw, persist, proc, tables, tweaks, updater, wfp};
 
 pub enum Cmd {
     Mode(String, Mode),
@@ -44,6 +45,8 @@ pub enum Cmd {
     BudgetMb(u32),
     /// Write the usage history out as CSV beside the exe.
     ExportUsage,
+    /// Automatic update checks on/off (the ⋯ menu toggle).
+    UpdateCheck(bool),
     /// Shutdown: the control thread finishes the command it is
     /// on, then exits, so main can join it before restoring
     /// tweaks — an in-flight tweak must never land AFTER the
@@ -66,6 +69,78 @@ impl Default for GuardInput {
             load_bps: 0.0,
         }
     }
+}
+
+/// Where the update flow stands, for the banner, the badge
+/// and the update dialog. One phase at a time; the dialog is
+/// only a view of this.
+#[derive(Clone, Debug)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Available {
+        release: Release,
+        manual: bool,
+    },
+    UpToDate,
+    Failed {
+        message: String,
+        release: Option<Release>,
+        /// Whether offering Install again could change
+        /// anything (network yes; no asset / no checksum /
+        /// read-only folder no).
+        retryable: bool,
+    },
+    Downloading {
+        release: Release,
+        done: u64,
+        total: u64,
+    },
+    Verifying {
+        release: Release,
+    },
+    Installing {
+        release: Release,
+    },
+}
+
+impl UpdatePhase {
+    pub fn busy(&self) -> bool {
+        matches!(
+            self,
+            UpdatePhase::Checking
+                | UpdatePhase::Downloading { .. }
+                | UpdatePhase::Verifying { .. }
+                | UpdatePhase::Installing { .. }
+        )
+    }
+
+    /// The waiting release, when one is on offer or in flight.
+    pub fn release(&self) -> Option<&Release> {
+        match self {
+            UpdatePhase::Available { release, .. }
+            | UpdatePhase::Downloading { release, .. }
+            | UpdatePhase::Verifying { release }
+            | UpdatePhase::Installing { release } => Some(release),
+            UpdatePhase::Failed { release, .. } => release.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+pub struct UpdateUi {
+    pub phase: UpdatePhase,
+    /// Version the user put off with Later this run: banner
+    /// hidden until next launch, badge stays. The persisted
+    /// copy lives in settings and drives the next launch's
+    /// throttle bypass.
+    pub later_version: String,
+    /// Version rolled back from; never offered again.
+    pub blocked_version: String,
+    /// The waiting offer a re-check replaced with Checking,
+    /// restored if the check is cancelled or fails: a stale
+    /// offer is refreshed, never lost to a failed refresh.
+    pub resume_phase: Option<UpdatePhase>,
 }
 
 pub struct App {
@@ -116,6 +191,38 @@ pub struct App {
     /// A note shown once in the banner (config recovery, export
     /// done), cleared when the user dismisses it.
     pub notice: Mutex<Option<String>>,
+    pub update: Mutex<UpdateUi>,
+    /// Cancels the update check or download in flight. Each
+    /// flow gets its own token: cancelling one flow can never
+    /// be undone by the next flow resetting a shared flag
+    /// while the old worker is still reading it.
+    pub update_cancel: Mutex<Arc<AtomicBool>>,
+    /// First healthy-proof observation: (painted frames,
+    /// sampler sequence, when). Proof needs both advancing
+    /// across a real interval from here.
+    pub health_baseline: Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// Generation of the current check/download flow. Cancel,
+    /// quit and each new flow bump it; a thread from an older
+    /// generation can never stage, install or overwrite the
+    /// phase, however its race with the cancel flag lands.
+    pub update_gen: std::sync::atomic::AtomicU64,
+    /// Install-close token: nonzero while the update thread
+    /// has asked the window to close for the swap. WM_CLOSE
+    /// carrying this token closes for real; a stale token
+    /// (close aborted) is ignored, and nothing stops before
+    /// the close is confirmed.
+    pub install_close_gen: std::sync::atomic::AtomicU64,
+    /// The window is gone (WM_DESTROY seen).
+    pub window_gone: AtomicBool,
+    /// Snapshot sequence of the last completed paint: proof
+    /// the window really drew, for update health.
+    pub painted_seq: std::sync::atomic::AtomicU64,
+    /// A downloaded, verified update waiting for the shutdown
+    /// path to swap it in (engine stopped, tweaks restored).
+    pub update_staged: Mutex<Option<updater::Staged>>,
+    /// The main window, once it exists (0 before). The update
+    /// thread posts the close that starts the install.
+    pub hwnd: std::sync::atomic::AtomicUsize,
     pub tx: Mutex<std::sync::mpsc::Sender<Cmd>>,
     pub rx: Mutex<Option<std::sync::mpsc::Receiver<Cmd>>>,
 }
@@ -123,13 +230,60 @@ pub struct App {
 impl App {
     pub fn new() -> Arc<Self> {
         let store = Arc::new(persist::Store::new());
-        let (state, note) = persist::load_config(&store);
+        let (mut state, note) = persist::load_config(&store);
         let usage = persist::load_usage(&store);
         let (tx, rx) = std::sync::mpsc::channel();
         let tw = tweaks::Tweaks::new(store.clone());
         let tweak_rows = tw.shared_rows.clone();
         let tweaks = Arc::new(Mutex::new(tw));
-        Arc::new(Self {
+        // Restore the waiting offer saved last run, so the
+        // banner returns on this launch with no network and
+        // Later's "next time Airo opens" is kept even inside
+        // the check throttle and with automatic checks off.
+        // The verdict is judged again here: a version dismissed
+        // or rolled back since, or no longer newer, is dropped
+        // with its Later.
+        let blocked_version = updater::blocked_version();
+        let mut phase = UpdatePhase::Idle;
+        let mut later_spent = false;
+        if let Some(offer) = updater::load_waiting_offer() {
+            let later_matches =
+                update::versions_equal(&state.settings.update_later, &offer.release.version);
+            match update::check_verdict(
+                &offer.release,
+                updater::current_version(),
+                &blocked_version,
+                &state.settings.update_dismissed,
+            ) {
+                update::CheckVerdict::Offer => {
+                    phase = UpdatePhase::Available {
+                        release: offer.release,
+                        manual: offer.manual || later_matches,
+                    };
+                    later_spent = later_matches;
+                }
+                update::CheckVerdict::NotOffered(_) => {
+                    updater::clear_waiting_offer();
+                    later_spent = later_matches;
+                }
+            }
+        }
+        // A Later that names the dismissed or blocked version
+        // can never be re-offered; it must not bypass the
+        // throttle on every launch forever.
+        if !state.settings.update_later.is_empty()
+            && (update::versions_equal(
+                &state.settings.update_later,
+                &state.settings.update_dismissed,
+            ) || update::versions_equal(&state.settings.update_later, &blocked_version)
+                || update::versions_equal(&state.settings.update_later, updater::current_version()))
+        {
+            later_spent = true;
+        }
+        if later_spent {
+            state.settings.update_later.clear();
+        }
+        let app = Arc::new(Self {
             store,
             state: Arc::new(Mutex::new(state)),
             snap: Mutex::new(Arc::new(Snapshot::default())),
@@ -153,9 +307,27 @@ impl App {
             usage: Mutex::new(usage),
             tz_offset_min: Mutex::new(local_offset_minutes()),
             notice: Mutex::new(note),
+            update: Mutex::new(UpdateUi {
+                phase,
+                later_version: String::new(),
+                blocked_version,
+                resume_phase: None,
+            }),
+            update_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            health_baseline: Mutex::new(None),
+            update_gen: std::sync::atomic::AtomicU64::new(0),
+            install_close_gen: std::sync::atomic::AtomicU64::new(0),
+            window_gone: AtomicBool::new(false),
+            painted_seq: std::sync::atomic::AtomicU64::new(0),
+            update_staged: Mutex::new(None),
+            hwnd: std::sync::atomic::AtomicUsize::new(0),
             tx: Mutex::new(tx),
             rx: Mutex::new(Some(rx)),
-        })
+        });
+        if later_spent {
+            persist_state(&app);
+        }
+        app
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -509,6 +681,11 @@ pub fn control_loop(app: Arc<App>) {
                     }
                     st.settings.profile.clear();
                 }
+                // The running engine hears about it now, not on
+                // the next sampler tick: a manual Block must stop
+                // the app's existing traffic at once. Intent is
+                // recorded either way, WFP result or not.
+                app.engine.publish_block(&path, on);
                 match ok {
                     Ok(()) => {
                         crate::sys::lock(&app.unenforced_blocks).remove(&path);
@@ -639,6 +816,12 @@ pub fn control_loop(app: Arc<App>) {
                 // it overlays a Boost on a foreground game, so
                 // leaving it on put a Boost straight back.
                 crate::sys::lock(&app.state).remove_all_rules();
+                // The running engine hears now, not next tick:
+                // a just-allowed app's packets must not keep
+                // dropping for the sampler window.
+                for path in &before {
+                    app.engine.publish_block(path, false);
+                }
                 persist_state(&app);
             }
             Cmd::EngineDown => {
@@ -768,6 +951,17 @@ pub fn control_loop(app: Arc<App>) {
                             "Profile applied, but {failed} Block rule(s) could not be enforced yet. They are kept and Airo keeps retrying."
                         ));
                     }
+                    // Same immediacy as a manual Block: newly
+                    // blocked apps stop in the engine now, and
+                    // newly allowed ones stop dropping now.
+                    for path in &want {
+                        app.engine.publish_block(path, true);
+                    }
+                    for path in &before {
+                        if !want_set.contains(path) {
+                            app.engine.publish_block(path, false);
+                        }
+                    }
                     persist_state(&app);
                 }
             }
@@ -820,6 +1014,10 @@ pub fn control_loop(app: Arc<App>) {
                     }
                 }
             }
+            Cmd::UpdateCheck(on) => {
+                crate::sys::lock(&app.state).settings.update_check = on;
+                persist_state(&app);
+            }
             Cmd::Quit => break,
         }
     }
@@ -839,7 +1037,9 @@ pub fn default_adapter_guid() -> Option<String> {
 /// tweaks would otherwise stay applied across the reboot.
 /// Idempotent: running it twice restores and saves the same
 /// state again.
-pub fn save_and_restore(app: &App) {
+/// Returns tweak-restore failures, one line each; empty is a
+/// clean restore.
+pub fn save_and_restore(app: &App) -> Vec<String> {
     {
         // Keep today's usage even if the minute timer had not
         // fired: the file is tiny and the user asked for it.
@@ -849,8 +1049,9 @@ pub fn save_and_restore(app: &App) {
         let _ = persist::save_usage(&app.store, &text);
     }
     let guid = app.cached_adapter_guid().or_else(default_adapter_guid);
-    crate::sys::lock(&app.tweaks).restore_everything(guid.as_deref());
+    let failures = crate::sys::lock(&app.tweaks).restore_everything(guid.as_deref());
     persist_state(app);
+    failures
 }
 
 pub fn persist_state(app: &App) {
@@ -899,6 +1100,703 @@ pub(crate) fn local_offset_minutes() -> i32 {
     }
 }
 
+// --- Auto-update ---
+// Checks and downloads run on their own threads, never on the
+// UI or control thread. A check only asks; the download starts
+// on the Install click alone; the swap itself happens on the
+// shutdown path in main, after the engine has handed its
+// packets back and Game Boost tweaks are restored.
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl App {
+    fn next_update_gen(&self) -> u64 {
+        self.update_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn gen_current(&self, gen: u64) -> bool {
+        self.update_gen.load(Ordering::Relaxed) == gen
+    }
+
+    /// A fresh cancel token for a new flow. The old flow keeps
+    /// its own token, cancelled or not, whatever this flow does.
+    fn fresh_cancel(&self) -> Arc<AtomicBool> {
+        fresh_cancel_token(&self.update_cancel)
+    }
+
+    fn cancel_current(&self) {
+        crate::sys::lock(&self.update_cancel).store(true, Ordering::Relaxed);
+    }
+
+    /// Clear the saved Later (and, when asked, this run's
+    /// banner suppression). Later is spent by an install, a
+    /// verdict that no longer offers its version, a dismissal
+    /// and a Close on a failed offer — never left to bypass
+    /// the throttle on every launch forever.
+    fn clear_later(&self, session_too: bool) {
+        // Update lock before state lock, the order painting
+        // uses, never the reverse.
+        if session_too {
+            crate::sys::lock(&self.update).later_version.clear();
+        }
+        let mut changed = false;
+        {
+            let mut st = crate::sys::lock(&self.state);
+            if !st.settings.update_later.is_empty() {
+                st.settings.update_later.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            persist_state(self);
+        }
+    }
+
+    /// Start an update check unless one is already in flight
+    /// (or a download/install owns the flow). A waiting or
+    /// failed offer is re-checked the same way: the offer is
+    /// held aside and restored if the refresh fails or is
+    /// cancelled, replaced when a newer release (or the same
+    /// version with a fresh asset) answers. Automatic failure
+    /// is silent; a manual check always answers in the dialog,
+    /// including "that version was dismissed" — a manual check
+    /// never resurrects a dismissed or rolled-back version.
+    pub fn check_updates(self: &Arc<Self>, manual: bool) {
+        self.check_updates_kind(manual, false);
+    }
+
+    fn check_updates_kind(self: &Arc<Self>, manual: bool, later_remind: bool) {
+        let (gen, blocked) = {
+            let mut ui = crate::sys::lock(&self.update);
+            if ui.phase.busy() {
+                return;
+            }
+            // Hold a waiting/failed offer aside for the refresh.
+            ui.resume_phase = match &ui.phase {
+                UpdatePhase::Available { .. }
+                | UpdatePhase::Failed {
+                    release: Some(_), ..
+                } => Some(ui.phase.clone()),
+                _ => None,
+            };
+            ui.phase = UpdatePhase::Checking;
+            (self.next_update_gen(), ui.blocked_version.clone())
+        };
+        let cancel = self.fresh_cancel();
+        // Every check, automatic or manual, starts the 6-hour
+        // throttle: a failing check must not retry in a loop.
+        // A pre-epoch clock records nothing (auto checks stay
+        // off until the clock is sane; see auto_check_due).
+        let now = unix_now_secs();
+        if now > 0 {
+            crate::sys::lock(&self.state).settings.update_last_check = now;
+            persist_state(self);
+        }
+        let dismissed = crate::sys::lock(&self.state)
+            .settings
+            .update_dismissed
+            .clone();
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_latest(&cancel, &blocked, &dismissed);
+            if !app.gen_current(gen) {
+                return; // Cancelled or superseded meanwhile.
+            }
+            // Decide the new phase and the side effects under
+            // the lock; run the side effects after dropping it.
+            enum Side {
+                None,
+                Offer(Release, bool),
+                NotOffered,
+            }
+            let (side, log) = {
+                let mut ui = crate::sys::lock(&app.update);
+                if !matches!(ui.phase, UpdatePhase::Checking) {
+                    return;
+                }
+                let resume = ui.resume_phase.take();
+                match result {
+                    Ok(release) => {
+                        let (dismissed, later) = {
+                            let st = crate::sys::lock(&app.state);
+                            (
+                                st.settings.update_dismissed.clone(),
+                                st.settings.update_later.clone(),
+                            )
+                        };
+                        match update::check_verdict(
+                            &release,
+                            updater::current_version(),
+                            &ui.blocked_version,
+                            &dismissed,
+                        ) {
+                            update::CheckVerdict::Offer => {
+                                let log = format!("update {} is available", release.version);
+                                // The persisted Later is spent by
+                                // this re-offer, unless the user
+                                // put this version off during this
+                                // run: then it still owes a remind
+                                // next launch.
+                                let clear_later = !later.is_empty()
+                                    && !update::versions_equal(&ui.later_version, &release.version);
+                                ui.phase = UpdatePhase::Available {
+                                    release: release.clone(),
+                                    manual: manual || later_remind,
+                                };
+                                (Side::Offer(release, clear_later), Some(log))
+                            }
+                            update::CheckVerdict::NotOffered(message) => {
+                                let log =
+                                    format!("update {} not offered: {message}", release.version);
+                                // Whatever Later was waiting for
+                                // is no longer offered — including
+                                // when it names this very version
+                                // (dismissed, blocked, no longer
+                                // newer): clear it, session too.
+                                ui.later_version.clear();
+                                ui.phase = if !manual {
+                                    UpdatePhase::Idle
+                                } else if message.starts_with("You're up to date") {
+                                    UpdatePhase::UpToDate
+                                } else {
+                                    UpdatePhase::Failed {
+                                        message,
+                                        release: None,
+                                        retryable: false,
+                                    }
+                                };
+                                (Side::NotOffered, Some(log))
+                            }
+                        }
+                    }
+                    Err(e) if e == "cancelled" => {
+                        ui.phase = resume.unwrap_or(UpdatePhase::Idle);
+                        (Side::None, None)
+                    }
+                    Err(e) => {
+                        let log = format!("update check failed: {e}");
+                        ui.phase = match (manual, resume) {
+                            // A failed refresh keeps the waiting
+                            // offer, with the failure shown on it.
+                            (true, Some(resume)) => UpdatePhase::Failed {
+                                message: format!("Update check failed: {e}."),
+                                release: resume.release().cloned(),
+                                retryable: true,
+                            },
+                            (true, None) => UpdatePhase::Failed {
+                                message: format!("Update check failed: {e}."),
+                                release: None,
+                                retryable: false,
+                            },
+                            (false, Some(resume)) => resume,
+                            (false, None) => UpdatePhase::Idle,
+                        };
+                        (Side::None, Some(log))
+                    }
+                }
+            };
+            if let Some(log) = log {
+                app.store.log_line(&log);
+            }
+            match side {
+                Side::Offer(release, clear_later) => {
+                    updater::save_waiting_offer(&release, now, manual || later_remind);
+                    if clear_later {
+                        app.clear_later(false);
+                    }
+                }
+                Side::NotOffered => {
+                    updater::clear_waiting_offer();
+                    app.clear_later(false);
+                }
+                Side::None => {}
+            }
+        });
+    }
+
+    /// The Install click: download, verify, stage — then ask
+    /// the window to close for real, so main's shutdown path
+    /// stops the engine fail-open, restores tweaks, swaps the
+    /// exe and relaunches. Nothing stops before the close is
+    /// confirmed: if the window cannot close, the staged
+    /// update is discarded and the phase says so, with the
+    /// engine and tweaks exactly as they were. Nothing here
+    /// blocks the UI.
+    pub fn install_update(self: &Arc<Self>) {
+        let release = {
+            let ui = crate::sys::lock(&self.update);
+            match &ui.phase {
+                UpdatePhase::Available { release, .. } => release.clone(),
+                UpdatePhase::Failed {
+                    release: Some(release),
+                    retryable: true,
+                    ..
+                } => release.clone(),
+                _ => return,
+            }
+        };
+        // The Install click spends any Later and the saved
+        // offer, whatever happens next: a successful install
+        // must not leave a Later bypassing every launch, and a
+        // failure re-saves the offer below if it is retryable.
+        self.clear_later(true);
+        updater::clear_waiting_offer();
+        // Refuse before any download when the release cannot
+        // install (no checksum, downgrade, rolled back,
+        // dismissed). These are not retryable identically.
+        let blocked = crate::sys::lock(&self.update).blocked_version.clone();
+        let dismissed = crate::sys::lock(&self.state)
+            .settings
+            .update_dismissed
+            .clone();
+        if let Err(e) =
+            update::install_guard(&release, updater::current_version(), &blocked, &dismissed)
+                .and_then(|()| update::checksum_preflight(&release))
+        {
+            crate::sys::lock(&self.update).phase = UpdatePhase::Failed {
+                message: e,
+                release: Some(release),
+                retryable: false,
+            };
+            return;
+        }
+        let gen = self.next_update_gen();
+        let cancel = self.fresh_cancel();
+        let total = release.asset.as_ref().map(|a| a.size).unwrap_or(0);
+        crate::sys::lock(&self.update).phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            done: 0,
+            total,
+        };
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let progress_app = app.clone();
+            let progress_release = release.clone();
+            let result =
+                updater::download_and_stage(&release, &dismissed, &cancel, &mut |progress| {
+                    if !progress_app.gen_current(gen) {
+                        return; // Cancelled: phase already moved.
+                    }
+                    let mut ui = crate::sys::lock(&progress_app.update);
+                    ui.phase = match progress {
+                        updater::Progress::Downloading { done, total } => {
+                            UpdatePhase::Downloading {
+                                release: progress_release.clone(),
+                                done,
+                                total,
+                            }
+                        }
+                        updater::Progress::Verifying | updater::Progress::Staged => {
+                            UpdatePhase::Verifying {
+                                release: progress_release.clone(),
+                            }
+                        }
+                    };
+                });
+            if !app.gen_current(gen) {
+                // Cancel or quit won the race: whatever landed
+                // on disk goes, nothing installs.
+                if let Ok(staged) = result {
+                    updater::discard_staged(&staged);
+                }
+                return;
+            }
+            match result {
+                Ok(staged) => {
+                    app.store.log_line(&format!(
+                        "update {} downloaded and verified; installing",
+                        staged.version
+                    ));
+                    // Save settings and usage first, before
+                    // anything stops.
+                    persist_state(&app);
+                    {
+                        let u = crate::sys::lock(&app.usage);
+                        let text = crate::core::usage::serialize(&u);
+                        drop(u);
+                        let _ = persist::save_usage(&app.store, &text);
+                    }
+                    *crate::sys::lock(&app.update_staged) = Some(staged);
+                    crate::sys::lock(&app.update).phase = UpdatePhase::Installing { release };
+                    app.close_for_install(gen);
+                }
+                Err(e) if e.message == "cancelled" => {
+                    app.store.log_line("update download cancelled");
+                    updater::save_waiting_offer(
+                        &release,
+                        crate::sys::lock(&app.state).settings.update_last_check,
+                        true,
+                    );
+                    crate::sys::lock(&app.update).phase = UpdatePhase::Available {
+                        release,
+                        manual: true,
+                    };
+                }
+                Err(e) => {
+                    app.store
+                        .log_line(&format!("update download failed: {}", e.message));
+                    if e.retryable {
+                        updater::save_waiting_offer(
+                            &release,
+                            crate::sys::lock(&app.state).settings.update_last_check,
+                            true,
+                        );
+                    }
+                    crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
+                        message: e.message,
+                        release: Some(release),
+                        retryable: e.retryable,
+                    };
+                }
+            }
+        });
+    }
+
+    /// Ask the window to close for the install swap, and
+    /// watch that it does. No worker stops here: main's
+    /// shutdown path runs only once the window is really
+    /// gone. A missing or hung window aborts the install —
+    /// staged update discarded, phase Failed (retryable),
+    /// engine and tweaks untouched — instead of stranding a
+    /// half-stopped app or installing at a later quit.
+    fn close_for_install(self: &Arc<Self>, gen: u64) {
+        let hwnd = self.hwnd.load(Ordering::Relaxed);
+        let abort = |app: &Arc<Self>, why: &str| {
+            app.install_close_gen.store(0, Ordering::Relaxed);
+            if let Some(staged) = crate::sys::lock(&app.update_staged).take() {
+                updater::discard_staged(&staged);
+            }
+            let release = crate::sys::lock(&app.update).phase.release().cloned();
+            app.store
+                .log_line(&format!("update install aborted: {why}"));
+            if let Some(release) = &release {
+                updater::save_waiting_offer(
+                    release,
+                    crate::sys::lock(&app.state).settings.update_last_check,
+                    true,
+                );
+            }
+            crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
+                message: format!(
+                    "Airo could not close itself to install the update ({why}), so the downloaded update was discarded. Nothing was stopped or changed; click Install to try again."
+                ),
+                release,
+                retryable: true,
+            };
+        };
+        if hwnd == 0 || self.window_gone.load(Ordering::Relaxed) {
+            abort(self, "the window is already gone");
+            return;
+        }
+        self.install_close_gen.store(gen, Ordering::Relaxed);
+        let posted = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd as *mut _,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                gen as usize,
+                0,
+            )
+        };
+        if posted == 0 {
+            abort(self, "the close request could not be posted");
+            return;
+        }
+        // Bounded watch: the close must land promptly.
+        for _ in 0..100 {
+            if self.window_gone.load(Ordering::Relaxed) {
+                return; // Main's shutdown path owns it now.
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !self.window_gone.load(Ordering::Relaxed) {
+            abort(self, "the window did not close");
+        }
+    }
+
+    /// Cancel a check or download: immediate state change,
+    /// generation bumped so the worker thread can never
+    /// stage or install after this, whatever it was doing.
+    /// Installing is not cancellable here — the swap close
+    /// is already in flight.
+    pub fn cancel_update(&self) {
+        let mut save_offer: Option<Release> = None;
+        {
+            let mut ui = crate::sys::lock(&self.update);
+            match &ui.phase {
+                UpdatePhase::Checking => {
+                    self.next_update_gen();
+                    self.cancel_current();
+                    // A cancelled refresh restores the waiting
+                    // offer it replaced.
+                    ui.phase = ui.resume_phase.take().unwrap_or(UpdatePhase::Idle);
+                }
+                UpdatePhase::Downloading { release, .. } | UpdatePhase::Verifying { release } => {
+                    let release = release.clone();
+                    self.next_update_gen();
+                    self.cancel_current();
+                    save_offer = Some(release.clone());
+                    ui.phase = UpdatePhase::Available {
+                        release,
+                        manual: true,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(release) = save_offer {
+            updater::save_waiting_offer(
+                &release,
+                crate::sys::lock(&self.state).settings.update_last_check,
+                true,
+            );
+        }
+    }
+
+    /// Quit during a check/download is deterministic: cancel
+    /// it, discard anything staged, and let shutdown proceed
+    /// with nothing to install. An install already closing
+    /// for the swap is left to finish.
+    pub fn cancel_update_for_quit(&self) {
+        let installing = matches!(
+            crate::sys::lock(&self.update).phase,
+            UpdatePhase::Installing { .. }
+        );
+        if installing {
+            return;
+        }
+        self.cancel_update();
+        if let Some(staged) = crate::sys::lock(&self.update_staged).take() {
+            updater::discard_staged(&staged);
+        }
+    }
+
+    /// Later and Close share one dialog action; this decides
+    /// which it was. Later is only the Later button: a waiting
+    /// installable offer, or a retryable failure. Every other
+    /// Close (a failure that cannot retry, an offer that
+    /// cannot install, up to date) must not stick a Later that
+    /// would bypass the throttle on every launch.
+    /// The banner's ✕: put this version off until next
+    /// launch, installable or not. A release that cannot
+    /// install (no checksum, implausible size) still banners;
+    /// its ✕ must work, or only the dialog's permanent
+    /// Dismiss could clear it.
+    pub fn banner_later(&self) {
+        let version = {
+            let mut ui = crate::sys::lock(&self.update);
+            match &ui.phase {
+                UpdatePhase::Available { release, .. } => {
+                    let version = update::canonical_version(&release.version)
+                        .unwrap_or_else(|| release.version.clone());
+                    ui.later_version = version.clone();
+                    Some(version)
+                }
+                _ => None,
+            }
+        };
+        if let Some(version) = version {
+            crate::sys::lock(&self.state).settings.update_later = version;
+            persist_state(self);
+        }
+    }
+
+    pub fn later_update(&self) {
+        enum Act {
+            Later(String),
+            CloseClearLater,
+            CloseClearLaterAndOffer,
+            Nothing,
+        }
+        let act = {
+            let mut ui = crate::sys::lock(&self.update);
+            match &ui.phase {
+                UpdatePhase::Available { release, .. }
+                    if update::checksum_preflight(release).is_ok() =>
+                {
+                    let version = update::canonical_version(&release.version)
+                        .unwrap_or_else(|| release.version.clone());
+                    ui.later_version = version.clone();
+                    Act::Later(version)
+                }
+                UpdatePhase::Failed {
+                    release: Some(release),
+                    retryable: true,
+                    ..
+                } => {
+                    let version = update::canonical_version(&release.version)
+                        .unwrap_or_else(|| release.version.clone());
+                    ui.later_version = version.clone();
+                    Act::Later(version)
+                }
+                UpdatePhase::Failed {
+                    release: Some(_), ..
+                } => Act::CloseClearLaterAndOffer,
+                UpdatePhase::Available { .. } | UpdatePhase::UpToDate => Act::CloseClearLater,
+                _ => Act::Nothing,
+            }
+        };
+        match act {
+            Act::Later(version) => {
+                crate::sys::lock(&self.state).settings.update_later = version;
+                persist_state(self);
+            }
+            Act::CloseClearLater => self.clear_later(true),
+            Act::CloseClearLaterAndOffer => {
+                self.clear_later(true);
+                updater::clear_waiting_offer();
+            }
+            Act::Nothing => {}
+        }
+    }
+
+    /// Dismiss: saved, and final for that version — phase
+    /// cleared so banner, badge, menu offer and Install are
+    /// all gone; a manual check only reports the dismissal.
+    pub fn dismiss_update(&self) {
+        let version = {
+            let mut ui = crate::sys::lock(&self.update);
+            let version = ui.phase.release().map(|r| {
+                update::canonical_version(&r.version).unwrap_or_else(|| r.version.clone())
+            });
+            if version.is_some() {
+                ui.phase = UpdatePhase::Idle;
+                ui.later_version.clear();
+                ui.resume_phase = None;
+            }
+            version
+        };
+        if let Some(version) = version {
+            {
+                let mut st = crate::sys::lock(&self.state);
+                st.settings.update_dismissed = version;
+                st.settings.update_later.clear();
+            }
+            persist_state(self);
+            updater::clear_waiting_offer();
+        }
+    }
+
+    /// Healthy-start proof for a swapped-in copy: the window
+    /// exists, really painted, and the sampler advanced across
+    /// at least two seconds of painted frames since the first
+    /// observation. A clean quit before that proof does not
+    /// confirm: the attempt stands and counts toward rollback.
+    /// (Tray-hidden still counts once it painted: it cannot
+    /// paint hidden, so the advancing sampler carries it.)
+    pub fn healthy_proof(&self) -> bool {
+        if self.hwnd.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let painted = self.painted_seq.load(Ordering::Relaxed);
+        let seq = crate::sys::lock(&self.snap).seq;
+        if painted == 0 || seq == 0 {
+            return false;
+        }
+        let mut baseline = crate::sys::lock(&self.health_baseline);
+        match *baseline {
+            None => {
+                *baseline = Some((painted, seq, std::time::Instant::now()));
+                false
+            }
+            Some((first_painted, first_seq, since)) => update::healthy_proof_met(
+                first_painted,
+                first_seq,
+                painted,
+                seq,
+                since.elapsed().as_millis() as u64,
+                self.visible.load(Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+/// A fresh cancel token installed in the slot; the previous
+/// token keeps whatever state its flow left it in.
+fn fresh_cancel_token(slot: &Mutex<Arc<AtomicBool>>) -> Arc<AtomicBool> {
+    let token = Arc::new(AtomicBool::new(false));
+    *crate::sys::lock(slot) = token.clone();
+    token
+}
+
+/// Whether the automatic loop may (re-)check from this phase:
+/// idle phases and a waiting or failed offer (refreshed on
+/// the throttle), never a flow already in flight.
+fn auto_check_eligible(phase: &UpdatePhase) -> bool {
+    matches!(
+        phase,
+        UpdatePhase::Idle
+            | UpdatePhase::UpToDate
+            | UpdatePhase::Available { .. }
+            | UpdatePhase::Failed { .. }
+    )
+}
+
+/// The automatic check loop: at most once per 6 hours, only
+/// while the setting is on, never forcing the window open —
+/// a found update waits as banner and badge. A waiting or
+/// failed offer is re-checked on the same throttle, so a
+/// newer release (or a refreshed asset) replaces a stale
+/// offer instead of it sitting forever. A saved Later
+/// bypasses the throttle once per launch so the banner
+/// returns next time Airo opens, even with automatic checks
+/// off: the user explicitly asked to be reminded. Sleeps in
+/// short slices so quitting never waits on it.
+pub fn spawn_auto_update(app: Arc<App>) {
+    std::thread::spawn(move || {
+        let mut later_bypass_used = false;
+        loop {
+            if app.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let (enabled, last, later) = {
+                let st = crate::sys::lock(&app.state);
+                (
+                    st.settings.update_check,
+                    st.settings.update_last_check,
+                    st.settings.update_later.clone(),
+                )
+            };
+            let (eligible, waiting_version) = {
+                let ui = crate::sys::lock(&app.update);
+                (
+                    auto_check_eligible(&ui.phase),
+                    ui.phase.release().map(|r| r.version.clone()),
+                )
+            };
+            let mut later_due = !later.is_empty() && !later_bypass_used;
+            if later_due && waiting_version.is_some() {
+                // An offer is already waiting this run (restored
+                // at launch, or put off with Later just now):
+                // the remind has happened or is the user's own
+                // choice this run, so no bypass check fires.
+                later_bypass_used = true;
+                later_due = false;
+                if !update::versions_equal(waiting_version.as_deref().unwrap_or(""), &later) {
+                    app.clear_later(false);
+                }
+            }
+            let due = enabled && update::auto_check_due(unix_now_secs(), last);
+            if eligible && (later_due || due) {
+                if later_due {
+                    later_bypass_used = true;
+                }
+                app.check_updates_kind(false, later_due);
+            }
+            for _ in 0..60 {
+                if app.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +1815,62 @@ mod tests {
         assert!(!wfp_handle_dead("block filter read back stale"));
         assert!(!wfp_handle_dead("filter engine unavailable"));
         assert!(!wfp_handle_dead(""));
+    }
+
+    #[test]
+    fn cancel_token_is_per_generation() {
+        let slot = Mutex::new(Arc::new(AtomicBool::new(false)));
+        let first = fresh_cancel_token(&slot);
+        // Cancel the first flow, then start a second: the old
+        // worker's token stays cancelled, the new one is live.
+        first.store(true, Ordering::Relaxed);
+        let second = fresh_cancel_token(&slot);
+        assert!(first.load(Ordering::Relaxed), "old worker stays cancelled");
+        assert!(!second.load(Ordering::Relaxed), "new flow runs");
+        // Cancelling through the slot hits only the current flow.
+        crate::sys::lock(&slot).store(true, Ordering::Relaxed);
+        assert!(second.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn auto_check_eligible_phases_exact() {
+        let release = Release {
+            version: "0.5.0".into(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset: None,
+            draft: false,
+            prerelease: false,
+            checksum_error: None,
+        };
+        // Idle and waiting/failed offers re-check on the throttle.
+        assert!(auto_check_eligible(&UpdatePhase::Idle));
+        assert!(auto_check_eligible(&UpdatePhase::UpToDate));
+        assert!(auto_check_eligible(&UpdatePhase::Available {
+            release: release.clone(),
+            manual: false,
+        }));
+        assert!(auto_check_eligible(&UpdatePhase::Failed {
+            message: "x".into(),
+            release: Some(release.clone()),
+            retryable: true,
+        }));
+        assert!(auto_check_eligible(&UpdatePhase::Failed {
+            message: "x".into(),
+            release: None,
+            retryable: false,
+        }));
+        // A flow in flight is never re-checked over itself.
+        assert!(!auto_check_eligible(&UpdatePhase::Checking));
+        assert!(!auto_check_eligible(&UpdatePhase::Downloading {
+            release: release.clone(),
+            done: 0,
+            total: 1,
+        }));
+        assert!(!auto_check_eligible(&UpdatePhase::Verifying {
+            release: release.clone()
+        }));
+        assert!(!auto_check_eligible(&UpdatePhase::Installing { release }));
     }
 
     #[test]

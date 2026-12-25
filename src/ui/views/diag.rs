@@ -27,6 +27,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     if inner.w <= 0 || inner.h <= 0 {
         return;
     }
+    // Nothing paints under the status bar, however short
+    // the clamped window gets.
+    let saved_all = p.save();
+    p.clip(inner);
+    ui.clip = Some(inner);
 
     // Header: title + the two actions.
     let hh = sc(30);
@@ -61,9 +66,10 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
 
     // Drift card: the honest half of "never fake success".
     let mut y = inner.y + hh + sc(4);
-    // Capped: a long drift list must not paint over the status
-    // bar or starve the report below it.
-    let drift_shown = snap.drift.len().min(6);
+    // Capped by the room there is: a long drift list in a
+    // clamped window folds into "and N more" instead of
+    // painting over the status bar or starving the report.
+    let drift_shown = layout::diag_drift_shown(inner.h, s, snap.drift.len());
     let drift_rows = drift_shown as i32 + i32::from(snap.drift.len() > drift_shown);
     let drift_h = layout::drift_card_h(s, drift_rows);
     let dc = Rect::new(inner.x, y, inner.w, drift_h);
@@ -170,6 +176,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
         }
     }
     p.restore(saved);
+    ui.clip = None;
+    p.restore(saved_all);
     chrome::scrollbar(
         p,
         ui,

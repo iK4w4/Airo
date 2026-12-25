@@ -158,6 +158,122 @@ fn bound_paths(
 
 type ConnKey = (u32, u8, [u8; 16], u16, [u8; 16], u16);
 
+/// Whether the socket scan runs now: the 2 s cadence, or
+/// an engine rescan ask (a packet for a port no table
+/// claimed) once 200 ms have passed since the last scan.
+/// The floor bounds scan cost under an unknown-port
+/// flood; 200 ms is ten times tighter than the cadence a
+/// new flow used to wait out unshaped.
+fn ports_scan_due(since_last: Duration, wanted: bool) -> bool {
+    since_last >= Duration::from_secs(2) || (wanted && since_last >= Duration::from_millis(200))
+}
+
+/// Connections + engine port fallback. The scan result
+/// lives in state and is republished on every tick;
+/// rebuilding it empty between scans made the
+/// Connections view blink on and off. Extracted so the
+/// sampler's sleep can run it the moment the engine asks
+/// for a rescan, without a whole tick.
+fn scan_sockets(app: &Arc<App>, st: &mut AppState, now: Instant, wanted: bool) {
+    if ports_scan_due(st.last_conns.elapsed(), wanted) {
+        st.last_conns = Instant::now();
+        let mut conns: Vec<ConnRow> = Vec::new();
+        let mut links: HashMap<String, usize> = HashMap::new();
+        // A failed socket-table read keeps the previous
+        // scan whole — port map, connections, links.
+        // Publishing the empty map a failure used to
+        // produce wiped engine attribution for a cycle:
+        // capped and blocked apps passed unshaped until
+        // the next scan landed.
+        if let Some(socks) = tables::sockets_checked() {
+            let mut portmap: HashMap<
+                crate::sys::engine::SockKey,
+                Option<crate::sys::engine::AppKey>,
+            > = HashMap::new();
+            let mut interned: HashMap<String, crate::sys::engine::AppKey> = HashMap::new();
+            let mut seen_now: HashSet<ConnKey> = HashSet::new();
+            let mut socket_pids: HashSet<u32> = HashSet::new();
+            for s in &socks {
+                // A TIME_WAIT row is kernel state left after
+                // the socket closed, reported with pid 0
+                // because it belongs to nobody. Treating it
+                // as an unidentified live socket poisoned its
+                // exact address:port for the minutes it
+                // lingers, so a live connection reusing that
+                // local port (or a wildcard claim on it)
+                // attributed to neither app. It claims
+                // nothing; a live endpoint whose owner is
+                // merely unavailable still poisons below.
+                if attrib::socket_claim(s.proto, s.state, s.pid) == attrib::SocketClaim::Ownerless {
+                    continue;
+                }
+                let id = match st.proc_cache.get(s.pid) {
+                    Some(i) => i,
+                    None => {
+                        // The socket is real even when its owner
+                        // cannot be named. Skipping it left the
+                        // exact key absent, so lookup fell through
+                        // to another app's wildcard claim on the
+                        // same port and shaped this app's packets
+                        // by that app's rule.
+                        attrib::claim_unresolved_port(
+                            &mut portmap,
+                            (s.proto, s.v6, s.local, s.lport),
+                        );
+                        continue;
+                    }
+                };
+                socket_pids.insert(s.pid);
+                *links.entry(id.path.clone()).or_insert(0) += 1;
+                let key = (s.proto, s.v6, s.local, s.lport);
+                let app_key = interned
+                    .entry(id.path.clone())
+                    .or_insert_with(|| Arc::from(id.path.as_str()))
+                    .clone();
+                // Two apps can share one local address:port
+                // (SO_REUSEADDR); first-listed must not win
+                // the whole port.
+                attrib::claim_port(&mut portmap, key, app_key);
+                if s.proto == 17 && s.rport == 0 {
+                    // Unconnected UDP sockets have no remote end;
+                    // they are not conversations. (They still
+                    // count as a link and attribute engine traffic.)
+                    continue;
+                }
+                if s.proto == 6 && (s.state == 2 || s.rport == 0) {
+                    continue; // listeners are not conversations
+                }
+                let ck: ConnKey = (s.pid, s.proto, s.local, s.lport, s.remote, s.rport);
+                seen_now.insert(ck);
+                let first = *st.conn_seen.entry(ck).or_insert(now);
+                let ip = tables::ip_str(s.v6, &s.remote);
+                conns.push(ConnRow {
+                    path: id.path.clone(),
+                    app: id.name.clone(),
+                    proto: if s.proto == 6 { "TCP" } else { "UDP" },
+                    state: if s.proto == 6 { tcp_state(s.state) } else { "" },
+                    remote_name: app.names.lookup(&id.path, &ip),
+                    remote_ip: ip,
+                    remote_port: s.rport,
+                    age_secs: first.elapsed().as_secs(),
+                });
+            }
+            st.conn_seen.retain(|k, _| seen_now.contains(k));
+            conns.sort_by(|a, b| {
+                crate::core::fmt::cmp_lower(&a.app, &b.app)
+                    .then(b.age_secs.cmp(&a.age_secs))
+                    .then(a.remote_ip.cmp(&b.remote_ip))
+                    .then(a.remote_port.cmp(&b.remote_port))
+            });
+            let conns = crate::model::cap_fair(conns, 1000, |c| &c.path);
+            app.engine.publish_ports(Arc::new(portmap));
+            st.conns = Arc::new(conns);
+            st.links = links;
+            st.socket_pids = socket_pids;
+        }
+    }
+}
+
 pub fn sampler(app: Arc<App>) {
     // The shell icon calls below need COM on this thread.
     unsafe {
@@ -369,115 +485,20 @@ pub fn sampler(app: Arc<App>) {
             }
         }
 
-        // 4. Connections + engine port fallback every 2 s.
-        // The scan result lives in state and is republished on
-        // every tick; rebuilding it empty between scans made
-        // the Connections view blink on and off.
-        if st.last_conns.elapsed() >= Duration::from_secs(2) {
-            st.last_conns = Instant::now();
-            let mut conns: Vec<ConnRow> = Vec::new();
-            let mut links: HashMap<String, usize> = HashMap::new();
-            // A failed socket-table read keeps the previous
-            // scan whole — port map, connections, links.
-            // Publishing the empty map a failure used to
-            // produce wiped engine attribution for a cycle:
-            // capped and blocked apps passed unshaped until
-            // the next scan landed.
-            if let Some(socks) = tables::sockets_checked() {
-                let mut portmap: HashMap<
-                    crate::sys::engine::SockKey,
-                    Option<crate::sys::engine::AppKey>,
-                > = HashMap::new();
-                let mut interned: HashMap<String, crate::sys::engine::AppKey> = HashMap::new();
-                let mut seen_now: HashSet<ConnKey> = HashSet::new();
-                let mut socket_pids: HashSet<u32> = HashSet::new();
-                for s in &socks {
-                    // A TIME_WAIT row is kernel state left after
-                    // the socket closed, reported with pid 0
-                    // because it belongs to nobody. Treating it
-                    // as an unidentified live socket poisoned its
-                    // exact address:port for the minutes it
-                    // lingers, so a live connection reusing that
-                    // local port (or a wildcard claim on it)
-                    // attributed to neither app. It claims
-                    // nothing; a live endpoint whose owner is
-                    // merely unavailable still poisons below.
-                    if attrib::socket_claim(s.proto, s.state, s.pid)
-                        == attrib::SocketClaim::Ownerless
-                    {
-                        continue;
-                    }
-                    let id = match st.proc_cache.get(s.pid) {
-                        Some(i) => i,
-                        None => {
-                            // The socket is real even when its owner
-                            // cannot be named. Skipping it left the
-                            // exact key absent, so lookup fell through
-                            // to another app's wildcard claim on the
-                            // same port and shaped this app's packets
-                            // by that app's rule.
-                            attrib::claim_unresolved_port(
-                                &mut portmap,
-                                (s.proto, s.v6, s.local, s.lport),
-                            );
-                            continue;
-                        }
-                    };
-                    socket_pids.insert(s.pid);
-                    *links.entry(id.path.clone()).or_insert(0) += 1;
-                    let key = (s.proto, s.v6, s.local, s.lport);
-                    let app_key = interned
-                        .entry(id.path.clone())
-                        .or_insert_with(|| Arc::from(id.path.as_str()))
-                        .clone();
-                    // Two apps can share one local address:port
-                    // (SO_REUSEADDR); first-listed must not win
-                    // the whole port.
-                    attrib::claim_port(&mut portmap, key, app_key);
-                    if s.proto == 17 && s.rport == 0 {
-                        // Unconnected UDP sockets have no remote end;
-                        // they are not conversations. (They still
-                        // count as a link and attribute engine traffic.)
-                        continue;
-                    }
-                    if s.proto == 6 && (s.state == 2 || s.rport == 0) {
-                        continue; // listeners are not conversations
-                    }
-                    let ck: ConnKey = (s.pid, s.proto, s.local, s.lport, s.remote, s.rport);
-                    seen_now.insert(ck);
-                    let first = *st.conn_seen.entry(ck).or_insert(now);
-                    let ip = tables::ip_str(s.v6, &s.remote);
-                    conns.push(ConnRow {
-                        path: id.path.clone(),
-                        app: id.name.clone(),
-                        proto: if s.proto == 6 { "TCP" } else { "UDP" },
-                        state: if s.proto == 6 { tcp_state(s.state) } else { "" },
-                        remote_name: app.names.lookup(&id.path, &ip),
-                        remote_ip: ip,
-                        remote_port: s.rport,
-                        age_secs: first.elapsed().as_secs(),
-                    });
-                }
-                st.conn_seen.retain(|k, _| seen_now.contains(k));
-                conns.sort_by(|a, b| {
-                    crate::core::fmt::cmp_lower(&a.app, &b.app)
-                        .then(b.age_secs.cmp(&a.age_secs))
-                        .then(a.remote_ip.cmp(&b.remote_ip))
-                        .then(a.remote_port.cmp(&b.remote_port))
-                });
-                let conns = crate::model::cap_fair(conns, 1000, |c| &c.path);
-                app.engine.publish_ports(Arc::new(portmap));
-                st.conns = Arc::new(conns);
-                st.links = links;
-                st.socket_pids = socket_pids;
-            }
-        }
+        // 4. Connections + engine port fallback (2 s
+        // cadence, or at once when the engine asked).
+        scan_sockets(&app, &mut st, now, app.engine.take_ports_want());
 
         // 5. Rules and focus. Schedules lay over the manual rules
         // for this local minute, so what the rows show and what
         // the engine runs are the same effective set.
+        // Captured before the rules read: a manual Block
+        // landing after this must not be undone by this
+        // tick's publish (see engine::publish_block).
+        let seen_block_version = app.engine.block_version();
         let rules = crate::sys::lock(&app.state).tick_rules();
         let engine_state = crate::sys::lock(&app.engine.state).clone();
+        let engine_running = matches!(engine_state, EngineState::Running);
         let engine_ok = !matches!(engine_state, EngineState::Unavailable(_));
         if !engine_ok && !st.engine_down_sent {
             st.engine_down_sent = true;
@@ -667,10 +688,8 @@ pub fn sampler(app: Arc<App>) {
             &caps_extra,
             &blocked_all,
         );
-        let cur = crate::sys::lock(&app.engine.policy).clone();
-        if policy != cur {
-            app.engine.publish(policy.clone());
-        }
+        app.engine
+            .publish_if_block_version(policy.clone(), seen_block_version);
         // Drift check, every few seconds: the saved rules against
         // the policy the running session actually built its rules
         // from — comparing against the desired policy would be a
@@ -843,13 +862,34 @@ pub fn sampler(app: Arc<App>) {
         *crate::sys::lock(&app.snap) = Arc::new(snap);
 
         let elapsed = t0.elapsed();
-        let period = if visible {
+        // Hidden ticks stretch to 2 s only while nothing
+        // is being shaped: with the engine running, a
+        // rule change (or a manual Block the publish hook
+        // has not covered, e.g. a schedule flip) waited
+        // that whole window in the tray. 500 ms while
+        // running costs the same tick the visible window
+        // already pays, and only while traffic is shaped.
+        let period = if visible || engine_running {
             Duration::from_millis(500)
         } else {
             Duration::from_secs(2)
         };
         if elapsed < period {
-            std::thread::sleep(period - elapsed);
+            // Sleep in slices so an engine rescan ask (a
+            // packet for an unclaimed port) runs the
+            // socket scan at once instead of at the next
+            // tick; the scan's own 200 ms floor bounds it.
+            let deadline = Instant::now() + (period - elapsed);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || app.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+                if app.engine.ports_want.load(Ordering::Acquire) {
+                    scan_sockets(&app, &mut st, Instant::now(), app.engine.take_ports_want());
+                }
+            }
         }
     }
 }
@@ -1150,6 +1190,16 @@ mod tests {
         agg.last_active = base - Duration::from_secs(idle_secs);
         agg.session_down = 100;
         agg
+    }
+
+    #[test]
+    fn ports_scan_due_cadence_and_ask_floor_exactly() {
+        assert!(!ports_scan_due(Duration::from_millis(199), true));
+        assert!(ports_scan_due(Duration::from_millis(200), true));
+        assert!(!ports_scan_due(Duration::from_millis(1999), false));
+        assert!(ports_scan_due(Duration::from_secs(2), false));
+        assert!(ports_scan_due(Duration::from_secs(2), true));
+        assert!(!ports_scan_due(Duration::ZERO, true));
     }
 
     #[test]

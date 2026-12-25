@@ -6,4 +6,5 @@ pub mod diag;
 pub mod latency;
 pub mod prompt;
 pub mod sched;
+pub mod update;
 pub mod usage;

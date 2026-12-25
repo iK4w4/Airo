@@ -978,7 +978,13 @@ impl Tweaks {
         }
     }
 
-    pub fn restore_everything(&mut self, adapter_guid: Option<&str>) {
+    /// Restore every tweak; returns one plain failure line
+    /// per tweak that did not restore, so callers (shutdown,
+    /// update install) can say exactly what is still applied
+    /// instead of claiming a clean restore. Restore points
+    /// for failures stay on disk and heal next launch.
+    pub fn restore_everything(&mut self, adapter_guid: Option<&str>) -> Vec<String> {
+        let mut failures = Vec::new();
         for id in TWEAK_IDS {
             // A tweak whose restore failed earlier is still On
             // in Windows and still has its snapshot: restore it
@@ -988,18 +994,26 @@ impl Tweaks {
                 || (id == TweakId::PowerPlan
                     && (self.plan_orig.is_some() || self.plan_dup.is_some()));
             if pending {
-                let _ = self.restore(id, adapter_guid);
+                if let Err(e) = self.restore(id, adapter_guid) {
+                    self.store
+                        .log_line(&format!("tweak {} restore failed: {e}", id.label()));
+                    failures.push(format!("{} ({e})", id.label()));
+                }
             }
         }
         self.restore_all_priority();
         for r in &mut self.rows {
-            if r.phase == TweakPhase::On || r.phase == TweakPhase::Failed {
+            // A tweak whose restore failed is still applied:
+            // its row must not read Off.
+            let failed = failures.iter().any(|f| f.starts_with(r.id.label()));
+            if !failed && (r.phase == TweakPhase::On || r.phase == TweakPhase::Failed) {
                 r.phase = TweakPhase::Off;
                 r.detail.clear();
             }
         }
         self.publish();
         self.persist();
+        failures
     }
 }
 

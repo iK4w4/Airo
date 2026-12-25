@@ -24,7 +24,13 @@ pub fn engine_ok(snap: &Snapshot) -> bool {
 }
 
 /// Header: wordmark, the view tabs, and live totals at right.
-pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
+pub fn header(
+    p: &Paint,
+    ui: &mut UiState,
+    snap: &Snapshot,
+    r: Rect,
+    update_badge_tip: Option<&str>,
+) {
     p.fill(r, theme::BG);
     let pad = sc(ui, 20);
     // Wordmark.
@@ -59,8 +65,24 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             theme::MUTED
         },
     );
+    if update_badge_tip.is_some() {
+        // A waiting update: one quiet dot on the menu button,
+        // inset from its top-right corner so it clears the
+        // hover round-rect's corner instead of sitting flush
+        // on it. It never moves the button or the tabs; the
+        // banner and menu say more.
+        let d = sc(ui, 7);
+        let inset = sc(ui, 3);
+        p.dot_rect(
+            Rect::new(mr.right() - inset - d, mr.y + inset, d, d),
+            theme::ACCENT,
+        );
+    }
     ui.push(mr, Act::AppMenuMain);
-    ui.tip("Settings, remove all rules, quit");
+    ui.tip(match update_badge_tip {
+        Some(tip) => tip.to_string(),
+        None => "Settings, remove all rules, quit".to_string(),
+    });
 
     // Tabs are navigation: they never vanish. Measure them
     // first; their padding shrinks in a narrow window, and the
@@ -84,7 +106,12 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     } else {
         mr.x - sc(ui, 16)
     };
-    let tab_pad = ((limit - tabs_x - labels_w) / TABS.len() as i32).clamp(sc(ui, 6), sc(ui, 18));
+    // Exact widths, never past the limit: at 200% on a
+    // 1024px work area the labels alone can be wider than
+    // the room, and a minimum pad pushed the last tab into
+    // the menu button. Tabs shrink (labels ellipsize)
+    // instead; totals already yielded above.
+    let tab_ws = layout::tab_widths(&label_ws, limit - tabs_x, sc(ui, 18));
 
     // Live totals: fixed slots so digits never shift.
     if show_totals {
@@ -123,8 +150,8 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
 
     // Tabs: text with an accent underline on the active one.
     let mut x = tabs_x;
-    for ((tab, label), label_w) in TABS.iter().zip(label_ws.iter()) {
-        let tw = label_w + tab_pad;
+    for (((tab, label), label_w), tw) in TABS.iter().zip(label_ws.iter()).zip(tab_ws.iter()) {
+        let tw = *tw;
         let tr = Rect::new(x, r.y, tw, r.h);
         let active = ui.tab == *tab;
         let idx = ui.next();
@@ -143,15 +170,29 @@ pub fn header(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             color,
         );
         if active {
-            let lw = tw - tab_pad;
+            // The underline hugs the label, centered in the
+            // tab: exact at the usual pad, and inside the tab
+            // when the tabs had to shrink.
+            let lw = (*label_w).min((tw - sc(ui, 4)).max(0));
             p.round(
-                Rect::new(tr.x + tab_pad / 2, r.bottom() - sc(ui, 3), lw, sc(ui, 3)),
+                Rect::new(tr.x + (tw - lw) / 2, r.bottom() - sc(ui, 3), lw, sc(ui, 3)),
                 sc(ui, 1),
                 theme::ACCENT,
                 None,
             );
         }
-        ui.push(tr, Act::Tab(*tab));
+        // The ring hugs the label inside the tab, inset from
+        // the header's top and bottom edges, instead of
+        // running around the whole tab over its label edges.
+        // The whole tab still clicks.
+        let rw = (*label_w).min((tw - sc(ui, 4)).max(0));
+        let ring = Rect::new(
+            tr.x + (tw - rw) / 2,
+            r.y + sc(ui, 8),
+            rw,
+            (r.h - sc(ui, 16)).max(0),
+        );
+        ui.push_ring(tr, Act::Tab(*tab), ring);
         ui.tip(match tab {
             Tab::Apps => "Apps using the network (Ctrl+1)",
             Tab::Conns => "Who each app is talking to (Ctrl+2)",
@@ -278,7 +319,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         let fw = p.text_width("Focus", p.fonts.text) + sc(ui, 8) + sc(ui, 36);
         let fr = Rect::new(right - fw, by, fw, bh);
         switch_labeled(p, ui, fr, "Focus", snap.focus, Act::Focus);
-        ui.tip("Keep the app you are using fast: every other app shares the Limit rate. Boosted apps are protected too.");
+        ui.tip("Keep one app fast while every other app shares the Limit rate: Boosted apps are protected, and only when nothing is Boosted is the app in front protected.");
         right = fr.x;
     }
 
@@ -291,7 +332,16 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             snap.active_profile.clone()
         };
         let pw = p.text_width(&label, p.fonts.small) + sc(ui, 34);
-        let pr = Rect::new(left, by, pw.min(sc(ui, 180)), bh);
+        // A long profile name ellipsizes in its chip: the
+        // chip yields before the search box starves.
+        let cap = layout::profile_chip_cap(right, left, ui.scale);
+        let pr = Rect::new(
+            left,
+            by,
+            pw.min(cap.max(sc(ui, 48)))
+                .min((right - sc(ui, 24) - left).max(0)),
+            bh,
+        );
         let pi = ui.next();
         p.round(
             pr,
@@ -322,7 +372,9 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
 
     // Search box.
     let avail = right - sc(ui, 24) - left;
-    let bw = avail.clamp(sc(ui, 160), sc(ui, 300));
+    // Never wider than the room: the old 160 minimum
+    // painted over the Focus switch beside a long chip.
+    let bw = layout::search_width(avail, ui.scale);
     let br = Rect::new(left, by, bw, bh);
     let focused = ui.search_focus;
     let idx = ui.next();
@@ -711,7 +763,9 @@ pub fn switch_labeled(p: &Paint, ui: &mut UiState, r: Rect, label: &str, on: boo
             if on || hov { theme::TEXT } else { theme::MUTED },
         );
     }
-    ui.push(r, act);
+    // The whole labeled rect clicks; the ring hugs the
+    // switch itself, not the label beside it.
+    ui.push_ring(r, act, sr);
 }
 
 pub fn draw_switch(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool) {

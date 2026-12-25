@@ -1,6 +1,6 @@
 [package]
 name = "airo"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Per-app internet priority for Windows: boost, limit, block or kill any app's traffic."
 license = "MIT"
@@ -28,6 +28,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Time",
     "Win32_Storage_FileSystem",
     "Win32_Networking_WinSock",
+    "Win32_Networking_WinHttp",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",

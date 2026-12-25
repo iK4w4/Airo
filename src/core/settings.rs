@@ -91,6 +91,20 @@ pub struct Settings {
     /// they can never be restored out of sync.
     pub sort: SortKey,
     pub sort_desc: bool,
+    /// Check for a newer Airo on its own (at most once per
+    /// 6 hours). On by default; it only ever asks, and the
+    /// download starts on the Install click alone.
+    pub update_check: bool,
+    /// Version the user dismissed; it is never offered again.
+    /// "" when none. Stored canonically.
+    pub update_dismissed: String,
+    /// Version the user put off with Later; the next launch
+    /// re-offers it, bypassing the check throttle once.
+    /// "" when none. Stored canonically.
+    pub update_later: String,
+    /// Unix seconds of the last update check (automatic or
+    /// manual); 0 = never. The 6-hour throttle reads this.
+    pub update_last_check: u64,
 }
 
 impl Default for Settings {
@@ -106,6 +120,10 @@ impl Default for Settings {
             profile: String::new(),
             sort: SortKey::Total,
             sort_desc: true,
+            update_check: true,
+            update_dismissed: String::new(),
+            update_later: String::new(),
+            update_last_check: 0,
         }
     }
 }
@@ -518,6 +536,25 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
         st.sort.word(),
         st.sort_desc as u8
     ));
+    out.push_str(&format!("set update_check {}\n", st.update_check as u8));
+    // Canonical on disk: 0.4.1.0 and 0.4.1 are one version,
+    // and the file says so. A value that does not parse is
+    // written verbatim rather than silently dropped.
+    let canonical =
+        |v: &str| crate::core::update::canonical_version(v).unwrap_or_else(|| v.to_string());
+    if !st.update_dismissed.is_empty() {
+        out.push_str(&format!(
+            "set update_dismissed {}\n",
+            hex(&canonical(&st.update_dismissed))
+        ));
+    }
+    if !st.update_later.is_empty() {
+        out.push_str(&format!(
+            "set update_later {}\n",
+            hex(&canonical(&st.update_later))
+        ));
+    }
+    out.push_str(&format!("set update_last_check {}\n", st.update_last_check));
     let mut modes: Vec<_> = s.modes.iter().collect();
     modes.sort();
     for (path, mode) in modes {
@@ -820,6 +857,38 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
                         if let (Some(k), Some(d)) = (SortKey::from_word(val), desc) {
                             s.settings.sort = k;
                             s.settings.sort_desc = d;
+                            keep = false;
+                        }
+                    }
+                    "update_check" if exact => {
+                        if let Some(b) = b {
+                            s.settings.update_check = b;
+                            keep = false;
+                        }
+                    }
+                    "update_dismissed" | "update_later" if exact => {
+                        // Only a real version is consumed; a
+                        // junk value is kept verbatim and
+                        // dismisses nothing. The cap is generous
+                        // so a long prerelease dismissal written
+                        // by hand still survives; the value is
+                        // stored canonically either way.
+                        if let Some(v) = dehex(val) {
+                            if v.len() <= 256 {
+                                if let Some(c) = crate::core::update::canonical_version(&v) {
+                                    if tok[1] == "update_dismissed" {
+                                        s.settings.update_dismissed = c;
+                                    } else {
+                                        s.settings.update_later = c;
+                                    }
+                                    keep = false;
+                                }
+                            }
+                        }
+                    }
+                    "update_last_check" if exact => {
+                        if let Ok(v) = val.parse::<u64>() {
+                            s.settings.update_last_check = v;
                             keep = false;
                         }
                     }
@@ -1239,6 +1308,67 @@ mod tests {
         let (again, unk2) = parse_full(&out);
         assert_eq!(again.modes["c:\\a.exe"], Mode::Boost);
         assert_eq!(unk2.len(), 3);
+    }
+
+    #[test]
+    fn update_settings_compat_both_ways() {
+        // A 0.4.0 config (no update keys) loads with the
+        // defaults: checks on, nothing dismissed, never checked.
+        let old = "airo 2\nset tray 1\nset limit_kb 250\nset sort total 1\n";
+        let s = parse(old);
+        assert!(s.settings.update_check);
+        assert_eq!(s.settings.update_dismissed, "");
+        assert_eq!(s.settings.update_later, "");
+        assert_eq!(s.settings.update_last_check, 0);
+        // New values round-trip exactly.
+        let mut s = State::default();
+        s.settings.update_check = false;
+        s.settings.update_dismissed = "0.4.1.0".into();
+        s.settings.update_later = "v0.4.2+build".into();
+        s.settings.update_last_check = 1_767_000_000;
+        let text = serialize(&s);
+        assert!(text.contains("set update_check 0\n"), "{text}");
+        assert!(
+            text.contains("set update_last_check 1767000000\n"),
+            "{text}"
+        );
+        let back = parse(&text);
+        assert!(!back.settings.update_check);
+        // Canonical on disk and on load: 0.4.1.0 is 0.4.1.
+        assert_eq!(back.settings.update_dismissed, "0.4.1");
+        assert_eq!(back.settings.update_later, "0.4.2");
+        // A dismissed version longer than 64 chars survives.
+        let long = format!("0.4.1-{}", "beta.".repeat(20).trim_end_matches('.'));
+        let line = format!("set update_dismissed {}\n", hex(&long));
+        let s = parse(&line);
+        assert_eq!(
+            s.settings.update_dismissed,
+            crate::core::update::canonical_version(&long).unwrap()
+        );
+        assert_eq!(back.settings.update_last_check, 1_767_000_000);
+        // An older build reading this file keeps the update
+        // lines verbatim as unknown keys (the same mechanism
+        // unknown_keys_survive_a_round_trip pins): simulate it
+        // by checking the lines are exact-token lines a parser
+        // without these keys would not consume. Here the proof
+        // is the junk half: values this build cannot read are
+        // kept verbatim and change nothing.
+        for junk in [
+            "set update_check maybe",
+            "set update_check 1 extra",
+            "set update_dismissed zz",
+            "set update_dismissed 62616e616e61",
+            "set update_last_check -5",
+            "set update_last_check soon",
+        ] {
+            let (s, unknown) = parse_full(&format!("{junk}\n"));
+            assert_eq!(unknown, vec![junk], "{junk}");
+            assert!(s.settings.update_check, "{junk}");
+            assert_eq!(s.settings.update_dismissed, "", "{junk}");
+            assert_eq!(s.settings.update_last_check, 0, "{junk}");
+            // And the line is written back unchanged.
+            assert!(serialize_with(&s, &unknown).contains(&format!("{junk}\n")));
+        }
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub fn queue_fits(held_this_way: usize, len: usize, cap: u64) -> bool {
     held_this_way + len <= queue_limit(cap)
 }
 
+/// Clone is the churn tombstone: the engine keeps a removed
+/// shape's pacer and lane briefly, so toggling a rule off
+/// and back on does not grant a fresh burst and lane.
+#[derive(Clone)]
 pub struct Pacer {
     rate: u64,  // bytes/sec
     burst: u64, // bytes of credit
@@ -153,6 +157,7 @@ pub fn rescaled_due(now_ns: u64, due_ns: u64, old_rate: u64, new_rate: u64) -> u
 /// can never outrun the limit it sits inside. Tokens are
 /// milli-bytes so sub-byte refill credit is not truncated
 /// away at high packet rates.
+#[derive(Clone)]
 pub struct Lane {
     rate: u64,   // bytes/sec of refill
     tokens: i64, // milli-bytes available; negative is debt
@@ -242,6 +247,7 @@ impl Lane {
 /// direction's lane had earned its share untouched. A token
 /// bucket meters one stream (RFC 2697); upload and download
 /// are two streams with two caps, so each meters its own.
+#[derive(Clone)]
 pub struct Lanes {
     up: Lane,
     down: Lane,
@@ -852,6 +858,30 @@ mod tests {
         // A lane with no refill at all never lends.
         let mut lane = Lane::new(3, t0);
         assert!(!lane.try_take(t0, 128));
+    }
+
+    #[test]
+    fn cloned_pacer_and_lane_keep_their_debt_exactly() {
+        // The churn tombstone: a shape removed and revived
+        // from its clone must not regain burst or lane
+        // credit it had already spent.
+        let t0 = 5_000_000_000u64;
+        let mut p = Pacer::new(10_000);
+        p.delay(t0, 16_200);
+        assert_eq!(p.wait(t0), 1_500_000_000);
+        let revived = p.clone();
+        assert_eq!(revived.wait(t0), 1_500_000_000);
+        // Debt still decays at the rate, no faster.
+        assert_eq!(revived.wait(t0 + 500_000_000), 1_000_000_000);
+        let mut lanes = Lanes::new(40_000, t0);
+        assert!(lanes.try_take(true, t0, 10_000));
+        let mut revived = lanes.clone();
+        assert!(!revived.try_take(true, t0, 1));
+        // 100 ms of refill earns exactly 1,000 B back.
+        assert!(revived.try_take(true, t0 + 100_000_000, 1_000));
+        assert!(!revived.try_take(true, t0 + 100_000_000, 1));
+        // The untouched direction keeps its own credit.
+        assert!(revived.try_take(false, t0, 10_000));
     }
 
     #[test]

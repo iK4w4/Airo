@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{App, Cmd};
+use crate::app::{App, Cmd, UpdatePhase};
 use crate::core::config::explorer_exe;
 use crate::core::confirm::{Confirm, ConfirmAction};
 use crate::core::diag::Report;
@@ -178,6 +178,7 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
             &DWMWCP_ROUND as *const _ as *const _,
             4,
         );
+        app.hwnd.store(hwnd as usize, Ordering::Relaxed);
         tray::add(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TIMER_TICK, 500, None);
@@ -279,10 +280,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_ERASEBKGND => 1,
             WM_SIZE => {
+                // Minimized paints nothing: the healthy proof
+                // for a just-updated copy must not wait on
+                // frames a minimized window never draws (three
+                // minimize-and-quit cycles would roll back a
+                // healthy copy). Restored/maximized counts as
+                // visible again only if actually shown.
+                if wparam as u32 == SIZE_MINIMIZED {
+                    ctx.app.visible.store(false, Ordering::Relaxed);
+                } else if IsWindowVisible(hwnd) != 0 {
+                    ctx.app.visible.store(true, Ordering::Relaxed);
+                }
                 let (w, h) = xy(lparam);
                 let hdc = GetDC(hwnd);
                 ctx.resize(hdc, w as u16 as i32, h as u16 as i32);
                 ReleaseDC(hwnd, hdc);
+                // The notes box changed size with the window:
+                // re-clamp the stored scroll to the range the
+                // last paint measured, so Page Up after a
+                // grow does not jump from a stale offset past
+                // the end. The next paint measures the new
+                // range and scroll_update clamps again.
+                if let Some(Prompt::Update { scroll }) = &mut ctx.ui.prompt {
+                    *scroll = (*scroll).clamp(0, ctx.ui.update_max_scroll.max(0));
+                }
                 invalidate(hwnd);
                 0
             }
@@ -365,6 +386,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let moved = ctx.ui.mouse != Some((x, y));
                 ctx.ui.mouse = Some((x, y));
+                if ctx.ui.update_drag.is_some() {
+                    update_drag_to(ctx, y);
+                    invalidate(hwnd);
+                    return 0;
+                }
                 if ctx.ui.drag_scroll.is_some() {
                     drag_to(ctx, y);
                     invalidate(hwnd);
@@ -399,6 +425,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lparam);
+                // Update notes scrollbar first: thumb drag,
+                // track click jumps, like the list scrollbar.
+                if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+                    if let Some((track, thumb, grab, total_h, view_h)) = ctx.ui.update_scrollbar {
+                        if grab.contains(x, y) {
+                            let grab_dy = if thumb.contains(x, y) {
+                                y - thumb.y
+                            } else {
+                                thumb.h / 2
+                            };
+                            ctx.ui.update_drag = Some((grab_dy, track, total_h, view_h));
+                            update_drag_to(ctx, y);
+                            SetCapture(hwnd);
+                            invalidate(hwnd);
+                            return 0;
+                        }
+                    }
+                }
                 // Scrollbar first: thumb drag, track click jumps.
                 if !ctx.ui.modal() && ctx.ui.sched_edit.is_none() && ctx.ui.detail.is_none() {
                     if let Some((track, thumb, grab, total_h, list_h, slot)) = ctx.ui.scrollbar {
@@ -423,7 +467,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_LBUTTONUP => {
-                if ctx.ui.drag_scroll.take().is_some() {
+                if ctx.ui.drag_scroll.take().is_some() || ctx.ui.update_drag.take().is_some() {
                     ReleaseCapture();
                     invalidate(hwnd);
                 }
@@ -434,6 +478,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // scroll with no button held.
             WM_CAPTURECHANGED => {
                 ctx.ui.drag_scroll = None;
+                ctx.ui.update_drag = None;
                 0
             }
             WM_RBUTTONUP => {
@@ -454,10 +499,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
+                if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+                    if GetKeyState(VK_CONTROL) >= 0 {
+                        let step = -delta * layout::row_height(ctx.ui.scale) * 3 / 2 / 120;
+                        scroll_update(ctx, step);
+                        invalidate(hwnd);
+                    }
+                    return 0;
+                }
                 if ctx.ui.modal() || ctx.ui.detail.is_some() {
                     return 0;
                 }
-                let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
                 if ctx.ui.sched_edit.is_some() && GetKeyState(VK_CONTROL) >= 0 {
                     return 0;
                 }
@@ -512,8 +565,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if crate::core::policy::session_end_step(false, wparam)
                     == crate::core::policy::SessionEnd::CleanupNow
                 {
+                    ctx.app.cancel_update_for_quit();
+                    if ctx.app.healthy_proof() {
+                        let _ = crate::sys::updater::confirm_healthy();
+                    }
                     ctx.app.stop.store(true, Ordering::Relaxed);
-                    crate::app::save_and_restore(&ctx.app);
+                    // Stop the rate engine too, the same way
+                    // normal shutdown does (main): flag plus
+                    // wake, without publishing an empty
+                    // policy, so held packets hand back under
+                    // the real rules and the capture closes
+                    // fail-open. No join here — the window
+                    // owns no engine handle, and session end
+                    // has a time budget; the restore below
+                    // runs while the engine flushes, then a
+                    // short bounded wait checks it landed.
+                    ctx.app.engine.stop.store(true, Ordering::Relaxed);
+                    {
+                        let g = crate::sys::lock(&ctx.app.engine.wake_m);
+                        ctx.app.engine.wake.notify_all();
+                        drop(g);
+                    }
+                    let failures = crate::app::save_and_restore(&ctx.app);
+                    // Bounded: at most about a second past the
+                    // restore, waiting on the capture itself
+                    // (session_live, set before open) — applied/
+                    // state can read "down" mid-restart while a
+                    // capture is still opening. A wedged engine
+                    // must not eat the whole session-end budget;
+                    // Windows ending the session closes the
+                    // capture either way.
+                    if !ctx
+                        .app
+                        .engine
+                        .stop_and_wait(std::time::Duration::from_secs(1))
+                    {
+                        ctx.app
+                            .store
+                            .log_line("traffic engine still stopping at session end; continuing");
+                    }
+                    for failure in &failures {
+                        ctx.app.store.log_line(&format!(
+                            "Game Boost tweak not restored at session end: {failure}"
+                        ));
+                    }
                     ctx.app
                         .store
                         .log_line("Windows session ending; restored and saved");
@@ -521,10 +616,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_CLOSE => {
+                if wparam != 0 {
+                    // Install close: only the live generation
+                    // token closes for real. A stale token (the
+                    // close timed out and aborted) is ignored,
+                    // so the window never vanishes later.
+                    if wparam as u64 == ctx.app.install_close_gen.load(Ordering::Relaxed) {
+                        ctx.app.window_gone.store(true, Ordering::Relaxed);
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
                 let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
                 if tray_on && !ctx.app.stop.load(Ordering::Relaxed) {
                     hide(ctx, hwnd);
                 } else {
+                    ctx.app.cancel_update_for_quit();
+                    ctx.app.window_gone.store(true, Ordering::Relaxed);
                     DestroyWindow(hwnd);
                 }
                 0
@@ -562,6 +670,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_DESTROY => {
+                ctx.app.window_gone.store(true, Ordering::Relaxed);
                 tray::remove(hwnd);
                 KillTimer(hwnd, TIMER_TICK);
                 let ctx_box = Box::from_raw(ctx_ptr);
@@ -597,7 +706,68 @@ fn scroll_by(ctx: &mut Ctx, hwnd: HWND, dy: i32) {
 
 fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     // A modal prompt handles its own keys through WM_CHAR.
-    if ctx.ui.modal() {
+    // The update dialog is the exception: Tab / Enter / Space
+    // work its buttons and the scroll keys work its notes,
+    // like any dialog.
+    if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+        if ctrl {
+            return;
+        }
+        match vk {
+            0x1B => {
+                // Esc cancels a check/download in flight and
+                // stays in the dialog; on a waiting update it
+                // is Later; while installing it does nothing.
+                let act = match crate::sys::lock(&ctx.app.update).phase {
+                    UpdatePhase::Checking
+                    | UpdatePhase::Downloading { .. }
+                    | UpdatePhase::Verifying { .. } => Act::UpdateCancel,
+                    UpdatePhase::Installing { .. } => Act::None,
+                    _ => Act::UpdateLater,
+                };
+                if act != Act::None {
+                    dispatch(ctx, hwnd, act);
+                }
+                invalidate(hwnd);
+            }
+            0x09 | 0x0D | 0x20 => {
+                // Fall through to the focus handling below,
+                // confined to the dialog by top_range.
+            }
+            0x26 => {
+                scroll_update(ctx, -layout::row_height(ctx.ui.scale));
+                invalidate(hwnd);
+                return;
+            }
+            0x28 => {
+                scroll_update(ctx, layout::row_height(ctx.ui.scale));
+                invalidate(hwnd);
+                return;
+            }
+            0x21 => {
+                scroll_update(ctx, -notes_page_step(ctx));
+                invalidate(hwnd);
+                return;
+            }
+            0x22 => {
+                scroll_update(ctx, notes_page_step(ctx));
+                invalidate(hwnd);
+                return;
+            }
+            0x24 => {
+                scroll_update(ctx, i32::MIN / 4);
+                invalidate(hwnd);
+                return;
+            }
+            0x23 => {
+                scroll_update(ctx, i32::MAX / 4);
+                invalidate(hwnd);
+                return;
+            }
+            _ => return,
+        }
+    } else if ctx.ui.modal() {
         if vk == 0x1B {
             ctx.ui.prompt = None;
             invalidate(hwnd);
@@ -674,7 +844,10 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         }
         return;
     }
-    if ctx.ui.sched_edit.is_none() && (ctx.ui.search_focus || ctx.ui.rate_edit.is_some()) {
+    if ctx.ui.sched_edit.is_none()
+        && !matches!(ctx.ui.prompt, Some(Prompt::Update { .. }))
+        && (ctx.ui.search_focus || ctx.ui.rate_edit.is_some())
+    {
         return; // the editor takes its keys through WM_CHAR
     }
     // Shift+F10 / Menu key: the focused control's context
@@ -924,7 +1097,46 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             p.fill(Rect::new(0, 0, rc.right, rc.bottom), theme::BG);
             let has_toolbar = ctx.ui.has_search();
             let f = layout::frame(rc.right, rc.bottom, ctx.ui.scale, has_toolbar);
-            chrome::header(&p, &mut ctx.ui, &snap, f.header);
+            {
+                // Badge wording follows the phase; a dismissed
+                // version is Idle, so it never badges.
+                let badge_tip: Option<&str> = {
+                    let ui = crate::sys::lock(&ctx.app.update);
+                    let dismissed = crate::sys::lock(&ctx.app.state)
+                        .settings
+                        .update_dismissed
+                        .clone();
+                    let visible = crate::core::update::update_badge_visible(
+                        ui.phase.release().map(|r| r.version.as_str()),
+                        &dismissed,
+                    );
+                    if !visible {
+                        None
+                    } else {
+                        match &ui.phase {
+                            UpdatePhase::Available { .. } => Some(
+                                "An update is waiting. Settings, remove all rules, quit",
+                            ),
+                            UpdatePhase::Downloading { .. } => Some(
+                                "Downloading an update. Settings, remove all rules, quit",
+                            ),
+                            UpdatePhase::Verifying { .. } => Some(
+                                "Checking the update download. Settings, remove all rules, quit",
+                            ),
+                            UpdatePhase::Installing { .. } => Some(
+                                "Installing an update. Settings, remove all rules, quit",
+                            ),
+                            UpdatePhase::Failed {
+                                retryable: true, ..
+                            } => Some(
+                                "The update could not be installed. Settings, remove all rules, quit",
+                            ),
+                            _ => None,
+                        }
+                    }
+                };
+                chrome::header(&p, &mut ctx.ui, &snap, f.header, badge_tip);
+            }
             if has_toolbar {
                 chrome::toolbar(&p, &mut ctx.ui, &snap, f.toolbar);
             }
@@ -932,6 +1144,41 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             // consequential truth wins: a filter engine that is
             // not enforcing saved blocks comes before anything.
             let notice = crate::sys::lock(&ctx.app.notice).clone();
+            // A waiting update banners below real trouble and
+            // above plain notices. Dismissed or put off with
+            // Later, it keeps only the badge and menu entry.
+            let update_banner: Option<String> =
+                if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+                    // The modal dialog is already saying it; the
+                    // banner would only duplicate it above.
+                    None
+                } else {
+                    let ui = crate::sys::lock(&ctx.app.update);
+                    let (dismissed, checks_on) = {
+                        let st = crate::sys::lock(&ctx.app.state);
+                        (
+                            st.settings.update_dismissed.clone(),
+                            st.settings.update_check,
+                        )
+                    };
+                    match &ui.phase {
+                        UpdatePhase::Available { release, manual }
+                            if crate::core::update::update_banner_visible(
+                                Some(&release.version),
+                                &dismissed,
+                                &ui.later_version,
+                                checks_on,
+                                *manual,
+                            ) =>
+                        {
+                            Some(format!(
+                                "Airo {} is available. Click to see what changed.",
+                                release.version
+                            ))
+                        }
+                        _ => None,
+                    }
+                };
             let banner_msg: Option<(String, windows_sys::Win32::Foundation::COLORREF)> =
                 if let Some(e) = &snap.traffic_error {
                     Some((e.clone(), theme::BAD))
@@ -944,6 +1191,8 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                         format!("{e} Block, Kill and monitoring still work."),
                         theme::WARN,
                     ))
+                } else if let Some(m) = &update_banner {
+                    Some((m.clone(), theme::ACCENT))
                 } else if let Some(n) = &notice {
                     Some((n.clone(), theme::ACCENT_SOFT))
                 } else if snap.lost_events {
@@ -953,12 +1202,27 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                 };
             let mut body = f.body;
             if let Some((msg, color)) = banner_msg {
-                let dismissible = notice.is_some()
+                let update_showing = update_banner.is_some()
                     && snap.traffic_error.is_none()
                     && snap.filter_error.is_none()
                     && snap.folder_writable
                     && !matches!(snap.engine, EngineState::Unavailable(_));
-                let right_pad = if dismissible { ctx.fonts.s(36) } else { 0 };
+                let dismissible = update_showing
+                    || (notice.is_some()
+                        && snap.traffic_error.is_none()
+                        && snap.filter_error.is_none()
+                        && snap.folder_writable
+                        && !matches!(snap.engine, EngineState::Unavailable(_)));
+                // The update banner also reserves its open
+                // chevron beside the dismiss button, so the
+                // text never runs under either control.
+                let right_pad = if update_showing {
+                    ctx.fonts.s(64)
+                } else if dismissible {
+                    ctx.fonts.s(36)
+                } else {
+                    0
+                };
                 let bh = chrome::banner_height(&p, &ctx.ui, body.w, &msg, right_pad);
                 chrome::banner(
                     &p,
@@ -968,8 +1232,40 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                     color,
                     right_pad,
                 );
+                if update_showing {
+                    // The whole banner opens the dialog; the
+                    // ✕ pushed after it wins its own corner.
+                    // The chevron is the open affordance the
+                    // focus ring hugs — the ring never runs
+                    // around the whole banner over its text.
+                    let inner = Rect::new(
+                        body.x + ctx.fonts.s(20),
+                        body.y + ctx.fonts.s(6),
+                        body.w - ctx.fonts.s(40),
+                        bh - ctx.fonts.s(12),
+                    );
+                    let chevron = Rect::new(
+                        body.right() - ctx.fonts.s(76),
+                        body.y + ctx.fonts.s(6) + (bh - ctx.fonts.s(12) - ctx.fonts.s(24)) / 2,
+                        ctx.fonts.s(24),
+                        ctx.fonts.s(24),
+                    );
+                    let bi = ctx.ui.next();
+                    p.text_center(
+                        chevron,
+                        "\u{203a}",
+                        p.fonts.title,
+                        if ctx.ui.hovered(bi) {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
+                    ctx.ui.push_ring(inner, Act::UpdateOpen, chevron);
+                    ctx.ui.tip("See what changed and install");
+                }
                 if dismissible {
-                    // The notice has a dismiss button.
+                    // The banner has a dismiss button.
                     let xr = Rect::new(
                         body.right() - ctx.fonts.s(48),
                         body.y + ctx.fonts.s(6) + (bh - ctx.fonts.s(12) - ctx.fonts.s(24)) / 2,
@@ -987,8 +1283,13 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                             theme::MUTED
                         },
                     );
-                    ctx.ui.push(xr, Act::NoticeDismiss);
-                    ctx.ui.tip("Dismiss");
+                    if update_showing {
+                        ctx.ui.push(xr, Act::UpdateBannerDismiss);
+                        ctx.ui.tip("Remind me next time Airo opens");
+                    } else {
+                        ctx.ui.push(xr, Act::NoticeDismiss);
+                        ctx.ui.tip("Dismiss");
+                    }
                 }
                 body = Rect::new(body.x, body.y + bh, body.w, (body.h - bh).max(0));
             }
@@ -1040,7 +1341,13 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             // A modal prompt is the only thing that takes clicks.
             if let Some(prompt) = ctx.ui.prompt.clone() {
                 let from = ctx.ui.regions.len();
-                views::prompt::draw(&p, &mut ctx.ui, body, &prompt);
+                match &prompt {
+                    Prompt::Update { scroll } => {
+                        let phase = crate::sys::lock(&ctx.app.update).phase.clone();
+                        views::update::draw(&p, &mut ctx.ui, body, &phase, *scroll);
+                    }
+                    _ => views::prompt::draw(&p, &mut ctx.ui, body, &prompt),
+                }
                 ctx.ui.prompt_range = Some((from, ctx.ui.regions.len()));
             }
             chrome::status(&p, &mut ctx.ui, &snap, f.status);
@@ -1059,7 +1366,12 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                         if ctx.ui.focus_visible {
                             p.outline(
                                 ring_rect(
-                                    region.rect,
+                                    // The exact control inside a
+                                    // wide clickable rect (a
+                                    // switch, a name, a chevron),
+                                    // never the whole row, card
+                                    // or banner over its text.
+                                    region.ring.unwrap_or(region.rect),
                                     region.clip,
                                     Rect::new(0, 0, rc.right, rc.bottom),
                                     ctx.ui.scale,
@@ -1087,6 +1399,9 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
         ctx.painted_seq = snap.seq;
         drop(icons);
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, ctx.mem, 0, 0, SRCCOPY);
+        // Proof the window really painted, for the update
+        // confirm-healthy gate.
+        ctx.app.painted_seq.fetch_add(1, Ordering::Relaxed);
         EndPaint(hwnd, &ps);
     }
     // Regions moved (rows reorder, values change width): refresh
@@ -1319,6 +1634,19 @@ fn drag_to(ctx: &mut Ctx, y: i32) {
     }
 }
 
+/// Update notes scrollbar drag, same mapping as the list.
+fn update_drag_to(ctx: &mut Ctx, y: i32) {
+    if let Some((grab_dy, track, total_h, view_h)) = ctx.ui.update_drag {
+        let thumb_h = ctx.ui.update_scrollbar.map(|(_, t, ..)| t.h).unwrap_or(28);
+        let travel = (track.h - thumb_h).max(1);
+        let max_s = (total_h - view_h).max(0);
+        let frac = ((y - grab_dy - track.y) as f32 / travel as f32).clamp(0.0, 1.0);
+        if let Some(Prompt::Update { scroll }) = &mut ctx.ui.prompt {
+            *scroll = (frac * max_s as f32) as i32;
+        }
+    }
+}
+
 fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     ctx.ui.menu_at = Some((x, y));
     // A click dismisses the tooltip until the pointer rests again.
@@ -1332,7 +1660,15 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
         .unwrap_or(Act::None);
     // A modal prompt is the only thing that takes clicks.
     if ctx.ui.modal() {
-        if matches!(act, Act::ConfirmAccept | Act::ConfirmCancel) {
+        if matches!(
+            act,
+            Act::ConfirmAccept
+                | Act::ConfirmCancel
+                | Act::UpdateInstall
+                | Act::UpdateLater
+                | Act::UpdateDismiss
+                | Act::UpdateCancel
+        ) {
             ctx.ui.focus_from_click(hit, &act);
             dispatch(ctx, hwnd, act);
             invalidate(hwnd);
@@ -1621,6 +1957,8 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 return;
             };
             match prompt {
+                // The update dialog has its own buttons.
+                Prompt::Update { .. } => {}
                 Prompt::Confirm(c) => {
                     if c.armed() {
                         match c.action {
@@ -1693,7 +2031,99 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 ctx.ui.sched_draft = None;
             }
         }
+        Act::UpdateOpen => {
+            if ctx.ui.prompt.is_none() {
+                ctx.ui.prompt = Some(Prompt::Update { scroll: 0 });
+                // Default button focused (ring hidden until
+                // Tab): Install when installable, else Cancel
+                // or Close. Enter activates it.
+                ctx.ui.focus_act = update_default_focus(ctx);
+                ctx.ui.focus_visible = false;
+            }
+        }
+        Act::UpdateInstall => {
+            ctx.app.install_update();
+            ctx.ui.focus_act = Some(Act::UpdateCancel);
+        }
+        Act::UpdateLater => {
+            // Esc / Later / Close. While installing there is
+            // nothing to put off: Airo is already closing.
+            let installing = matches!(
+                crate::sys::lock(&ctx.app.update).phase,
+                UpdatePhase::Installing { .. }
+            );
+            if !installing {
+                ctx.app.later_update();
+                ctx.ui.prompt = None;
+                ctx.ui.focus_act = None;
+            }
+        }
+        Act::UpdateDismiss => {
+            ctx.app.dismiss_update();
+            ctx.ui.prompt = None;
+            ctx.ui.focus_act = None;
+        }
+        Act::UpdateCancel => {
+            // Immediate: the phase changes now, the dialog
+            // stays open showing the result.
+            ctx.app.cancel_update();
+            ctx.ui.focus_act = update_default_focus(ctx);
+        }
+        Act::UpdateBannerDismiss => {
+            // The banner's ✕ only puts the update off (Later);
+            // never offering a version again is the dialog's
+            // explicit Dismiss button, not a one-click ✕.
+            ctx.app.banner_later();
+        }
         Act::None => {}
+    }
+}
+
+/// The update dialog's default button for the current phase.
+fn update_default_focus(ctx: &Ctx) -> Option<Act> {
+    let phase = crate::sys::lock(&ctx.app.update).phase.clone();
+    match &phase {
+        UpdatePhase::Available { release, .. }
+            if crate::core::update::checksum_preflight(release).is_ok() =>
+        {
+            Some(Act::UpdateInstall)
+        }
+        UpdatePhase::Failed {
+            release: Some(_),
+            retryable: true,
+            ..
+        } => Some(Act::UpdateInstall),
+        UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. } => {
+            Some(Act::UpdateCancel)
+        }
+        UpdatePhase::Installing { .. } => None,
+        _ => Some(Act::UpdateLater),
+    }
+}
+
+/// One Page Up / Page Down step in the update notes: the
+/// notes viewport the last paint measured (its scrollbar
+/// geometry), less a line of overlap — not half the window
+/// height, which overshot the dialog's notes box. Notes
+/// that fit have no scrollbar and nothing to page.
+fn notes_page_step(ctx: &Ctx) -> i32 {
+    let view_h = ctx
+        .ui
+        .update_scrollbar
+        .map(|(_, _, _, _, view_h)| view_h)
+        .unwrap_or(0);
+    layout::page_step(view_h, layout::row_height(ctx.ui.scale))
+}
+
+/// Scroll the update dialog's notes, clamped to the range
+/// the last paint measured. The stored offset is clamped
+/// before the step too: after a resize shrank the range, a
+/// Page Up from a stale offset past the end must step from
+/// the end, not jump straight to it.
+fn scroll_update(ctx: &mut Ctx, dy: i32) {
+    if let Some(Prompt::Update { scroll }) = &mut ctx.ui.prompt {
+        let max = ctx.ui.update_max_scroll.max(0);
+        *scroll = (*scroll).clamp(0, max).saturating_add(dy).clamp(0, max);
     }
 }
 
@@ -1746,9 +2176,14 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     }
     let c = char::from_u32(ch);
     let mut changed = true;
+    // The update dialog takes no typed text.
+    if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+        return;
+    }
     // A modal prompt owns the keyboard.
     if let Some(prompt) = &mut ctx.ui.prompt {
         match prompt {
+            Prompt::Update { .. } => {}
             Prompt::Confirm(cf) => match ch {
                 13 => {
                     if cf.armed() {
@@ -2013,13 +2448,17 @@ fn conn_menu(ctx: &mut Ctx, hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
 /// Quit for real. Posted, not done inline: destroying the window
 /// frees this Ctx, and the handler that called us still holds it.
 fn quit(ctx: &mut Ctx, hwnd: HWND) {
+    ctx.app.cancel_update_for_quit();
     ctx.app.stop.store(true, Ordering::Relaxed);
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
 fn main_menu(ctx: &mut Ctx, hwnd: HWND, at: Option<(i32, i32)>) {
     let snap = ctx.snap();
-    let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
+    let (tray_on, update_check_on) = {
+        let st = crate::sys::lock(&ctx.app.state);
+        (st.settings.tray, st.settings.update_check)
+    };
     let zoom = format!("Reset zoom ({}%)", (ctx.ui.zoom * 100.0).round() as i32);
     let budget = format!(
         "Monthly budget ({} MB)\u{2026}",
@@ -2029,24 +2468,62 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND, at: Option<(i32, i32)>) {
             snap.budget_mb.to_string()
         }
     );
-    let items = [
-        Some(("Keep running in the tray when closed", tray_on, true)),
+    // The update entry names what clicking it does right now:
+    // open the waiting update, or check by hand.
+    let (update_label, update_enabled) = {
+        let ui = crate::sys::lock(&ctx.app.update);
+        match &ui.phase {
+            UpdatePhase::Available { release, .. } => {
+                (format!("Update to {}\u{2026}", release.version), true)
+            }
+            UpdatePhase::Checking => ("Checking for updates\u{2026}".into(), false),
+            UpdatePhase::Downloading { .. } => ("Downloading update\u{2026}".into(), true),
+            UpdatePhase::Verifying { .. } => ("Checking the download\u{2026}".into(), true),
+            UpdatePhase::Installing { .. } => ("Installing update\u{2026}".into(), true),
+            UpdatePhase::Failed {
+                release: Some(release),
+                retryable: true,
+                ..
+            } => (format!("Update to {}\u{2026}", release.version), true),
+            UpdatePhase::Failed {
+                release: Some(release),
+                ..
+            } => (
+                format!("Airo {} could not be installed\u{2026}", release.version),
+                true,
+            ),
+            _ => ("Check for updates".into(), true),
+        }
+    };
+    let items: Vec<Option<(String, bool, bool)>> = vec![
+        Some(("Keep running in the tray when closed".into(), tray_on, true)),
         Some((
-            "Boost a foreground game automatically",
+            "Boost a foreground game automatically".into(),
             snap.autoboost,
             true,
         )),
-        Some((budget.as_str(), false, true)),
-        Some((zoom.as_str(), false, (ctx.ui.zoom - 1.0).abs() > 0.001)),
-        Some(("Open Airo's folder", false, true)),
+        Some((budget, false, true)),
+        Some((zoom, false, (ctx.ui.zoom - 1.0).abs() > 0.001)),
+        Some(("Open Airo's folder".into(), false, true)),
         None,
-        Some(("Save current rules as profile\u{2026}", false, true)),
+        Some((update_label, false, update_enabled)),
+        Some((
+            "Check for updates automatically".into(),
+            update_check_on,
+            true,
+        )),
         None,
-        Some(("Remove all rules\u{2026}", false, true)),
+        Some(("Save current rules as profile\u{2026}".into(), false, true)),
         None,
-        Some(("Quit Airo", false, true)),
+        Some(("Remove all rules\u{2026}".into(), false, true)),
+        None,
+        Some(("Quit Airo".into(), false, true)),
     ];
-    match popup(hwnd, &items, at) {
+    let refs: Vec<Option<(&str, bool, bool)>> = items
+        .iter()
+        .map(|o| o.as_ref().map(|(l, c, e)| (l.as_str(), *c, *e)))
+        .collect();
+    match popup(hwnd, &refs, at) {
         1 => ctx.app.send(Cmd::Tray(!tray_on)),
         2 => {
             let on = crate::sys::lock(&ctx.app.state).settings.autoboost;
@@ -2058,9 +2535,19 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND, at: Option<(i32, i32)>) {
             let dir = ctx.app.store.path("");
             open_url(&dir.to_string_lossy());
         }
-        7 => dispatch(ctx, hwnd, Act::ProfileSave),
-        9 => remove_all(ctx, hwnd),
-        11 => quit(ctx, hwnd),
+        7 => {
+            // Manual check, and the dialog answers it (up to
+            // date, waiting update, or why it failed). A waiting
+            // offer is refreshed too, so a replaced asset or a
+            // newer release replaces the stale one; a check or
+            // download already running is left alone inside.
+            ctx.app.check_updates(true);
+            dispatch(ctx, hwnd, Act::UpdateOpen);
+        }
+        8 => ctx.app.send(Cmd::UpdateCheck(!update_check_on)),
+        10 => dispatch(ctx, hwnd, Act::ProfileSave),
+        12 => remove_all(ctx, hwnd),
+        14 => quit(ctx, hwnd),
         _ => {}
     }
 }

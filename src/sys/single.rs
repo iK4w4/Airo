@@ -80,6 +80,27 @@ pub fn signal_existing() -> bool {
 }
 
 pub fn acquire() -> Result<Instance, AcquireError> {
+    acquire_inner(true)
+}
+
+/// The freshly updated copy: wait for the old copy to free
+/// the lock, with a bound, and never signal it — signalling
+/// would show the old window and exit, the "already open"
+/// dead end an update must never land in. `AlreadyRunning`
+/// after the bound means another Airo really is running.
+pub fn acquire_wait(timeout: std::time::Duration) -> Result<Instance, AcquireError> {
+    let start = std::time::Instant::now();
+    loop {
+        match acquire_inner(false) {
+            Err(AcquireError::AlreadyRunning) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn acquire_inner(signal: bool) -> Result<Instance, AcquireError> {
     unsafe {
         // The show event is created BEFORE the mutex: a second
         // launch that lands between the two creations must
@@ -92,7 +113,7 @@ pub fn acquire() -> Result<Instance, AcquireError> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let trusted = object_trusted(e);
-            if trusted {
+            if trusted && signal {
                 SetEvent(e);
             }
             CloseHandle(e);
@@ -109,7 +130,7 @@ pub fn acquire() -> Result<Instance, AcquireError> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let trusted = object_trusted(m);
-            if trusted {
+            if trusted && signal {
                 SetEvent(e);
             }
             CloseHandle(e);

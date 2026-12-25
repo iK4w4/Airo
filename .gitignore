@@ -14,3 +14,17 @@ airo-diagnostics.txt
 airo.probe
 airo.*.probe
 /engine
+airo-update.txt
+*.corrupt
+airo-update.lock
+/Airo-update/
+Airo.exe
+Airo.exe.old*
+Airo-new*.exe
+*.failed
+*.pdb
+*.7z
+*.exe
+airo-update.offer
+airo-update.attempts
+airo-update.new.marker

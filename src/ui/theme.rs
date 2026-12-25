@@ -39,6 +39,7 @@ pub struct Fonts {
     pub strong: HFONT,  // 13 semibold
     pub small: HFONT,   // 11.5 regular
     pub title: HFONT,   // 15 semibold
+    pub heading: HFONT, // 14 semibold: notes sections, larger than text
     pub word: HFONT,    // 19 bold
     pub num: HFONT,     // 13 tabular
     pub num_big: HFONT, // 18 tabular semibold
@@ -77,6 +78,7 @@ impl Fonts {
             strong: font(13.0 * scale, 600, "Segoe UI"),
             small: font(11.5 * scale, 400, "Segoe UI"),
             title: font(15.0 * scale, 600, "Segoe UI"),
+            heading: font(14.0 * scale, 600, "Segoe UI"),
             word: font(19.0 * scale, 700, "Segoe UI"),
             num: font(13.0 * scale, 400, "Segoe UI"),
             num_big: font(18.0 * scale, 600, "Segoe UI"),
@@ -98,6 +100,7 @@ impl Drop for Fonts {
                 self.strong,
                 self.small,
                 self.title,
+                self.heading,
                 self.word,
                 self.num,
                 self.num_big,

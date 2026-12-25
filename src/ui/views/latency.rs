@@ -41,22 +41,36 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let pad = sc(layout::PAD);
-    let gap = sc(12);
     let l = &snap.latency;
     let alive = l.probe_alive;
+    let inner_h = body.h - pad * 2;
+    if body.w - pad * 2 <= 0 || inner_h <= 0 {
+        return;
+    }
+    // Sequential flow, scrolling when clamped: the graph
+    // fills a tall window, and in a short one the view
+    // scrolls instead of the tiles painting over the Guard
+    // row (200% on a 1024x600 work area overlapped itself).
+    let (hero_h, tile_h, graph_h, guard_h, gap, total) = layout::latency_flow(inner_h, s);
+    let scrollable = total > inner_h;
+    // Reserve the scrollbar gutter only when it scrolls:
+    // content ends before it, the thumb never paints over
+    // the tiles or the Guard switch.
     let inner = Rect::new(
         body.x + pad,
         body.y + pad,
-        body.w - pad * 2,
-        body.h - pad * 2,
+        body.w - pad * 2 - if scrollable { sc(14) } else { 0 },
+        inner_h,
     );
-    if inner.w <= 0 || inner.h <= 0 {
-        return;
-    }
+    let scroll = ui.scroll[2].clamp(0, (total - inner_h).max(0));
+    ui.scroll[2] = scroll;
+    let saved = p.save();
+    p.clip(body);
+    ui.clip = Some(body);
+    let top = inner.y - scroll;
 
     // Hero card: ping now, grade, verdict.
-    let hero_h = sc(112);
-    let hero = Rect::new(inner.x, inner.y, inner.w, hero_h);
+    let hero = Rect::new(inner.x, top, inner.w, hero_h);
     p.round(hero, sc(10), theme::SURFACE, Some(theme::BORDER));
     let hx = hero.x + sc(22);
     let (label_y, num_y, badge_y, unit_y) = layout::hero_tops(hero_h, s);
@@ -111,7 +125,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
 
     // Stats row: five equal tiles.
     let ty = hero.bottom() + gap;
-    let th = sc(64);
+    let th = tile_h;
     let dash = || "\u{2014}".to_string();
     let stats: [(&str, String, &str, COLORREF); 5] = [
         (
@@ -214,9 +228,12 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         }
     }
 
-    // Bottom row: the Guard (with the rate engine) at left.
-    let bottom_h = sc(32);
-    let by = inner.bottom() - bottom_h;
+    // Graph card, then the Guard row after it in flow —
+    // never anchored to the bottom where the tiles could
+    // paint over it in a clamped window.
+    let gy = ty + th + gap;
+    let by = gy + graph_h + gap;
+    let bottom_h = guard_h;
     if chrome::engine_ok(snap) {
         let gw = p.text_width("Latency Guard", p.fonts.text) + sc(8) + sc(36);
         let gr = Rect::new(inner.x, by, gw, bottom_h);
@@ -247,9 +264,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         );
     }
 
-    // Graph card fills what is left.
-    let gy = ty + th + gap;
-    let gh = by - gap - gy;
+    // Graph card fills what is left, or its readable
+    // minimum while the view scrolls.
+    let gh = graph_h;
     if gh >= sc(90) {
         let gr = Rect::new(inner.x, gy, inner.w, gh);
         p.round(gr, sc(10), theme::SURFACE, Some(theme::BORDER));
@@ -286,6 +303,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             gr.h - sc(36) - sc(14),
         );
         graph(p, l, plot);
+    }
+    ui.clip = None;
+    p.restore(saved);
+    if scrollable {
+        chrome::scrollbar(p, ui, body, total + pad * 2, scroll);
     }
 }
 

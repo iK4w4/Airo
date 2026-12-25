@@ -274,11 +274,41 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
         (sc(80, s), 0, 0),
         (sc(70, s), 0, 0),
     ];
-    let (slot, session_w, spark_w) = candidates
+    let fitted = candidates
         .iter()
         .copied()
-        .find(|&(a, b, c)| need(a, b, c) <= body.w)
-        .unwrap_or(candidates[candidates.len() - 1]);
+        .find(|&(a, b, c)| need(a, b, c) <= body.w);
+    let (slot, session_w, spark_w) = fitted.unwrap_or(candidates[candidates.len() - 1]);
+    // Clamped window (200% on a 1024px work area): even the
+    // narrowest candidate cannot fit, and the old fallback
+    // left the name 40 logical px wide. The compact fallback
+    // takes the room from the pad, the column gaps and the
+    // action buttons instead — the rate slots keep their
+    // width, so numbers never ellipsize to save the name.
+    let compact = fitted.is_none();
+    let (pad, col_gap, more_w, block_w, limit_w, boost_w, icon_gap, act_gap) = if compact {
+        (
+            sc(12, s),
+            sc(8, s),
+            sc(26, s),
+            sc(46, s),
+            if rate_controls { sc(46, s) } else { 0 },
+            if rate_controls { sc(46, s) } else { 0 },
+            sc(8, s),
+            sc(6, s),
+        )
+    } else {
+        (
+            pad,
+            col_gap,
+            more_w,
+            block_w,
+            limit_w,
+            boost_w,
+            sc(12, s),
+            sc(10, s),
+        )
+    };
 
     let mut x = body.right() - pad;
     let more = Rect::new(x - more_w, 0, more_w, bh);
@@ -296,7 +326,7 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
     } else {
         Rect::new(x, 0, 0, bh)
     };
-    x = boost.x - sc(10, s);
+    x = boost.x - act_gap;
     let spark = if spark_w > 0 {
         Rect::new(x - col_gap - spark_w, 0, spark_w, bh)
     } else {
@@ -312,7 +342,7 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
     let up = Rect::new(x - col_gap - slot, 0, slot, bh);
     let down = Rect::new(up.x - sc(4, s) - slot, 0, slot, bh);
     let icon = Rect::new(body.x + pad, 0, icon_w, icon_w);
-    let name_x = icon.right() + sc(12, s);
+    let name_x = icon.right() + icon_gap;
     let name = Rect::new(name_x, 0, (down.x - col_gap - name_x).max(0), bh);
     AppsCols {
         icon,
@@ -454,6 +484,165 @@ pub fn hero_tops(hero_h: i32, s: f32) -> (i32, i32, i32, i32) {
     let num = label + sc(18, s) + sc(2, s);
     let badge = num + (sc(56, s) - sc(28, s)) / 2;
     (label, num, badge, num + sc(22, s))
+}
+
+/// Latency flow heights: hero, tiles, graph, Guard row and
+/// the gap between them, plus the whole content height.
+/// The graph fills a tall window exactly (no scroll); in a
+/// clamped window it keeps a readable minimum and the view
+/// scrolls instead of the tiles painting over the Guard
+/// row, which the old bottom-anchored Guard allowed at
+/// 200% on a 1024x600 work area.
+pub fn latency_flow(inner_h: i32, s: f32) -> (i32, i32, i32, i32, i32, i32) {
+    let (hero, tile, guard, gap) = (sc(112, s), sc(64, s), sc(32, s), sc(12, s));
+    let fixed = hero + tile + guard + gap * 3;
+    let graph = (inner_h - fixed).max(sc(96, s));
+    (hero, tile, graph, guard, gap, fixed + graph)
+}
+
+/// Usage flow heights: budget card, per-day chart, header
+/// row, the gap after each card, and what is left for the
+/// list. In a clamped window the gaps and cards compress,
+/// then the chart yields entirely, so the fixed cards
+/// never paint under the status bar and the list keeps a
+/// heading and a row where the window allows it at all.
+pub fn usage_flow(
+    inner_h: i32,
+    s: f32,
+    has_budget: bool,
+    has_chart: bool,
+) -> (i32, i32, i32, i32, i32) {
+    let mut budget = if has_budget { sc(58, s) } else { 0 };
+    let mut chart = if has_chart { sc(86, s) } else { 0 };
+    let mut header = sc(30, s);
+    let mut gap = sc(10, s);
+    let cards = i32::from(has_budget) + i32::from(has_chart);
+    let fixed =
+        |b: i32, c: i32, h: i32, g: i32| b + c + h + g * (i32::from(b > 0) + i32::from(c > 0));
+    // A heading (24) and one row (40) is the list worth
+    // keeping; below that the cards give up more.
+    let list_min = sc(64, s);
+    let mut excess = fixed(budget, chart, header, gap) + list_min - inner_h;
+    if excess > 0 && cards > 0 {
+        let cut = (gap - sc(6, s)).min(excess / cards.max(1) + 1);
+        gap -= cut.max(0);
+        excess = fixed(budget, chart, header, gap) + list_min - inner_h;
+    }
+    if excess > 0 && chart > 0 {
+        chart = (chart - excess).max(sc(56, s));
+        excess = fixed(budget, chart, header, gap) + list_min - inner_h;
+    }
+    if excess > 0 && chart > 0 {
+        chart = 0;
+        excess = fixed(budget, chart, header, gap) + list_min - inner_h;
+    }
+    if excess > 0 && budget > 0 {
+        budget = (budget - excess).max(sc(46, s));
+        excess = fixed(budget, chart, header, gap) + list_min - inner_h;
+    }
+    if excess > 0 {
+        header = (header - excess).max(sc(26, s));
+    }
+    // A window too short for even the minimums: the header
+    // takes what there is and the list is empty, never a
+    // negative height painting past the body.
+    if fixed(budget, chart, header, gap) > inner_h {
+        budget = 0;
+        chart = 0;
+        header = header.min(inner_h.max(0));
+    }
+    let list = (inner_h - fixed(budget, chart, header, gap)).max(0);
+    (budget, chart, header, gap, list)
+}
+
+/// How many Diagnostics drift lines fit: the header, the
+/// drift card and a usable slice of the report must all
+/// stay inside the body. Lines past the fit fold into the
+/// "and N more" line (which itself takes a row), so a long
+/// drift list in a clamped window compresses the card
+/// instead of painting it under the status bar.
+pub fn diag_drift_shown(inner_h: i32, s: f32, drift_len: usize) -> usize {
+    // Header (30) + its gap (4), the gap under the card
+    // (10), and at least a few report lines (48).
+    let avail = inner_h - sc(30, s) - sc(4, s) - sc(10, s) - sc(48, s);
+    let mut shown = drift_len.min(6);
+    loop {
+        let rows = shown as i32 + i32::from(drift_len > shown);
+        if shown == 0 || drift_card_h(s, rows) <= avail {
+            return shown;
+        }
+        shown -= 1;
+    }
+}
+
+/// Header tab widths for measured label widths inside
+/// `avail`: each tab is its label plus a shared pad (at
+/// most `max_pad`). When the labels alone are wider than
+/// the room — 200% on a 1024px work area — the tabs shrink
+/// in proportion and the labels ellipsize, instead of the
+/// old minimum pad pushing the last tab into the menu
+/// button. The widths never sum past `avail`.
+pub fn tab_widths(label_ws: &[i32], avail: i32, max_pad: i32) -> Vec<i32> {
+    let n = label_ws.len() as i32;
+    if n == 0 || avail <= 0 {
+        return vec![0; label_ws.len()];
+    }
+    let labels: i32 = label_ws.iter().sum();
+    if labels <= 0 {
+        return vec![avail / n; label_ws.len()];
+    }
+    if labels + n * max_pad <= avail {
+        return label_ws.iter().map(|w| w + max_pad).collect();
+    }
+    let pad = ((avail - labels) / n).clamp(0, max_pad);
+    if labels + pad * n <= avail && pad > 0 {
+        return label_ws.iter().map(|w| w + pad).collect();
+    }
+    if labels <= avail {
+        // Labels fit with no pad to spare: exact widths,
+        // the odd pixels stay as a gap before the menu.
+        return label_ws.to_vec();
+    }
+    let mut widths: Vec<i32> = label_ws
+        .iter()
+        .map(|w| (w * avail / labels).max(0))
+        .collect();
+    let mut left = avail - widths.iter().sum::<i32>();
+    let mut i = 0;
+    while left > 0 && !widths.is_empty() {
+        let idx = i % widths.len();
+        widths[idx] += 1;
+        left -= 1;
+        i += 1;
+    }
+    widths
+}
+
+/// Toolbar search width for the room actually left: the
+/// preferred 160..300, but never wider than `avail` — the
+/// old minimum clamp painted the box over the Focus switch
+/// when a long profile chip took the left side.
+pub fn search_width(avail: i32, s: f32) -> i32 {
+    avail.clamp(0, sc(300, s))
+}
+
+/// Widest a profile chip may be while still leaving the
+/// search its minimum and both gaps, capped at the usual
+/// 180. A long profile name ellipsizes in the chip instead
+/// of starving the search box beside it.
+pub fn profile_chip_cap(right: i32, left: i32, s: f32) -> i32 {
+    (right - sc(24, s) - sc(160, s) - sc(10, s) - left).clamp(0, sc(180, s))
+}
+
+/// One Page Up / Page Down step in a scrolling text box:
+/// the notes viewport, less one line of overlap so the
+/// reader keeps their place — not half the window height,
+/// which overshot the dialog's notes box.
+pub fn page_step(view_h: i32, line_h: i32) -> i32 {
+    if view_h <= 0 || line_h <= 0 {
+        return line_h.max(0);
+    }
+    (view_h - line_h).max(line_h)
 }
 
 pub fn row_height(s: f32) -> i32 {
@@ -924,6 +1113,150 @@ mod tests {
         let mut t = String::new();
         delete_previous_word(&mut t);
         assert_eq!(t, "");
+    }
+
+    #[test]
+    fn clamped_views_never_overlap_or_paint_under_the_status_bar() {
+        // The clamped window: the work area caps the scaled
+        // minimum, so at 200% the window is 1024x600 physical
+        // and every fixed height doubles into half the room.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let (w, h) = if s == 2.0 {
+                (1024, 600)
+            } else {
+                ((MIN_W as f32 * s) as i32, (MIN_H as f32 * s) as i32)
+            };
+            // Latency (no toolbar): sequential flow, the
+            // Guard row starts after the tiles end, and the
+            // scroll range covers exactly the overflow.
+            let f = frame(w, h, s, false);
+            let inner_h = f.body.h - sc(PAD, s) * 2;
+            let (hero, tile, graph, guard, gap, total) = latency_flow(inner_h, s);
+            assert_eq!(total, hero + tile + graph + guard + gap * 3, "scale {s}");
+            assert!(graph >= sc(96, s), "scale {s}");
+            if total <= inner_h {
+                assert_eq!(total, inner_h, "graph fills a tall window, scale {s}");
+            }
+            // Usage (toolbar): fixed cards plus the list fit
+            // the inner height exactly, in every combination.
+            let f = frame(w, h, s, true);
+            let inner_h = f.body.h - sc(14, s);
+            for (budget, chart) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (b, c, head, gap, list) = usage_flow(inner_h, s, budget, chart);
+                let gaps = gap * (i32::from(b > 0) + i32::from(c > 0));
+                assert_eq!(
+                    b + c + head + gaps + list,
+                    inner_h,
+                    "scale {s} {budget} {chart}"
+                );
+                assert!(list >= 0 && head > 0, "scale {s}");
+                if b > 0 {
+                    assert!(b >= sc(46, s), "scale {s}");
+                }
+                if c > 0 {
+                    assert!(c >= sc(56, s), "scale {s}");
+                }
+            }
+            // Diagnostics: header, drift card, gap and a
+            // report slice fit the inner height.
+            let f = frame(w, h, s, false);
+            let inner_h = f.body.h - sc(14, s);
+            for len in [0usize, 1, 6, 20] {
+                let shown = diag_drift_shown(inner_h, s, len);
+                let rows = shown as i32 + i32::from(len > shown);
+                let used = sc(30, s) + sc(4, s) + drift_card_h(s, rows) + sc(10, s);
+                assert!(used <= inner_h, "scale {s} len {len}: {used} > {inner_h}");
+                assert!(shown <= len.min(6), "scale {s}");
+            }
+        }
+        // Exact clamped case, 200% in 1024x600: Latency
+        // scrolls (content 680 in a 348 inner), Usage hides
+        // the chart and compresses the budget to 48 logical,
+        // Diagnostics shows 2 drift lines plus "and N more".
+        let f = frame(1024, 600, 2.0, false);
+        assert_eq!(
+            latency_flow(f.body.h - 80, 2.0),
+            (224, 128, 192, 64, 24, 680)
+        );
+        let f = frame(1024, 600, 2.0, true);
+        assert_eq!(
+            usage_flow(f.body.h - 28, 2.0, true, true),
+            (96, 0, 60, 12, 128)
+        );
+        let f = frame(1024, 600, 2.0, false);
+        assert_eq!(diag_drift_shown(f.body.h - 28, 2.0, 20), 2);
+        assert_eq!(diag_drift_shown(f.body.h - 28, 2.0, 0), 0);
+        // A tall window is unchanged: desired heights, the
+        // chart stays, the list takes the rest.
+        assert_eq!(usage_flow(800, 1.0, true, true), (58, 86, 30, 10, 606));
+        assert_eq!(latency_flow(800, 1.0).5, 800);
+    }
+
+    #[test]
+    fn tabs_shrink_instead_of_running_into_the_menu() {
+        // Room to spare: label plus the full pad.
+        assert_eq!(tab_widths(&[40, 90], 300, 18), vec![58, 108]);
+        // Tight: the shared pad shrinks, labels intact.
+        assert_eq!(tab_widths(&[40, 90], 142, 18), vec![46, 96]);
+        // Labels alone too wide (200% on 1024px, measured
+        // labels past the room): proportional shrink, the
+        // sum is exactly the room, never past it.
+        let labels = [62, 172, 112, 158, 82, 176];
+        let widths = tab_widths(&labels, 696, 36);
+        assert_eq!(widths.iter().sum::<i32>(), 696);
+        for (w, l) in widths.iter().zip(labels.iter()) {
+            assert!(*w > 0 && *w < *l, "{widths:?}");
+        }
+        // No room at all stays empty, not negative.
+        assert_eq!(tab_widths(&labels, 0, 36), vec![0; 6]);
+        assert_eq!(tab_widths(&labels, -10, 36), vec![0; 6]);
+    }
+
+    #[test]
+    fn search_never_paints_over_the_focus_switch() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // Long profile chip at 200%/1024: the chip cap
+            // leaves the search its minimum, and the search
+            // width never exceeds the room left for it.
+            let right = sc(244, s);
+            let left = sc(20, s);
+            let cap = profile_chip_cap(right, left, s);
+            assert!(cap <= sc(180, s), "scale {s}");
+            let after_chip = left + cap + sc(10, s);
+            let avail = right - sc(24, s) - after_chip;
+            assert!(avail >= sc(160, s) || cap == 0, "scale {s}: avail {avail}");
+            assert!(search_width(avail, s) <= avail.max(0), "scale {s}");
+            // Starved room: shrink, never the old 160 floor.
+            assert_eq!(search_width(sc(40, s), s), sc(40, s));
+            assert_eq!(search_width(-5, s), 0);
+            assert_eq!(search_width(sc(900, s), s), sc(300, s));
+        }
+    }
+
+    #[test]
+    fn page_step_is_the_notes_viewport_not_the_window() {
+        // Viewport 300, line 48: one page keeps a line of
+        // overlap; a tiny viewport still steps one line.
+        assert_eq!(page_step(300, 48), 252);
+        assert_eq!(page_step(60, 48), 48);
+        assert_eq!(page_step(0, 48), 48);
+    }
+
+    #[test]
+    fn apps_name_survives_the_clamped_window() {
+        // 200% on 1024px: the compact fallback keeps the
+        // name readable (was 80 physical px, 40 logical)
+        // and every column ordered, rates unshrunk.
+        let body = frame(1024, 600, 2.0, true).body;
+        let c = apps_cols(body, 2.0, true);
+        assert_ordered(&c, body);
+        assert!(c.name.w >= sc(100, 2.0), "name {}px", c.name.w);
+        assert_eq!(c.down.w, sc(70, 2.0));
+        assert_eq!(c.boost.w, sc(46, 2.0));
+        // Normal sizes keep the full buttons.
+        let c = apps_cols(frame(1400, 600, 1.0, true).body, 1.0, true);
+        assert_eq!(c.boost.w, 58);
+        assert_eq!(c.more.w, 30);
     }
 
     #[test]

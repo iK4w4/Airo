@@ -131,7 +131,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             ui.push(rr.intersect(view), Act::None);
         } else {
             chrome::draw_switch(p, ui, sr, on, hov);
-            ui.push(rr.intersect(view), Act::Tweak(id));
+            // The whole card toggles; the ring hugs the
+            // switch, not the card over its title and hint.
+            ui.push_ring(rr.intersect(view), Act::Tweak(id), sr);
         }
     }
     ui.clip = None;

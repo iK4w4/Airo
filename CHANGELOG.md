@@ -1,5 +1,42 @@
 # Changelog
 
+## What's different since 0.4.0
+
+### Added
+
+- **Auto-update**: Airo checks GitHub for a newer release at most once every 6 hours (⋯ menu toggle, on by default), shows the release notes before anything downloads, and installs only on your click after the download matches its SHA-256 checksum — settings, rules and Block filters carry over, Game Boost stays off after the update, and a copy that cannot start rolls back to the previous exe.
+- **Waiting update is remembered**: a found update is saved, so the banner returns next time Airo opens without checking again, and the banner now shows a › open affordance beside its ✕.
+
+### Changed
+
+- **Update checks stay fresh**: a waiting update is checked again every 6 hours and by hand from the ⋯ menu, so a newer release or a replaced download replaces the stale offer instead of it sitting there.
+- **Later means later**: putting an update off — Later button or the banner's ✕ — reminds you next time Airo opens, even with automatic checks off; never offering a version again is only the dialog's explicit Dismiss.
+- **New connections are named faster**: traffic on a fresh port is attributed within about 200 ms instead of waiting out the 2-second socket scan, so short-lived connections no longer slip past a Limit.
+- **Limit debt survives toggling**: turning a Limit off and back on resumes its pacer and small-packet lane debt instead of granting a fresh burst.
+- **Boost marking is outbound only**: inbound packets are no longer stamped with the priority mark they cannot use.
+- **Short windows stop overlapping**: Latency scrolls in order, Usage and Diagnostics cards compress and the chart yields, header tabs and toolbar search shrink instead of painting over the menu or the Focus switch, and the Apps name column keeps readable width at 200% on a small window.
+- **Focus ring hugs the exact control**: the switch, app name, banner chevron and tab label — never the whole row, card, banner or tab, and never over text.
+- **Update notes page by their own box**: Page Up and Page Down move one notes page with a line of overlap instead of jumping half the window.
+- **Docs caught up**: README and SECURITY.md describe the update files, download hosts, checksum rule, exe swap and rollback exactly as built, the ⋯ menu list is complete, and the download-size badge matches the real exe.
+
+### Fixed
+
+- **Update install works on a fresh folder**: installing no longer fails because the staging folder was swept away before the download could start, and folder writability is proven before anything downloads.
+- **Later no longer sticks forever**: installing, dismissing or closing a finished offer clears the reminder, so Airo stops checking on every launch.
+- **A broken update rolls back instead of looping**: failed starts are counted reliably even when the update record cannot be written, the lock cannot be stolen from a live install, a staged exe left by a crash is recognised as Airo's own, and a copy only counts as healthy after its window paints and measurements advance for two seconds — minimizing it right away no longer burns an attempt.
+- **Update dialog stays readable at large text sizes**: the error and at least two lines of release notes stay visible in a clamped window, the progress label is never clipped, text is measured at the width it is drawn, and the notes scrollbar thumb and drag behave in a short box.
+- **Checksum and prerelease verdicts are judged in order**: a dismissed, blocked or older release no longer reports a checksum error, two checksum lines no longer refuse a download the release digest proves, and a dismissed prerelease no longer hides an older installable one.
+- **Cancel means cancel**: cancelling a check or download cannot be undone by the next flow starting, an oversize update record is kept aside instead of stranding updates, and a failed copy leaves no partial exe behind.
+- **A fault can no longer blackhole the machine**: if the traffic engine faults outside its packet loop, the capture closes fail-open instead of staying open and diverting traffic into a dead queue on restart.
+- **Tiny first fragments obey the rules**: a datagram split so its first piece is too small to name ports is still attributed, limited or blocked as a whole instead of riding past the engine.
+- **Block lands immediately everywhere**: manual Block, applying a profile and removing all rules reach the running engine at once instead of on the next sampler tick, and a port two apps share can no longer take another app's rule through a flow claim.
+- **Attribution survives pressure**: the flow-claim table evicts its oldest half instead of wiping every claim and shared-port warning at once, and overflow hand-back no longer clones whole tables in the reader.
+- **Fail-open timing is exact**: the watchdog fires before the driver drops queued packets, reader successes no longer mask a broken send path from the breaker, and Windows session end stops the engine and hands held packets back alongside the tweak restore.
+- **Firewall housekeeping is clean**: the filter sweep no longer leaks its list buffer, stale-filter repair has no unblocked window, and removing all rules also removes the empty filter group it leaves behind.
+- **Measurement survives its own faults**: a panic in the traffic or name-lookup consumer restarts it instead of leaving measurement dead until relaunch.
+- **Focus tips told the wrong story**: Boosted apps are protected first; the app in front is protected only when nothing is Boosted.
+- **Update badge dot sat on the menu corner**: it is inset inside the button now.
+
 ## What's different since 0.3.2
 
 ### Added
