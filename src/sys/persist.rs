@@ -457,8 +457,12 @@ pub fn append_plain(path: &Path, data: &[u8]) -> Result<(), String> {
 pub(crate) fn sync_dir(dir: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Write access, like the updater's sync: FlushFileBuffers
+    // on a read-only directory handle fails access-denied
+    // every time, so the old read open synced nothing and
+    // the swallowed error hid it completely.
     if let Ok(f) = fs::OpenOptions::new()
-        .read(true)
+        .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)
     {

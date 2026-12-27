@@ -24,7 +24,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::*;
 
 use super::wide;
-use crate::core::config::{descriptor_owner_and_label, instance_object_trusted};
+use crate::core::config::{
+    descriptor_owner_and_label, instance_object_trusted, instance_wait_step, InstanceWait,
+};
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 /// READ_CONTROL: reading an object's security descriptor
@@ -71,6 +73,10 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(300
 pub enum AcquireError {
     /// A verified Airo is already running; it was signalled.
     AlreadyRunning,
+    /// A duplicate waiter proved another copy won the
+    /// takeover and signalled it to show: exit quietly,
+    /// no error box — Airo is running.
+    ShownExisting,
     /// The name is held by something that is not elevated
     /// Airo, or could not be created at all. The caller
     /// fails loudly with this message.
@@ -165,17 +171,49 @@ pub fn acquire() -> Result<Instance, AcquireError> {
     acquire_inner(true)
 }
 
-/// The freshly updated copy: wait for the old copy to free
-/// the lock, with a bound, and never signal it — signalling
-/// would show the old window and exit, the "already open"
-/// dead end an update must never land in. `AlreadyRunning`
-/// after the bound means another Airo really is running.
-pub fn acquire_wait(timeout: std::time::Duration) -> Result<Instance, AcquireError> {
+/// Wait for the running copy to free the lock, with a
+/// bound, and never signal a copy that is merely running —
+/// signalling the old window and exiting is the "already
+/// open" dead end an update must never land in. But a
+/// waiter that saw shutdown, then sees an instance that is
+/// not shutting down, is looking at the winner of a
+/// duplicate takeover: signal it to show and exit quietly
+/// (ShownExisting) instead of waiting out the bound and
+/// erroring falsely. `shutting_seen` seeds that proof for
+/// a caller that already observed shutdown before waiting.
+/// `AlreadyRunning` after the bound means another Airo
+/// really is running and never shut down.
+pub fn acquire_wait(
+    timeout: std::time::Duration,
+    mut shutting_seen: bool,
+) -> Result<Instance, AcquireError> {
     let start = std::time::Instant::now();
     loop {
         match acquire_inner(false) {
-            Err(AcquireError::AlreadyRunning) if start.elapsed() < timeout => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            Err(AcquireError::AlreadyRunning) => {
+                let shutting = shutting_down();
+                shutting_seen |= shutting;
+                match instance_wait_step(shutting, shutting_seen, start.elapsed() < timeout) {
+                    InstanceWait::KeepWaiting => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    InstanceWait::SignalWinnerAndExit => {
+                        // Answered: the winner shows, this
+                        // launch exits quietly. Not answered
+                        // (the winner itself began shutting
+                        // down): keep waiting for the lock
+                        // inside the same bound.
+                        if signal_existing() {
+                            return Err(AcquireError::ShownExisting);
+                        }
+                        shutting_seen = true;
+                        if start.elapsed() >= timeout {
+                            return Err(AcquireError::AlreadyRunning);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    InstanceWait::GiveUp => return Err(AcquireError::AlreadyRunning),
+                }
             }
             other => return other,
         }

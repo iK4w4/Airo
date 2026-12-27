@@ -59,6 +59,16 @@ struct Ctx {
     h: i32,
     tracking_leave: bool,
     taskbar_created: u32,
+    /// Hidden to the tray by hide(), cleared by show(). A
+    /// WM_CLOSE that arrives while already hidden must quit
+    /// for real, never re-hide into a tray the user may
+    /// have no way back from.
+    hidden_to_tray: bool,
+    /// Last WM_SIZE state (SIZE_RESTORED/MINIMIZED/
+    /// MAXIMIZED): restoring from minimized/maximized is
+    /// when a stale off-screen normal rect surfaces, so
+    /// that transition re-checks the window is on-screen.
+    last_size_state: u32,
     /// Snapshot sequence of the last paint.
     painted_seq: u64,
     /// The diagnostics report, rebuilt when the snapshot changes.
@@ -90,6 +100,8 @@ impl Ctx {
             h: 0,
             tracking_leave: false,
             taskbar_created,
+            hidden_to_tray: false,
+            last_size_state: SIZE_RESTORED,
             painted_seq: u64::MAX,
             report: Report::default(),
         }
@@ -139,29 +151,51 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
         RegisterClassExW(&wc);
         let app_ptr = Box::into_raw(Box::new(app.clone()));
         // Open at the logical size times the real scale (screen
-        // DPI x saved zoom), never larger than the work area.
+        // DPI x saved zoom), never larger than the work area,
+        // centred in the primary work area at an explicit
+        // position. CW_USEDEFAULT discarded the origin: the
+        // size was clamped but Windows chose where, and after
+        // an in-app update that left a live process with its
+        // window off-screen and unclosable.
         let zoom = crate::sys::lock(&app.state).settings.zoom as f32 / 100.0;
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
         let scale0 = if dpi > 0.0 { dpi * zoom } else { zoom };
-        let (ww, wh) = work_area();
-        let win_w = ((1040.0 * scale0) as i32).min(ww);
-        let win_h = ((680.0 * scale0) as i32).min(wh);
+        let work = primary_work_rect();
+        let placed =
+            layout::centered_window_rect((1040.0 * scale0) as i32, (680.0 * scale0) as i32, work);
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
             wide("Airo").as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            win_w,
-            win_h,
+            placed.x,
+            placed.y,
+            placed.w,
+            placed.h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
             app_ptr as *const _,
         );
         if hwnd.is_null() {
+            // Never silent: a windowless process with no word
+            // is the stranded state every rescue above exists
+            // to prevent. Log it and say it in the foreground;
+            // main's shutdown then restores and exits cleanly.
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            app.store
+                .log_line(&format!("window creation failed (error {err})"));
             drop(Box::from_raw(app_ptr));
+            let text = wide(
+                "Airo could not create its window, so it will close. Your settings and rules are saved; open Airo again to continue.",
+            );
+            let caption = wide("Airo");
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+            );
             return std::ptr::null_mut();
         }
         // Dark title bar and rounded corners where supported.
@@ -179,26 +213,47 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
             4,
         );
         app.hwnd.store(hwnd as usize, Ordering::Relaxed);
-        tray::add(hwnd);
+        app.store.log_line(&format!(
+            "window placed at ({}, {}) {}x{} in work area ({}, {}) {}x{}",
+            placed.x, placed.y, placed.w, placed.h, work.x, work.y, work.w, work.h
+        ));
+        // Show (and paint) before the tray icon: a tray add
+        // that stalls or fails must never be what stands
+        // between a started process and a visible window.
         ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, TIMER_TICK, 500, None);
+        ensure_on_screen(hwnd, Some(&app));
         UpdateWindow(hwnd);
+        tray::add(hwnd);
+        SetTimer(hwnd, TIMER_TICK, 500, None);
 
         // Second-launch show requests arrive on this event.
         let show_handle = instance.handle() as usize;
         let hwnd_usize = hwnd as usize;
+        let show_app = app.clone();
         std::thread::spawn(move || loop {
             // A bounded wait so the thread can notice the window
             // is gone: a second launch after quit used to post to
-            // a destroyed handle forever.
+            // a destroyed handle forever. The quit flags are
+            // checked again after IsWindow, immediately before
+            // the post: every destroy path sets window_gone
+            // first, so a handle destroyed (and possibly reused
+            // by a stranger window) between the check and the
+            // post is never posted to.
             let r = windows_sys::Win32::System::Threading::WaitForSingleObject(
                 show_handle as *mut _,
                 500,
             );
+            if show_app.window_gone.load(Ordering::Relaxed) || show_app.stop.load(Ordering::Relaxed)
+            {
+                break;
+            }
             if r != 0 {
                 continue;
             }
-            if IsWindow(hwnd_usize as *mut _) == 0 {
+            if IsWindow(hwnd_usize as *mut _) == 0
+                || show_app.window_gone.load(Ordering::Relaxed)
+                || show_app.stop.load(Ordering::Relaxed)
+            {
                 break;
             }
             PostMessageW(hwnd_usize as *mut _, WM_SHOWAPP, 0, 0);
@@ -213,11 +268,217 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
     }
 }
 
-fn work_area() -> (i32, i32) {
+/// The primary monitor's work area, origin included: a
+/// taskbar on the top or left offsets it, and placement
+/// that ignores the offset parks the title bar under it.
+fn primary_work_rect() -> Rect {
     unsafe {
         let mut wa: RECT = std::mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
-        ((wa.right - wa.left).max(320), (wa.bottom - wa.top).max(240))
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0) == 0
+            || wa.right <= wa.left
+            || wa.bottom <= wa.top
+        {
+            return Rect::new(0, 0, 1024, 768);
+        }
+        Rect::new(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top)
+    }
+}
+
+/// The work area of the monitor the window is actually on
+/// (nearest when it straddles), for the min-track and zoom
+/// clamps: clamping against the primary alone shrank the
+/// window to a smaller primary while it sat on a larger
+/// side monitor, and let it outgrow a smaller one.
+fn work_area_for(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            if let Some((work, _)) = monitor_work(hmon) {
+                return (work.w.max(320), work.h.max(240));
+            }
+        }
+    }
+    let wa = primary_work_rect();
+    (wa.w.max(320), wa.h.max(240))
+}
+
+fn rect_of(rc: RECT) -> Rect {
+    Rect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn rect_win(r: Rect) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+
+/// The window's rect: the placement's normal rect while
+/// minimized (GetWindowRect then reports the minimized
+/// parking spot near -32000, not where it will restore).
+fn window_rect(hwnd: HWND) -> Option<Rect> {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                return Some(rect_of(wp.rcNormalPosition));
+            }
+            return None;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) != 0 {
+            Some(rect_of(rc))
+        } else {
+            None
+        }
+    }
+}
+
+/// One monitor's work area and whether it is the primary.
+fn monitor_work(hmon: HMONITOR) -> Option<(Rect, bool)> {
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        // MONITORINFOF_PRIMARY.
+        Some((rect_of(mi.rcWork), mi.dwFlags & 1 != 0))
+    }
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    data: LPARAM,
+) -> i32 {
+    unsafe {
+        let list = &mut *(data as *mut Vec<(usize, Rect, bool)>);
+        if let Some((work, primary)) = monitor_work(hmon) {
+            list.push((hmon as usize, work, primary));
+        }
+        1
+    }
+}
+
+/// Every monitor's work area, the one nearest `win` first
+/// and the primary next, so the pure clamp's ties land on
+/// the nearest/primary screen. Falls back to the nearest
+/// monitor alone, then the primary work area, when
+/// enumeration comes back empty.
+fn work_rects_for(win: Rect) -> Vec<Rect> {
+    unsafe {
+        let rc = rect_win(win);
+        let nearest = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut monitors: Vec<(usize, Rect, bool)> = Vec::new();
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_monitor_proc),
+            &mut monitors as *mut _ as LPARAM,
+        );
+        if monitors.is_empty() {
+            if !nearest.is_null() {
+                if let Some((work, _)) = monitor_work(nearest) {
+                    return vec![work];
+                }
+            }
+            return vec![primary_work_rect()];
+        }
+        let rank = |(hmon, _, primary): &(usize, Rect, bool)| {
+            if *hmon == nearest as usize {
+                0
+            } else if *primary {
+                1
+            } else {
+                2
+            }
+        };
+        monitors.sort_by_key(rank);
+        monitors.into_iter().map(|(_, work, _)| work).collect()
+    }
+}
+
+/// Whether the title strip is grabbable on some screen
+/// (the pure core's criterion). An unreadable rect counts
+/// as off-screen: rescue (show and clamp) beats hiding a
+/// window nobody can find.
+fn window_on_screen(hwnd: HWND) -> bool {
+    match window_rect(hwnd) {
+        // A maximized window overhangs its work area by the
+        // frame border: judged by the normal strip rule it
+        // always read off-screen, so a tray click "rescued"
+        // (un-maximized) it instead of hiding it.
+        Some(win) if unsafe { IsZoomed(hwnd) } != 0 => {
+            layout::maximized_on_screen(win, &work_rects_for(win))
+        }
+        Some(win) => layout::title_strip_visible(win, &work_rects_for(win)),
+        None => false,
+    }
+}
+
+/// Pull the window back on-screen when it is not: partial
+/// clamps inside, oversized shrinks, fully off centres on
+/// the nearest monitor (layout::clamp_window_rect decides;
+/// this only reads geometry and applies the verdict).
+/// Minimized windows are left alone — show() restores
+/// first, then calls this, so the restored rect is what
+/// gets clamped. Maximized windows are left alone while
+/// their title strip is visible (the maximized rect
+/// overhangs the work area by its frame borders on
+/// purpose); a maximized window with no visible title
+/// strip is restored and clamped like any other.
+fn ensure_on_screen(hwnd: HWND, app: Option<&App>) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        // A hidden window is never shown by a rescue: the
+        // maximized branch below restores, and SW_RESTORE on
+        // a tray-hidden window surfaces it unprompted (a
+        // display change while hidden did exactly that).
+        // show() unhides first and calls this after, so the
+        // clamp is only deferred to the moment it is wanted.
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        let Some(mut win) = window_rect(hwnd) else {
+            return;
+        };
+        let mut works = work_rects_for(win);
+        if IsZoomed(hwnd) != 0 {
+            if layout::maximized_on_screen(win, &works) {
+                return;
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            let Some(restored) = window_rect(hwnd) else {
+                return;
+            };
+            win = restored;
+            works = work_rects_for(win);
+        }
+        let fixed = layout::clamp_window_rect(win, &works);
+        if fixed != win {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                fixed.x,
+                fixed.y,
+                fixed.w,
+                fixed.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Some(app) = app {
+                app.store.log_line(&format!(
+                    "window rescued on-screen: ({}, {}) {}x{} -> ({}, {}) {}x{}",
+                    win.x, win.y, win.w, win.h, fixed.x, fixed.y, fixed.w, fixed.h
+                ));
+            }
+        }
     }
 }
 
@@ -347,16 +608,26 @@ unsafe extern "system" fn wndproc_inner(
             }
             WM_ERASEBKGND => 1,
             WM_SIZE => {
-                // Minimized paints nothing: the healthy proof
-                // for a just-updated copy must not wait on
-                // frames a minimized window never draws (three
-                // minimize-and-quit cycles would roll back a
-                // healthy copy). Restored/maximized counts as
-                // visible again only if actually shown.
+                // Restored/maximized counts as visible again
+                // only if actually shown; minimized never does.
                 if wparam as u32 == SIZE_MINIMIZED {
                     ctx.app.visible.store(false, Ordering::Relaxed);
                 } else if IsWindowVisible(hwnd) != 0 {
                     ctx.app.visible.store(true, Ordering::Relaxed);
+                }
+                // Restoring from minimized/maximized (taskbar
+                // click, restore button) surfaces the normal
+                // rect, which may point at a monitor that is
+                // gone: rescue it now. Plain resizes keep the
+                // state, so dragging an edge off-screen is
+                // never fought. State updates before the
+                // rescue, whose SetWindowPos re-enters here.
+                let prev_size_state = ctx.last_size_state;
+                ctx.last_size_state = wparam as u32;
+                if wparam as u32 == SIZE_RESTORED
+                    && matches!(prev_size_state, SIZE_MINIMIZED | SIZE_MAXIMIZED)
+                {
+                    ensure_on_screen(hwnd, Some(&ctx.app));
                 }
                 let (w, h) = xy(lparam);
                 let hdc = GetDC(hwnd);
@@ -380,7 +651,7 @@ unsafe extern "system" fn wndproc_inner(
                 // exceed the monitor and the window could not fit.
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 let s = ctx.ui.scale;
-                let (ww, wh) = work_area();
+                let (ww, wh) = work_area_for(hwnd);
                 mmi.ptMinTrackSize.x = ((layout::MIN_W as f32 * s) as i32).min(ww);
                 mmi.ptMinTrackSize.y = ((layout::MIN_H as f32 * s) as i32).min(wh);
                 0
@@ -400,6 +671,18 @@ unsafe extern "system" fn wndproc_inner(
                     rc.bottom - rc.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                // The suggested rect is scaled for the new
+                // DPI, not promised on-screen: on a smaller
+                // monitor it can overflow past the edge.
+                ensure_on_screen(hwnd, Some(&ctx.app));
+                0
+            }
+            WM_DISPLAYCHANGE => {
+                // A monitor went away or the resolution
+                // changed: the window may now sit where no
+                // screen is. Rescue it (hidden windows too —
+                // the next show then lands on-screen).
+                ensure_on_screen(hwnd, Some(&ctx.app));
                 0
             }
             WM_TIMER => {
@@ -701,16 +984,30 @@ unsafe extern "system" fn wndproc_inner(
                     // close timed out and aborted) is ignored,
                     // so the window never vanishes later.
                     if wparam as u64 == ctx.app.install_close_gen.load(Ordering::Relaxed) {
+                        ctx.app.window_closed_cleanly.store(true, Ordering::Relaxed);
                         ctx.app.window_gone.store(true, Ordering::Relaxed);
                         DestroyWindow(hwnd);
                     }
                     return 0;
                 }
                 let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
-                if tray_on && !ctx.app.stop.load(Ordering::Relaxed) {
+                // Close hides to the tray only when there is
+                // a tray to come back from and the window is
+                // not already hidden there. Already hidden,
+                // or no icon in the tray: this close quits
+                // for real — re-hiding would strand a live
+                // process with no window and no way back,
+                // which is how an updated copy ended up
+                // killed and rolled back.
+                if tray_on
+                    && !ctx.app.stop.load(Ordering::Relaxed)
+                    && !ctx.hidden_to_tray
+                    && tray::is_added()
+                {
                     hide(ctx, hwnd);
                 } else {
                     ctx.app.cancel_update_for_quit();
+                    ctx.app.window_closed_cleanly.store(true, Ordering::Relaxed);
                     ctx.app.window_gone.store(true, Ordering::Relaxed);
                     DestroyWindow(hwnd);
                 }
@@ -719,7 +1016,14 @@ unsafe extern "system" fn wndproc_inner(
             tray::WM_TRAY => {
                 match tray::on_message(lparam) {
                     tray::TrayEvent::Toggle => {
-                        if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                        // Hide only a window the user can see:
+                        // visible but off-screen must show
+                        // (and clamp back), never hide further
+                        // into the void.
+                        if IsWindowVisible(hwnd) != 0
+                            && IsIconic(hwnd) == 0
+                            && window_on_screen(hwnd)
+                        {
                             hide(ctx, hwnd);
                         } else {
                             show(ctx, hwnd);
@@ -1203,7 +1507,7 @@ fn apply_zoom(ctx: &mut Ctx, hwnd: HWND, zoom: f32) {
         if IsZoomed(hwnd) == 0 {
             let mut rc: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut rc) != 0 {
-                let (ww, wh) = work_area();
+                let (ww, wh) = work_area_for(hwnd);
                 let nw = (((rc.right - rc.left) as f32 * ratio) as i32).clamp(320, ww);
                 let nh = (((rc.bottom - rc.top) as f32 * ratio) as i32).clamp(240, wh);
                 SetWindowPos(
@@ -1218,32 +1522,18 @@ fn apply_zoom(ctx: &mut Ctx, hwnd: HWND, zoom: f32) {
             }
         }
     }
+    // Growth keeps the top-left corner, so zooming near the
+    // right or bottom edge pushes the close button off:
+    // clamp the grown window back inside its work area.
+    ensure_on_screen(hwnd, Some(&ctx.app));
     invalidate(hwnd);
-}
-
-/// tray::add's result, whichever signature the tray batch
-/// lands: bool is the real success signal; the old ()
-/// cannot report failure, so it reads as success until
-/// then. Either way this file compiles.
-trait TrayAdded {
-    fn tray_added(self) -> bool;
-}
-impl TrayAdded for bool {
-    fn tray_added(self) -> bool {
-        self
-    }
-}
-impl TrayAdded for () {
-    fn tray_added(self) -> bool {
-        true
-    }
 }
 
 fn hide(ctx: &mut Ctx, hwnd: HWND) {
     // Retry the tray icon before vanishing: hiding with no
     // icon strands the app — no window, no tray, only a
     // second launch brings it back. No icon, no hide.
-    if !tray::add(hwnd).tray_added() {
+    if !tray::add(hwnd) {
         *crate::sys::lock(&ctx.app.notice) =
             Some("The tray icon could not be added, so Airo stays open instead of hiding.".into());
         invalidate(hwnd);
@@ -1253,6 +1543,7 @@ fn hide(ctx: &mut Ctx, hwnd: HWND) {
         ShowWindow(hwnd, SW_HIDE);
         KillTimer(hwnd, TIMER_TICK);
     }
+    ctx.hidden_to_tray = true;
     ctx.ui.mouse = None;
     ctx.ui.hover = None;
     ctx.ui.drag_scroll = None;
@@ -1260,13 +1551,28 @@ fn hide(ctx: &mut Ctx, hwnd: HWND) {
 }
 
 fn show(ctx: &mut Ctx, hwnd: HWND) {
+    ctx.hidden_to_tray = false;
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         } else {
             ShowWindow(hwnd, SW_SHOW);
         }
+        // Unconditionally: however the window got off-screen
+        // (display change while hidden, a stale restored
+        // rect, an update relaunch), showing it means
+        // showing it where the user can see and close it.
+        ensure_on_screen(hwnd, Some(&ctx.app));
+        // Foreground, with one retry: a second launch or a
+        // tray click that only flashes the taskbar button
+        // reads as "nothing happened" — the same stranded
+        // feeling as an off-screen window.
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
         SetTimer(hwnd, TIMER_TICK, 500, None);
     }
     ctx.app.visible.store(true, Ordering::Relaxed);
@@ -1641,9 +1947,6 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
         ctx.painted_seq = snap.seq;
         drop(icons);
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, ctx.mem, 0, 0, SRCCOPY);
-        // Proof the window really painted, for the update
-        // confirm-healthy gate.
-        ctx.app.painted_seq.fetch_add(1, Ordering::Relaxed);
         EndPaint(hwnd, &ps);
     }
     // Regions moved (rows reorder, values change width): refresh
@@ -2794,6 +3097,7 @@ fn conn_menu(ctx: &mut Ctx, hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
 /// frees this Ctx, and the handler that called us still holds it.
 fn quit(ctx: &mut Ctx, hwnd: HWND) {
     ctx.app.cancel_update_for_quit();
+    ctx.app.window_closed_cleanly.store(true, Ordering::Relaxed);
     ctx.app.stop.store(true, Ordering::Relaxed);
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }

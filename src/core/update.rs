@@ -158,9 +158,13 @@ pub fn update_offered(release: &Release, current: &str) -> bool {
     true
 }
 
-/// A version rolled back from is never offered again, by an
-/// automatic check or a manual one: it already proved it
-/// cannot start on this machine.
+/// A version rolled back from is never offered again by an
+/// automatic check: it already proved it cannot start on
+/// this machine. A manual check (or the Install click on an
+/// offer a manual check showed) explicitly overrides the
+/// block — the user asked for that version by name, and a
+/// kill that burned the attempts must not lock the version
+/// out forever. Dismissal is never overridden.
 pub fn offer_blocked(release: &Release, blocked_version: &str) -> bool {
     versions_equal(&release.version, blocked_version)
 }
@@ -183,11 +187,29 @@ pub enum CheckVerdict {
     NotOffered(String),
 }
 
+#[cfg(test)]
 pub fn check_verdict(
     release: &Release,
     current: &str,
     blocked_version: &str,
     dismissed_version: &str,
+) -> CheckVerdict {
+    check_verdict_kind(release, current, blocked_version, dismissed_version, false)
+}
+
+/// `check_verdict` with the manual override: a manual check
+/// (`manual` true) offers a rolled-back version again, with
+/// the offer shown like any other, so the user can retry it
+/// deliberately. Automatic checks, the waiting-offer restore
+/// for an automatic offer, and every other caller pass
+/// false and keep the block. Dismissed, draft, prerelease
+/// and downgrade verdicts are unchanged either way.
+pub fn check_verdict_kind(
+    release: &Release,
+    current: &str,
+    blocked_version: &str,
+    dismissed_version: &str,
+    manual: bool,
 ) -> CheckVerdict {
     let v = &release.version;
     match version_cmp(v, current) {
@@ -218,9 +240,9 @@ pub fn check_verdict(
             "Version {v} is a prerelease. This copy ({current}) is a stable release, so prereleases are not offered to it."
         ));
     }
-    if offer_blocked(release, blocked_version) {
+    if !manual && offer_blocked(release, blocked_version) {
         return CheckVerdict::NotOffered(format!(
-            "Version {v} was rolled back on this PC because it could not start, so it will not be offered again."
+            "Version {v} was rolled back on this PC because it could not start, so it will not be offered again automatically. Check for updates manually to retry it."
         ));
     }
     if offer_dismissed(release, dismissed_version) {
@@ -236,13 +258,28 @@ pub fn check_verdict(
 /// dismissed one — checked again at install time, not only
 /// when first offered, so Install is unreachable for a
 /// dismissed version however the dialog got there.
+#[cfg(test)]
 pub fn install_guard(
     release: &Release,
     current: &str,
     blocked_version: &str,
     dismissed_version: &str,
 ) -> Result<(), String> {
-    match check_verdict(release, current, blocked_version, dismissed_version) {
+    install_guard_kind(release, current, blocked_version, dismissed_version, false)
+}
+
+/// `install_guard` for the Install click itself: the click
+/// is the manual override, so a rolled-back version the user
+/// deliberately chose installs. Everything else the guard
+/// refuses stays refused.
+pub fn install_guard_kind(
+    release: &Release,
+    current: &str,
+    blocked_version: &str,
+    dismissed_version: &str,
+    manual: bool,
+) -> Result<(), String> {
+    match check_verdict_kind(release, current, blocked_version, dismissed_version, manual) {
         CheckVerdict::Offer => Ok(()),
         CheckVerdict::NotOffered(message) => Err(format!("{message} Nothing was installed.")),
     }
@@ -1014,11 +1051,27 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
 /// names one. Publish order never decides: the highest
 /// version wins, so a hotfix published after a higher release
 /// cannot hide it.
+#[cfg(test)]
 pub fn parse_release_list_json(
     text: &str,
     current: &str,
     blocked_version: &str,
     dismissed_version: &str,
+) -> Result<Release, String> {
+    parse_release_list_json_kind(text, current, blocked_version, dismissed_version, false)
+}
+
+/// The list form for a manual check: a rolled-back version
+/// counts as offerable (the manual override), so the manual
+/// check shows its offer instead of skipping to an older
+/// release or answering "rolled back". A dismissed version
+/// is still skipped exactly as in the automatic form.
+pub fn parse_release_list_json_kind(
+    text: &str,
+    current: &str,
+    blocked_version: &str,
+    dismissed_version: &str,
+    manual: bool,
 ) -> Result<Release, String> {
     let v = JsonParser::parse(text).ok_or("release data unreadable")?;
     let list = v.as_arr().ok_or("release data unreadable")?;
@@ -1053,7 +1106,7 @@ pub fn parse_release_list_json(
             })
         };
         if update_offered(&release, current)
-            && !offer_blocked(&release, blocked_version)
+            && (manual || !offer_blocked(&release, blocked_version))
             && !offer_dismissed(&release, dismissed_version)
             && newer_than(&best_offered)
         {
@@ -1636,25 +1689,77 @@ pub fn verify_download_parts(
     Ok(())
 }
 
-/// Healthy-start proof for a swapped-in copy: the sampler
-/// advanced across a real interval of painted frames. One
-/// paint and one tick prove almost nothing (a copy that
-/// paints once and wedges, or is quit at once, must keep
-/// counting attempts), so proof needs at least two seconds
-/// between the first observation and this one, the sampler
-/// sequence higher than at the first, and the painted-frame
-/// count higher too while the window is visible. Hidden to
-/// the tray it cannot paint, so the advancing sampler alone
-/// carries it there.
-pub fn healthy_proof_met(
-    first_painted: u64,
-    first_seq: u64,
-    painted: u64,
-    seq: u64,
-    elapsed_ms: u64,
-    visible: bool,
+/// Healthy-start proof for a swapped-in copy: liveness,
+/// nothing more. The caller has already seen the window
+/// exist; proof is the sampler sequence advancing across
+/// at least two seconds from the first observation. One
+/// tick proves almost nothing (a copy quit at once must
+/// keep counting attempts), so the interval is real — but
+/// painted frames are not required and visibility is
+/// irrelevant: a copy hidden to the tray, minimized, or
+/// wedged in paint before its first frame is still a
+/// working copy, and demanding paint rolled exactly those
+/// back. A paint wedge is a window bug to rescue, not a
+/// bad update to revert.
+pub fn healthy_proof_met(first_seq: u64, seq: u64, elapsed_ms: u64) -> bool {
+    elapsed_ms >= 2_000 && seq > first_seq
+}
+
+/// Whether the window side of the healthy proof holds. A
+/// nonzero handle alone proved nothing: a copy whose window
+/// died (handler panic, destroy) kept its stale handle and
+/// its advancing sampler, and confirmed itself healthy
+/// windowless. The window must be a live window now — or
+/// have closed cleanly (user quit, install close) after the
+/// baseline was taken while it lived, which is the shutdown
+/// confirm a quick clean quit earns. A window gone any
+/// other way never confirms.
+pub fn healthy_window_ok(
+    hwnd_nonzero: bool,
+    is_window: bool,
+    window_gone: bool,
+    closed_cleanly: bool,
 ) -> bool {
-    elapsed_ms >= 2_000 && seq > first_seq && painted > 0 && (!visible || painted > first_painted)
+    hwnd_nonzero && ((is_window && !window_gone) || (window_gone && closed_cleanly))
+}
+
+/// What the update-lock heartbeat does after one refresh
+/// attempt. Only proven loss stops it: the token at the
+/// lock path is another holder's. Every other failure —
+/// sharing refusal, a transient write or sync error, the
+/// file momentarily missing mid-break — retries, because a
+/// heartbeat that died on one transient failure let the
+/// stale-break take a live holder's lock three minutes
+/// later, mid-install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockTouch {
+    Refreshed,
+    Lost,
+    Transient,
+}
+
+pub fn lock_heartbeat_continues(touch: LockTouch) -> bool {
+    touch != LockTouch::Lost
+}
+
+/// Whether a stale lock may be broken through the open
+/// handle in hand: the file the handle names still carries
+/// the judged token, and it is still stale (or its holder
+/// still dead) judged from that same handle. A fresh lock
+/// recreated at the path, or a holder that heartbeated
+/// after the snapshot, fails this and is left exactly as
+/// found — breaking by rename-aside-and-put-back could
+/// strand that fresh lock at the aside name when another
+/// lock landed at the path in the gap.
+pub fn stale_break_allowed(
+    judged_token: &str,
+    handle_token: Option<&str>,
+    now_secs: u64,
+    handle_mtime_secs: Option<u64>,
+    holder_dead: bool,
+) -> bool {
+    handle_token == Some(judged_token)
+        && (holder_dead || update_lock_stale(now_secs, handle_mtime_secs, judged_token))
 }
 
 // --- Progress math ---
@@ -2049,6 +2154,30 @@ pub fn recovery_action(
             RecoveryAction::None
         };
     }
+    // Rollback gap in `swapping` dress: begin_rollback
+    // records the journal swapping with the failed version
+    // already blocked and the staged proof cleared, then the
+    // renames run. A kill between them (failed exe aside, no
+    // exe at the exe path, previous exe still `.old`) must
+    // finish the rollback — restore `.old` and keep the
+    // version blocked — never reinstall the staged copy.
+    // The cleared proof is the tell: a verified staged copy
+    // can only sit beside an INSTALL journal, which is what
+    // a manual retry of a blocked version writes (the block
+    // is carried into it). Judging that journal as a
+    // rollback restored the old exe — or stranded the folder
+    // when `.old` was unproven — instead of landing the
+    // retry the user deliberately asked for. A blocked
+    // version naming some other release is the ordinary
+    // install journal carrying an older block; that swap
+    // still installs either way.
+    if versions_equal(&journal.blocked_version, &journal.to_version) && !staged_verified {
+        return if old_marked_ours {
+            RecoveryAction::RestoreOldBlocked
+        } else {
+            RecoveryAction::Stranded
+        };
+    }
     if staged_verified {
         RecoveryAction::InstallStaged
     } else if old_marked_ours {
@@ -2128,6 +2257,42 @@ pub fn update_lock_stale(now_secs: u64, mtime_secs: Option<u64>, token: &str) ->
         .nth(1)
         .and_then(|t| t.parse::<u64>().ok());
     token_time.is_some_and(|t| t.saturating_add(UPDATE_LOCK_STALE_SECS) < now_secs)
+}
+
+/// The holder pid a lock token (`pid-unix-counter`) records,
+/// when it records a plausible one. A lock whose holder pid
+/// is dead is breakable at once, without waiting out the
+/// stale window: a killed installer otherwise strands every
+/// update and recovery behind its lock for minutes. Pid 0
+/// and unparseable tokens name nobody and break nothing.
+pub fn lock_token_pid(token: &str) -> Option<u32> {
+    token
+        .trim()
+        .split('-')
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+}
+
+/// The unix second a lock token was minted, when readable.
+/// Compared against the holder process's creation time, it
+/// separates the real holder from a later process that
+/// reused its pid.
+pub fn lock_token_time(token: &str) -> Option<u64> {
+    token
+        .trim()
+        .split('-')
+        .nth(1)
+        .and_then(|t| t.parse::<u64>().ok())
+        .filter(|t| *t != 0)
+}
+
+/// Is this file name the pre-staged update copy's? Running
+/// as `Airo-new.exe` is a recovery launch, never the
+/// installed copy: it must not install over itself, and a
+/// missing `Airo.exe` beside it is restored before it runs.
+pub fn is_new_exe_name(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case("Airo-new.exe")
 }
 
 // --- Attempt marker ---
@@ -3140,6 +3305,21 @@ mod tests {
         );
         let r = parse_release_list_json(&list, "0.4.0", "", "").unwrap();
         assert_eq!(r.version, "0.4.0", "prerelease never answers a stable copy");
+        // Manual check: the rolled-back highest release is
+        // the offer shown, not skipped for the older one;
+        // dismissed is still skipped.
+        let list = format!(
+            "[{},{},{}]",
+            item("0.5.0", false, false),
+            item("0.4.1", false, false),
+            item("0.4.0", false, false)
+        );
+        let r = parse_release_list_json(&list, "0.4.0", "0.5.0", "").unwrap();
+        assert_eq!(r.version, "0.4.1", "automatic skips the blocked release");
+        let r = parse_release_list_json_kind(&list, "0.4.0", "0.5.0", "", true).unwrap();
+        assert_eq!(r.version, "0.5.0", "manual shows the blocked release");
+        let r = parse_release_list_json_kind(&list, "0.4.0", "0.5.0", "0.5.0", true).unwrap();
+        assert_eq!(r.version, "0.4.1", "manual never resurrects dismissed");
     }
 
     #[test]
@@ -3495,6 +3675,26 @@ mod tests {
         let mut draft = release("0.4.1");
         draft.draft = true;
         assert!(msg(&draft, "0.4.0", "", "").contains("draft"));
+        // Manual override: a rolled-back version is offered
+        // again on a manual check and installs on the click,
+        // so burned attempts never lock it out forever. The
+        // automatic verdict and guard keep the block, and
+        // dismissal/draft/downgrade are never overridden.
+        let manual =
+            |r: &Release, cur: &str, blocked: &str, dismissed: &str| match check_verdict_kind(
+                r, cur, blocked, dismissed, true,
+            ) {
+                CheckVerdict::Offer => "offer".to_string(),
+                CheckVerdict::NotOffered(m) => m,
+            };
+        assert_eq!(manual(&release("0.4.1"), "0.4.0", "0.4.1", ""), "offer");
+        assert!(msg(&release("0.4.1"), "0.4.0", "0.4.1", "").contains("rolled back"));
+        assert!(manual(&release("0.4.1"), "0.4.0", "0.4.1", "0.4.1").contains("dismissed"));
+        assert!(manual(&draft, "0.4.0", "0.4.1", "").contains("draft"));
+        assert!(manual(&release("0.4.1"), "0.5.0", "0.4.1", "").contains("up to date"));
+        assert!(install_guard_kind(&release("0.4.1"), "0.4.0", "0.4.1", "", true).is_ok());
+        assert!(install_guard(&release("0.4.1"), "0.4.0", "0.4.1", "").is_err());
+        assert!(install_guard_kind(&release("0.4.1"), "0.4.0", "", "0.4.1", true).is_err());
     }
 
     #[test]
@@ -3672,6 +3872,49 @@ mod tests {
             recovery_action(Some(&j), false, false, false, true, true),
             RecoveryAction::None
         );
+        // Rollback gap, swapping dress: journal swapping, the
+        // failed version already blocked, exe missing, `.old`
+        // present and ours. Any launch (Airo-new.exe
+        // included) restores `.old` and keeps the block —
+        // even with a verified staged copy still beside it,
+        // the failed version is never reinstalled.
+        j.swap = swap_phase::SWAPPING;
+        j.blocked_version = "0.4.1".into();
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, true),
+            RecoveryAction::RestoreOldBlocked
+        );
+        // A verified staged copy beside that journal is a
+        // manual retry's install journal (begin_rollback
+        // clears the staged proof, so a rollback journal can
+        // never verify one): the retry the user asked for
+        // lands, even with `.old` unproven.
+        assert_eq!(
+            recovery_action(Some(&j), false, false, true, true, false),
+            RecoveryAction::InstallStaged,
+            "manual retry of a blocked version installs"
+        );
+        assert_eq!(
+            recovery_action(Some(&j), false, false, true, false, true),
+            RecoveryAction::InstallStaged
+        );
+        // No verified staged copy and `.old` unproven in
+        // that state: stranded, touch nothing.
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, false, true),
+            RecoveryAction::Stranded
+        );
+        // A block naming an older release is an ordinary
+        // install journal carrying it: the swap still lands.
+        j.blocked_version = "0.4.0".into();
+        assert_eq!(
+            recovery_action(Some(&j), false, false, true, true, false),
+            RecoveryAction::InstallStaged
+        );
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, false),
+            RecoveryAction::RestoreOld
+        );
     }
 
     #[test]
@@ -3740,6 +3983,20 @@ mod tests {
             Some(now + 60),
             &format!("123-{}-0", now - 86_400)
         ));
+        // Holder pid/time out of the token, for the dead-
+        // holder break: plausible values only.
+        assert_eq!(lock_token_pid("1234-999999-0"), Some(1234));
+        assert_eq!(lock_token_time("1234-999999-0"), Some(999_999));
+        assert_eq!(lock_token_pid("0-999999-0"), None);
+        assert_eq!(lock_token_pid("junk"), None);
+        assert_eq!(lock_token_pid(""), None);
+        assert_eq!(lock_token_time("1234-0-0"), None);
+        assert_eq!(lock_token_time("1234"), None);
+        // The staged copy's name, any case; nothing else.
+        assert!(is_new_exe_name("Airo-new.exe"));
+        assert!(is_new_exe_name("airo-NEW.EXE"));
+        assert!(!is_new_exe_name("Airo.exe"));
+        assert!(!is_new_exe_name("Airo-new.exe.old"));
     }
 
     #[test]
@@ -3909,23 +4166,82 @@ mod tests {
 
     #[test]
     fn healthy_proof_exact() {
-        // Two seconds, sampler and painted frames advancing.
-        assert!(healthy_proof_met(3, 10, 5, 12, 2_000, true));
-        assert!(!healthy_proof_met(3, 10, 5, 12, 1_999, true), "too soon");
+        // Liveness only: two seconds, sampler advancing.
+        // Painted frames and visibility are not inputs at
+        // all — hidden, minimized, or never-painted copies
+        // confirm on the sampler alone.
+        assert!(healthy_proof_met(10, 12, 2_000));
+        assert!(!healthy_proof_met(10, 12, 1_999), "too soon");
+        assert!(!healthy_proof_met(10, 10, 5_000), "sampler stuck");
+        assert!(!healthy_proof_met(10, 9, 5_000), "sampler went backwards");
+        assert!(healthy_proof_met(10, 11, 60_000));
+        // Window side: live window proves; a dead window
+        // with a stale nonzero handle never does, however
+        // the sampler advances.
+        assert!(healthy_window_ok(true, true, false, false));
+        assert!(!healthy_window_ok(true, false, true, false), "window died");
         assert!(
-            !healthy_proof_met(3, 10, 5, 10, 5_000, true),
-            "sampler stuck"
+            !healthy_window_ok(true, false, false, false),
+            "handle reused/gone"
         );
         assert!(
-            !healthy_proof_met(3, 10, 3, 12, 5_000, true),
-            "no new paint"
+            !healthy_window_ok(false, false, false, false),
+            "no window yet"
         );
-        assert!(
-            !healthy_proof_met(0, 10, 0, 12, 5_000, false),
-            "never painted"
-        );
-        // Hidden to the tray: the sampler alone carries it.
-        assert!(healthy_proof_met(3, 10, 3, 12, 2_000, false));
+        // A clean quit / install close after the baseline
+        // still confirms on the shutdown path.
+        assert!(healthy_window_ok(true, false, true, true));
+        // Heartbeat: only proven loss stops it.
+        assert!(lock_heartbeat_continues(LockTouch::Refreshed));
+        assert!(lock_heartbeat_continues(LockTouch::Transient));
+        assert!(!lock_heartbeat_continues(LockTouch::Lost));
+    }
+
+    #[test]
+    fn stale_break_only_the_judged_lock() {
+        let now = 1_000_000;
+        // Same token, plainly old: break it.
+        assert!(stale_break_allowed(
+            "123-999000-0",
+            Some("123-999000-0"),
+            now,
+            Some(now - UPDATE_LOCK_STALE_SECS - 1),
+            false
+        ));
+        // Same token, holder dead: break at once.
+        assert!(stale_break_allowed(
+            "123-999000-0",
+            Some("123-999000-0"),
+            now,
+            Some(now),
+            true
+        ));
+        // Holder heartbeated after the snapshot: fresh
+        // mtime, alive holder — never break.
+        assert!(!stale_break_allowed(
+            "123-999000-0",
+            Some("123-999000-0"),
+            now,
+            Some(now - 5),
+            false
+        ));
+        // A fresh lock recreated at the path: different
+        // token, never break, however old it looks.
+        assert!(!stale_break_allowed(
+            "123-999000-0",
+            Some("456-999999-0"),
+            now,
+            Some(now - UPDATE_LOCK_STALE_SECS - 1),
+            true
+        ));
+        // Unreadable token: not proven ours to break.
+        assert!(!stale_break_allowed(
+            "123-999000-0",
+            None,
+            now,
+            Some(now - UPDATE_LOCK_STALE_SECS - 1),
+            true
+        ));
     }
 
     #[test]

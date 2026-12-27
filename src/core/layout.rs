@@ -58,6 +58,150 @@ pub fn menu_anchor(r: Rect) -> (i32, i32) {
     (r.x, r.bottom())
 }
 
+/// The title strip that must stay grabbable: at least this
+/// much of it, width-wise, on some monitor's work area.
+pub const TITLE_STRIP_MIN_W: i32 = 160;
+/// And the window's top this-many pixels, whole, inside
+/// that work area — a title bar sliced by the top edge or
+/// parked under the taskbar cannot be grabbed at all.
+pub const TITLE_STRIP_H: i32 = 32;
+
+/// Whether the window counts as on-screen: some work area
+/// holds at least TITLE_STRIP_MIN_W of its width and its
+/// whole top strip. Anything less and the user may have no
+/// title bar to drag and no close button to click — the
+/// window is stranded, however alive the process is.
+pub fn title_strip_visible(win: Rect, works: &[Rect]) -> bool {
+    if win.w <= 0 || win.h <= 0 {
+        return false;
+    }
+    let strip_h = TITLE_STRIP_H.min(win.h);
+    works.iter().any(|work| {
+        work.w > 0
+            && work.h > 0
+            && win.intersect(*work).w >= TITLE_STRIP_MIN_W
+            && win.y >= work.y
+            && win.y + strip_h <= work.bottom()
+    })
+}
+
+/// Whether a MAXIMIZED window counts as on-screen. Its rect
+/// overhangs the work area by the frame border on every
+/// side (that is how Windows reports a maximized window),
+/// so the normal criterion — top strip wholly inside —
+/// judged every maximized window off-screen and un-maximized
+/// it on show, tray click, display and DPI changes. A
+/// maximized window is home while its title strip still
+/// intersects some work area by a grabbable width; only a
+/// strip that intersects nothing (its monitor is gone) is
+/// stranded and earns the restore-and-clamp rescue.
+pub fn maximized_on_screen(win: Rect, works: &[Rect]) -> bool {
+    if win.w <= 0 || win.h <= 0 {
+        return false;
+    }
+    let strip = Rect::new(win.x, win.y, win.w, TITLE_STRIP_H.min(win.h));
+    works.iter().any(|work| {
+        let hit = strip.intersect(*work);
+        work.w > 0 && work.h > 0 && hit.w >= TITLE_STRIP_MIN_W && hit.h > 0
+    })
+}
+
+/// A window of `w`x`h` centred in a work area, shrunk to
+/// the work area when it is larger. Startup placement:
+/// explicit and centred, never CW_USEDEFAULT, whose origin
+/// Windows picks without promising it is on any screen the
+/// user can still see.
+pub fn centered_window_rect(w: i32, h: i32, work: Rect) -> Rect {
+    let w = w.min(work.w).max(0);
+    let h = h.min(work.h).max(0);
+    Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h)
+}
+
+/// Rescue a window rect against the monitors' work areas
+/// (nearest/primary first — ties go to the earlier entry).
+/// Fully inside one work area: unchanged. Spanning two or
+/// more with a grabbable title strip: unchanged, that is
+/// the user stretching it across screens on purpose.
+/// Partially off: clamped inside the work area it overlaps
+/// most. Oversized for that work area: shrunk to it.
+/// Fully off every work area: centred in the nearest one.
+/// No work areas, or a degenerate window: unchanged, there
+/// is nothing sane to clamp against.
+pub fn clamp_window_rect(win: Rect, works: &[Rect]) -> Rect {
+    if win.w <= 0 || win.h <= 0 || works.iter().all(|w| w.w <= 0 || w.h <= 0) {
+        return win;
+    }
+    let inside = |work: &Rect| {
+        win.x >= work.x
+            && win.y >= work.y
+            && win.right() <= work.right()
+            && win.bottom() <= work.bottom()
+    };
+    if works.iter().any(inside) {
+        return win;
+    }
+    let overlaps: Vec<&Rect> = works
+        .iter()
+        .filter(|work| {
+            let i = win.intersect(**work);
+            i.w > 0 && i.h > 0
+        })
+        .collect();
+    if overlaps.len() >= 2 && title_strip_visible(win, works) {
+        return win;
+    }
+    let target = if overlaps.is_empty() {
+        // Fully off: the nearest work area to the window's
+        // centre, so a window lost past a side monitor comes
+        // back on that monitor, not always the primary.
+        let (cx, cy) = (
+            i64::from(win.x) + i64::from(win.w) / 2,
+            i64::from(win.y) + i64::from(win.h) / 2,
+        );
+        works
+            .iter()
+            .filter(|w| w.w > 0 && w.h > 0)
+            .min_by_key(|work| {
+                let dx = (i64::from(work.x) - cx)
+                    .max(cx - i64::from(work.right()))
+                    .max(0);
+                let dy = (i64::from(work.y) - cy)
+                    .max(cy - i64::from(work.bottom()))
+                    .max(0);
+                dx * dx + dy * dy
+            })
+            .copied()
+    } else {
+        // Partially off: the work area holding most of it.
+        // Strictly-greater keeps the earliest on a tie (the
+        // caller orders nearest/primary first); max_by_key
+        // would hand the tie to the last entry instead.
+        let mut best: Option<(i64, Rect)> = None;
+        for work in &overlaps {
+            let i = win.intersect(**work);
+            let area = i64::from(i.w) * i64::from(i.h);
+            if best.is_none_or(|(a, _)| area > a) {
+                best = Some((area, **work));
+            }
+        }
+        best.map(|(_, work)| work)
+    };
+    let Some(work) = target else {
+        return win;
+    };
+    if overlaps.is_empty() {
+        return centered_window_rect(win.w, win.h, work);
+    }
+    let w = win.w.min(work.w);
+    let h = win.h.min(work.h);
+    Rect::new(
+        win.x.clamp(work.x, work.right() - w),
+        win.y.clamp(work.y, work.bottom() - h),
+        w,
+        h,
+    )
+}
+
 /// The standard Windows context-menu keys: the applications
 /// (Menu) key, or Shift+F10. Plain F10 is menu-bar
 /// activation and Alt+F10 is not a context menu either.
@@ -1268,6 +1412,228 @@ mod tests {
         let c = apps_cols(frame(1400, 600, 1.0, true).body, 1.0, true);
         assert_eq!(c.boost.w, 58);
         assert_eq!(c.more.w, 30);
+    }
+
+    #[test]
+    fn a_title_strip_needs_160px_and_its_whole_top() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        // Comfortably on-screen, and exactly 160px showing.
+        assert!(title_strip_visible(Rect::new(100, 100, 1040, 680), &[work]));
+        assert!(title_strip_visible(
+            Rect::new(1920 - 160, 0, 1040, 680),
+            &[work]
+        ));
+        // 159px showing is not a title bar anyone can grab.
+        assert!(!title_strip_visible(
+            Rect::new(1920 - 159, 0, 1040, 680),
+            &[work]
+        ));
+        assert!(!title_strip_visible(
+            Rect::new(-1040 + 159, 0, 1040, 680),
+            &[work]
+        ));
+        // Top sliced by the work area's top edge, however
+        // wide the overlap: the strip is not whole.
+        assert!(!title_strip_visible(Rect::new(100, -1, 1040, 680), &[work]));
+        // Top strip below the work area's bottom edge.
+        assert!(!title_strip_visible(
+            Rect::new(100, 1040 - 31, 1040, 680),
+            &[work]
+        ));
+        assert!(title_strip_visible(
+            Rect::new(100, 1040 - 32, 1040, 680),
+            &[work]
+        ));
+        // No work areas, no window: never on-screen.
+        assert!(!title_strip_visible(Rect::new(0, 0, 1040, 680), &[]));
+        assert!(!title_strip_visible(Rect::new(0, 0, 0, 680), &[work]));
+    }
+
+    #[test]
+    fn a_maximized_window_overhanging_by_its_frame_is_home() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        // The maximized rect Windows reports: frame border
+        // past every work-area edge. The normal criterion
+        // calls it off-screen; the maximized one must not,
+        // at any DPI's border thickness.
+        for border in [4, 8, 16, 24] {
+            let win = Rect::new(-border, -border, 1920 + 2 * border, 1040 + 2 * border);
+            assert!(!title_strip_visible(win, &[work]), "border {border}");
+            assert!(maximized_on_screen(win, &[work]), "border {border}");
+        }
+        // Maximized on a side monitor with a top taskbar
+        // offset: still home.
+        let side = Rect::new(1920, 48, 1920, 992);
+        assert!(maximized_on_screen(
+            Rect::new(1912, 40, 1936, 1008),
+            &[work, side]
+        ));
+        // Its monitor is gone: the strip intersects no work
+        // area, so it is stranded and rescue may restore it.
+        assert!(!maximized_on_screen(
+            Rect::new(5000, -8, 1936, 1056),
+            &[work]
+        ));
+        assert!(!maximized_on_screen(
+            Rect::new(-8, -2000, 1936, 1056),
+            &[work]
+        ));
+        // A sliver of strip under 160px is not grabbable,
+        // and no work areas / no window is never home.
+        assert!(!maximized_on_screen(
+            Rect::new(1920 - 159, -8, 1936, 1056),
+            &[work]
+        ));
+        assert!(!maximized_on_screen(Rect::new(0, 0, 1920, 1040), &[]));
+        assert!(!maximized_on_screen(Rect::new(0, 0, 0, 1040), &[work]));
+    }
+
+    #[test]
+    fn a_window_fully_off_any_side_comes_back_centred() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        let centred = Rect::new(440, 180, 1040, 680);
+        // Left, right, top, bottom: no overlap at all, so
+        // there is no position worth preserving — centre it.
+        for win in [
+            Rect::new(-2000, 100, 1040, 680),
+            Rect::new(3000, 100, 1040, 680),
+            Rect::new(100, -1000, 1040, 680),
+            Rect::new(100, 2000, 1040, 680),
+            Rect::new(-32000, -32000, 1040, 680),
+        ] {
+            assert_eq!(clamp_window_rect(win, &[work]), centred, "{win:?}");
+        }
+        // Fully off past a side monitor returns on that
+        // monitor (nearest centre), not the primary.
+        let side = Rect::new(1920, 0, 1920, 1040);
+        assert_eq!(
+            clamp_window_rect(Rect::new(5000, 100, 1040, 680), &[work, side]),
+            Rect::new(1920 + 440, 180, 1040, 680)
+        );
+        // Startup centring is the same rect, and an
+        // oversized startup window shrinks to the work area.
+        assert_eq!(centered_window_rect(1040, 680, work), centred);
+        assert_eq!(centered_window_rect(4000, 2000, work), work);
+    }
+
+    #[test]
+    fn a_partially_off_window_clamps_inside_keeping_its_size() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        // Hanging off each side: pulled back just enough,
+        // size untouched, the other axis where the user left it.
+        assert_eq!(
+            clamp_window_rect(Rect::new(-300, 100, 1040, 680), &[work]),
+            Rect::new(0, 100, 1040, 680)
+        );
+        assert_eq!(
+            clamp_window_rect(Rect::new(1500, 100, 1040, 680), &[work]),
+            Rect::new(880, 100, 1040, 680)
+        );
+        assert_eq!(
+            clamp_window_rect(Rect::new(100, -200, 1040, 680), &[work]),
+            Rect::new(100, 0, 1040, 680)
+        );
+        assert_eq!(
+            clamp_window_rect(Rect::new(100, 800, 1040, 680), &[work]),
+            Rect::new(100, 360, 1040, 680)
+        );
+        // Fully inside is already home: unchanged, even
+        // flush against the edges.
+        let home = Rect::new(880, 360, 1040, 680);
+        assert_eq!(clamp_window_rect(home, &[work]), home);
+        // Partially off the side monitor clamps into the
+        // monitor holding most of it, not the primary.
+        let side = Rect::new(1920, 0, 1920, 1040);
+        assert_eq!(
+            clamp_window_rect(Rect::new(3400, 100, 1040, 680), &[work, side]),
+            Rect::new(2800, 100, 1040, 680)
+        );
+    }
+
+    #[test]
+    fn an_oversized_window_shrinks_to_the_work_area() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        // Wider, taller, both: shrunk to fit, then clamped.
+        assert_eq!(
+            clamp_window_rect(Rect::new(100, 100, 3000, 680), &[work]),
+            Rect::new(0, 100, 1920, 680)
+        );
+        assert_eq!(
+            clamp_window_rect(Rect::new(100, 100, 1040, 2000), &[work]),
+            Rect::new(100, 0, 1040, 1040)
+        );
+        assert_eq!(
+            clamp_window_rect(Rect::new(-500, -500, 3000, 2000), &[work]),
+            work
+        );
+        // Oversized and fully off: shrunk and centred,
+        // which for a work-sized window is the work area.
+        assert_eq!(
+            clamp_window_rect(Rect::new(5000, 100, 3000, 680), &[work]),
+            Rect::new(0, 180, 1920, 680)
+        );
+    }
+
+    #[test]
+    fn negative_coordinate_monitors_and_work_offsets_hold() {
+        // A monitor left of the primary lives at negative x;
+        // a window home there is not "off-screen".
+        let left = Rect::new(-1920, 0, 1920, 1040);
+        let primary = Rect::new(0, 0, 1920, 1040);
+        let home = Rect::new(-1500, 100, 1040, 680);
+        assert!(title_strip_visible(home, &[primary, left]));
+        assert_eq!(clamp_window_rect(home, &[primary, left]), home);
+        // Hanging off its left edge clamps to its left edge,
+        // not to x=0 on the primary.
+        assert_eq!(
+            clamp_window_rect(Rect::new(-2200, 100, 1040, 680), &[primary, left]),
+            Rect::new(-1920, 100, 1040, 680)
+        );
+        // Fully off past it centres on it.
+        assert_eq!(
+            clamp_window_rect(Rect::new(-5000, 100, 1040, 680), &[primary, left]),
+            Rect::new(-1480, 180, 1040, 680)
+        );
+        // A taskbar on top/left offsets the work area: the
+        // clamp and the centre respect the offset, and a
+        // title strip under the taskbar is not visible.
+        let offset = Rect::new(64, 48, 1856, 992);
+        assert!(!title_strip_visible(
+            Rect::new(100, 0, 1040, 680),
+            &[offset]
+        ));
+        assert_eq!(
+            clamp_window_rect(Rect::new(0, 0, 1040, 680), &[offset]),
+            Rect::new(64, 48, 1040, 680)
+        );
+        assert_eq!(
+            centered_window_rect(1040, 680, offset),
+            Rect::new(472, 204, 1040, 680)
+        );
+    }
+
+    #[test]
+    fn spanning_monitors_with_a_visible_title_is_left_alone() {
+        let a = Rect::new(0, 0, 1920, 1040);
+        let b = Rect::new(1920, 0, 1920, 1040);
+        // Stretched across the seam on purpose, title
+        // grabbable: rescue must not yank it onto one screen.
+        let spanning = Rect::new(1500, 100, 1200, 680);
+        assert_eq!(clamp_window_rect(spanning, &[a, b]), spanning);
+        // Spanning but with the title sliced off the top is
+        // stranded, not stretched: clamp into the monitor
+        // holding most of it.
+        assert_eq!(
+            clamp_window_rect(Rect::new(1500, -100, 1200, 680), &[a, b]),
+            Rect::new(1920, 0, 1200, 680)
+        );
+        // Nothing to clamp against, or nothing to clamp.
+        let win = Rect::new(5000, 100, 1040, 680);
+        assert_eq!(clamp_window_rect(win, &[]), win);
+        assert_eq!(
+            clamp_window_rect(Rect::new(0, 0, 0, 0), &[a]),
+            Rect::new(0, 0, 0, 0)
+        );
     }
 
     #[test]

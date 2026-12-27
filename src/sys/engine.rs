@@ -1184,14 +1184,53 @@ fn reader_loop(
     }
 }
 
-/// RECV shutdown that cannot land on a closed (possibly
+/// Shutdown that cannot land on a closed (possibly
 /// reused) handle: dead check and shutdown under the
-/// send lock the closer takes before closing.
-fn shutdown_recv_if_live(a: Api, handle: isize, gate: &CaptureGate) {
-    let _g = lock(&gate.send_lock);
-    if !gate.is_dead() {
-        unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
+/// send lock the closer takes before closing. The lock is
+/// taken with a bound, not waited on forever: a send
+/// wedged in the driver holds it, and unblocking that
+/// send is the watchdog's whole job — blocking behind it
+/// would leave the capture diverting into a dead queue.
+/// Past the bound with the gate still live, the shutdown
+/// goes directly: the closer marks the gate dead before
+/// it closes, so a live gate means the handle is still
+/// this session's, and fail-open outranks the remaining
+/// sliver of reuse race. A dead gate is never shut down.
+fn shutdown_if_live(a: Api, handle: isize, gate: &CaptureGate, how: i32) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match gate.send_lock.try_lock() {
+            Ok(_g) => {
+                if !gate.is_dead() {
+                    unsafe { (a.shutdown)(handle, how) };
+                }
+                return;
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let _g = e.into_inner();
+                if !gate.is_dead() {
+                    unsafe { (a.shutdown)(handle, how) };
+                }
+                return;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if gate.is_dead() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    if !gate.is_dead() {
+                        unsafe { (a.shutdown)(handle, how) };
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
+}
+
+fn shutdown_recv_if_live(a: Api, handle: isize, gate: &CaptureGate) {
+    shutdown_if_live(a, handle, gate, SHUTDOWN_RECV);
 }
 
 /// Reinject everything the driver still queues, until the
@@ -1507,19 +1546,22 @@ fn shaper(
                     both_done,
                 ) {
                     WatchdogStep::None => {}
+                    // Through the same send-lock gate as
+                    // every other shutdown: a bare dead
+                    // check raced the closer — gate live at
+                    // the check, handle closed and reused
+                    // by the next session before the call,
+                    // and the watchdog shut the new
+                    // session's capture down.
                     WatchdogStep::ShutdownRecv => {
                         fired_at = Some(now);
                         w2.store(true, Ordering::Relaxed);
                         stop2.store(true, Ordering::Relaxed);
-                        if !g2.is_dead() {
-                            unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-                        }
+                        shutdown_if_live(a, handle, &g2, SHUTDOWN_RECV);
                     }
                     WatchdogStep::ShutdownBoth => {
                         both_done = true;
-                        if !g2.is_dead() {
-                            unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
-                        }
+                        shutdown_if_live(a, handle, &g2, SHUTDOWN_BOTH);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(100));

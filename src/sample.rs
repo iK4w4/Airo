@@ -812,7 +812,11 @@ pub fn sampler(app: Arc<App>) {
         // Usage history is saved every minute, not every tick:
         // the file is small but the disk does not need it 2x a
         // second. A day rollover trims the window.
-        if st.last_usage_save.elapsed() >= Duration::from_secs(60) {
+        if st.last_usage_save.elapsed() >= Duration::from_secs(60)
+            && !app
+                .shutdown_sealed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             st.last_usage_save = Instant::now();
             let today = usage::local_day(unix_now(), tz_offset_min);
             let mut u = crate::sys::lock(&app.usage);

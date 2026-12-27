@@ -199,8 +199,29 @@ pub fn add(hwnd: HWND) -> bool {
                 if unsafe { IsWindow(hwnd as HWND) } == 0 {
                     break;
                 }
+                // Re-check after IsWindow, immediately before
+                // the add: remove() (quit) bumps the
+                // generation and clears the hwnd, and a retry
+                // that had already passed its checks re-added
+                // the icon behind the quit, pointing at a
+                // destroyed (possibly reused) window.
+                if RETRY_GEN.load(Ordering::Relaxed) != seen_gen
+                    || RETRY_HWND.load(Ordering::Relaxed) != hwnd
+                {
+                    seen_gen = RETRY_GEN.load(Ordering::Relaxed);
+                    attempts = 0;
+                    continue;
+                }
                 attempts += 1;
                 if try_add(hwnd as HWND) {
+                    // Quit landed during the add itself: its
+                    // delete ran before the icon existed, so
+                    // take the icon back down here.
+                    if RETRY_GEN.load(Ordering::Relaxed) != seen_gen
+                        || RETRY_HWND.load(Ordering::Relaxed) != hwnd
+                    {
+                        remove(hwnd as HWND);
+                    }
                     break;
                 }
             }
@@ -219,6 +240,14 @@ pub fn add(hwnd: HWND) -> bool {
         RETRYING.store(false, Ordering::Relaxed);
     });
     false
+}
+
+/// Whether the icon is provably in the tray right now.
+/// Close-to-tray checks this first: with no icon there is
+/// nothing to reopen from, so a close must quit for real
+/// instead of hiding the window into the void.
+pub fn is_added() -> bool {
+    ICON_ADDED.load(Ordering::Relaxed)
 }
 
 pub fn remove(hwnd: HWND) {

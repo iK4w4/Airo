@@ -730,6 +730,45 @@ pub fn instance_object_trusted(owner_matches: bool, label_rid: Option<u32>) -> b
     owner_matches && label_rid.is_some_and(|rid| rid >= HIGH_INTEGRITY_RID)
 }
 
+/// What a duplicate launch waiting for the instance lock
+/// does next. A waiter that has seen the old copy shutting
+/// down, and now sees an instance that is not shutting
+/// down, is looking at the winner that took over: signal
+/// it to show and exit quietly. Waiting out the whole
+/// bound and then erroring was the false box two launches
+/// during one shutdown produced — the loser never signalled
+/// the winner and reported a copy "still closing" that had
+/// long since been replaced. An instance never seen
+/// shutting down is not a proven winner (a manual updated
+/// launch beside a normally running copy): keep waiting,
+/// and the bound's error stays honest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceWait {
+    KeepWaiting,
+    SignalWinnerAndExit,
+    GiveUp,
+}
+
+pub fn instance_wait_step(
+    shutting_down_now: bool,
+    shutting_seen: bool,
+    within_bound: bool,
+) -> InstanceWait {
+    if shutting_down_now {
+        if within_bound {
+            InstanceWait::KeepWaiting
+        } else {
+            InstanceWait::GiveUp
+        }
+    } else if shutting_seen {
+        InstanceWait::SignalWinnerAndExit
+    } else if within_bound {
+        InstanceWait::KeepWaiting
+    } else {
+        InstanceWait::GiveUp
+    }
+}
+
 /// Owner SID bytes and mandatory-label RID from a
 /// self-relative security descriptor, as
 /// GetKernelObjectSecurity returns it. Pure and
@@ -1272,6 +1311,38 @@ mod tests {
         // Another owner, or no label read back: not trusted.
         assert!(!instance_object_trusted(false, Some(12_288)));
         assert!(!instance_object_trusted(true, None));
+    }
+
+    #[test]
+    fn a_duplicate_waiter_signals_the_proven_winner() {
+        // Old copy shutting down: keep waiting inside the
+        // bound, give up honestly past it.
+        assert_eq!(
+            instance_wait_step(true, false, true),
+            InstanceWait::KeepWaiting
+        );
+        assert_eq!(instance_wait_step(true, true, false), InstanceWait::GiveUp);
+        // Shutting was seen, now an instance stands that is
+        // not shutting: the winner took over — signal it and
+        // exit quietly, even past the bound.
+        assert_eq!(
+            instance_wait_step(false, true, true),
+            InstanceWait::SignalWinnerAndExit
+        );
+        assert_eq!(
+            instance_wait_step(false, true, false),
+            InstanceWait::SignalWinnerAndExit
+        );
+        // Never seen shutting: not a proven winner, wait
+        // out the bound and then error honestly.
+        assert_eq!(
+            instance_wait_step(false, false, true),
+            InstanceWait::KeepWaiting
+        );
+        assert_eq!(
+            instance_wait_step(false, false, false),
+            InstanceWait::GiveUp
+        );
     }
 
     #[test]

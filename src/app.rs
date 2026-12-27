@@ -203,10 +203,11 @@ pub struct App {
     /// be undone by the next flow resetting a shared flag
     /// while the old worker is still reading it.
     pub update_cancel: Mutex<Arc<AtomicBool>>,
-    /// First healthy-proof observation: (painted frames,
-    /// sampler sequence, when). Proof needs both advancing
-    /// across a real interval from here.
-    pub health_baseline: Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// First healthy-proof observation: (sampler sequence,
+    /// when), taken only while the window was live. Proof
+    /// needs the sampler advancing across a real interval
+    /// from here.
+    pub health_baseline: Mutex<Option<(u64, std::time::Instant)>>,
     /// Generation of the current check/download flow. Cancel,
     /// quit and each new flow bump it; a thread from an older
     /// generation can never stage, install or overwrite the
@@ -220,9 +221,19 @@ pub struct App {
     pub install_close_gen: std::sync::atomic::AtomicU64,
     /// The window is gone (WM_DESTROY seen).
     pub window_gone: AtomicBool,
-    /// Snapshot sequence of the last completed paint: proof
-    /// the window really drew, for update health.
-    pub painted_seq: std::sync::atomic::AtomicU64,
+    /// The window closed because the user quit or the
+    /// install asked it to — not because it died. Only a
+    /// clean close lets the shutdown healthy-proof confirm
+    /// a swapped-in copy; a dead window never confirms.
+    pub window_closed_cleanly: AtomicBool,
+    /// Set once main has decided to install/relaunch (or a
+    /// bounded restore timed out and it proceeds anyway):
+    /// no thread of this copy may write state, apply a
+    /// tweak, or remove a filter after that, or a wedged
+    /// worker finishing late overwrites the new copy's
+    /// config and undoes its heal. Shared with Tweaks, whose
+    /// restore-point writes obey the same seal.
+    pub shutdown_sealed: Arc<AtomicBool>,
     /// A downloaded, verified update waiting for the shutdown
     /// path to swap it in (engine stopped, tweaks restored).
     pub update_staged: Mutex<Option<updater::Staged>>,
@@ -239,7 +250,8 @@ impl App {
         let (mut state, note) = persist::load_config(&store);
         let usage = persist::load_usage(&store);
         let (tx, rx) = std::sync::mpsc::channel();
-        let tw = tweaks::Tweaks::new(store.clone());
+        let shutdown_sealed = Arc::new(AtomicBool::new(false));
+        let tw = tweaks::Tweaks::new(store.clone(), shutdown_sealed.clone());
         let tweak_rows = tw.shared_rows.clone();
         let tweaks = Arc::new(Mutex::new(tw));
         // Restore the waiting offer saved last run, so the
@@ -255,11 +267,12 @@ impl App {
         if let Some(offer) = updater::load_waiting_offer() {
             let later_matches =
                 update::versions_equal(&state.settings.update_later, &offer.release.version);
-            match update::check_verdict(
+            match update::check_verdict_kind(
                 &offer.release,
                 updater::current_version(),
                 &blocked_version,
                 &state.settings.update_dismissed,
+                offer.manual,
             ) {
                 update::CheckVerdict::Offer => {
                     phase = UpdatePhase::Available {
@@ -326,7 +339,8 @@ impl App {
             update_gen: std::sync::atomic::AtomicU64::new(0),
             install_close_gen: std::sync::atomic::AtomicU64::new(0),
             window_gone: AtomicBool::new(false),
-            painted_seq: std::sync::atomic::AtomicU64::new(0),
+            window_closed_cleanly: AtomicBool::new(false),
+            shutdown_sealed,
             update_staged: Mutex::new(None),
             hwnd: std::sync::atomic::AtomicUsize::new(0),
             tx: Mutex::new(tx),
@@ -593,6 +607,13 @@ fn unblocks_to_attempt(
 /// stay queued and logged; the next launch sweep is the
 /// backstop, never a claim that removal happened.
 fn final_pending_unblocks(app: &App, wfp: &mut Option<wfp::Wfp>) {
+    if app.shutdown_sealed.load(Ordering::Relaxed) {
+        // The new copy owns the filters now; a late removal
+        // here would unblock what it just re-asserted. The
+        // queue is in-memory only and the rules on disk are
+        // what the new copy reconciles from.
+        return;
+    }
     let pending = {
         let blocked = crate::sys::lock(&app.state).blocked.clone();
         let mut queued = crate::sys::lock(&app.pending_unblocks);
@@ -738,6 +759,13 @@ pub fn control_loop(app: Arc<App>) {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
+        // Sealed (install/relaunch decided, or a bounded
+        // restore timed out): a wedged control thread that
+        // resumes late must not apply queued commands over
+        // the new copy — only Quit still ends the loop.
+        if app.shutdown_sealed.load(Ordering::Relaxed) && !matches!(cmd, Cmd::Quit) {
+            continue;
+        }
         // No stop check here: tray Quit sets stop before the
         // window closes, and breaking on it dropped every
         // command still queued ahead of main's Quit — a Block
@@ -1195,12 +1223,19 @@ fn lock_bounded<T>(
 }
 
 pub fn save_and_restore(app: &App) -> Vec<String> {
+    if app.shutdown_sealed.load(Ordering::Relaxed) {
+        // Entered late, after the bounded wait gave up and
+        // the install/relaunch was decided: the new copy
+        // owns state, filters and tweak heal now. Writing
+        // or restoring from here overwrites its config.
+        return vec!["Game Boost (restore timed out; kept for the next launch)".to_string()];
+    }
     // Stop first, before the restore: workers check this
     // inside the tweaks lock, so an in-flight sampler or
     // control command cannot re-apply a tweak or priority
     // after the restore pass has run.
     app.stop.store(true, Ordering::Relaxed);
-    {
+    if !app.shutdown_sealed.load(Ordering::Relaxed) {
         // Keep today's usage even if the minute timer had not
         // fired: the file is tiny and the user asked for it.
         let u = crate::sys::lock(&app.usage);
@@ -1228,6 +1263,12 @@ pub fn save_and_restore(app: &App) -> Vec<String> {
     // the restore points stay on disk and heal next launch,
     // and the failure is reported, never claimed clean.
     let failures = match lock_bounded(&app.tweaks, std::time::Duration::from_secs(3)) {
+        // Sealed while waiting for the lock: the new copy
+        // heals from the restore points; do not restore
+        // over it.
+        Some(_) if app.shutdown_sealed.load(Ordering::Relaxed) => {
+            vec!["Game Boost (restore timed out; kept for the next launch)".to_string()]
+        }
         Some(mut t) => t.restore_everything(guid.as_deref()),
         None => {
             app.store.log_line(
@@ -1289,6 +1330,23 @@ fn over_cap_dropped(st: &State) -> usize {
     n
 }
 
+/// Serializes config writes, and the seal below against
+/// them: a persist either lands wholly before the seal or
+/// sees it and writes nothing.
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Seal this copy's state writes for good. Called when the
+/// install/relaunch decision is made (and when a bounded
+/// restore times out and main proceeds anyway): after this,
+/// persist_state, queued control commands, pending
+/// unblocks and tweak restore-point writes from any wedged
+/// thread of this copy are refused, so nothing lands on
+/// top of the new copy's state.
+pub fn seal_state_writes(app: &App) {
+    let _persist = crate::sys::lock(&PERSIST_LOCK);
+    app.shutdown_sealed.store(true, Ordering::Relaxed);
+}
+
 pub fn persist_state(app: &App) {
     // One mutex across clone + serialize + write: two racing
     // persists must land in clone order, or the slower write
@@ -1296,8 +1354,10 @@ pub fn persist_state(app: &App) {
     // (a Dismiss or Later coming back). The state lock itself
     // is still dropped before the write, so the atomic write +
     // fsync does not stall the sampler and UI.
-    static PERSIST_LOCK: Mutex<()> = Mutex::new(());
     let _persist = crate::sys::lock(&PERSIST_LOCK);
+    if app.shutdown_sealed.load(Ordering::Relaxed) {
+        return;
+    }
     let st = crate::sys::lock(&app.state).clone();
     // Over-cap rules are dropped by serialize/parse caps;
     // say so once per changed count instead of letting the
@@ -1418,7 +1478,9 @@ impl App {
     /// version with a fresh asset) answers. Automatic failure
     /// is silent; a manual check always answers in the dialog,
     /// including "that version was dismissed" — a manual check
-    /// never resurrects a dismissed or rolled-back version.
+    /// never resurrects a dismissed version, but it does
+    /// re-offer a rolled-back one: the user asking by hand
+    /// outranks the automatic block.
     pub fn check_updates(self: &Arc<Self>, manual: bool) {
         self.check_updates_kind(manual, false);
     }
@@ -1457,7 +1519,7 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             run_update_worker(&app, gen, || {
-                let result = updater::check_latest(&cancel, &blocked, &dismissed);
+                let result = updater::check_latest_kind(&cancel, &blocked, &dismissed, manual);
                 if !app.gen_current(gen) {
                     return; // Cancelled or superseded meanwhile.
                 }
@@ -1483,11 +1545,12 @@ impl App {
                                     st.settings.update_later.clone(),
                                 )
                             };
-                            match update::check_verdict(
+                            match update::check_verdict_kind(
                                 &release,
                                 updater::current_version(),
                                 &ui.blocked_version,
                                 &dismissed,
+                                manual,
                             ) {
                                 update::CheckVerdict::Offer => {
                                     let log = format!("update {} is available", release.version);
@@ -1616,9 +1679,14 @@ impl App {
             .settings
             .update_dismissed
             .clone();
-        if let Err(e) =
-            update::install_guard(&release, updater::current_version(), &blocked, &dismissed)
-                .and_then(|()| update::checksum_preflight(&release))
+        if let Err(e) = update::install_guard_kind(
+            &release,
+            updater::current_version(),
+            &blocked,
+            &dismissed,
+            true,
+        )
+        .and_then(|()| update::checksum_preflight(&release))
         {
             updater::save_waiting_offer(&release, unix_now_secs(), true);
             crate::sys::lock(&self.update).phase = UpdatePhase::Failed {
@@ -1939,36 +2007,55 @@ impl App {
         }
     }
 
-    /// Healthy-start proof for a swapped-in copy: the window
-    /// exists, really painted, and the sampler advanced across
-    /// at least two seconds of painted frames since the first
-    /// observation. A clean quit before that proof does not
-    /// confirm: the attempt stands and counts toward rollback.
-    /// (Tray-hidden still counts once it painted: it cannot
-    /// paint hidden, so the advancing sampler carries it.)
+    /// Healthy-start proof for a swapped-in copy: liveness
+    /// only — the window is live and the sampler advanced
+    /// across at least two seconds since the first
+    /// observation. Painted frames are not required and
+    /// visibility is irrelevant: a copy hidden to the tray
+    /// or minimized before its first paint, or wedged in
+    /// paint, is still a working copy, and demanding paint
+    /// rolled exactly those back to the old version. A
+    /// window that died never confirms; a clean quit before
+    /// the two seconds does not either: the attempt stands
+    /// and counts toward rollback.
     pub fn healthy_proof(&self) -> bool {
-        if self.hwnd.load(Ordering::Relaxed) == 0 {
+        let hwnd = self.hwnd.load(Ordering::Relaxed);
+        // A stale nonzero handle is not a window: a copy
+        // whose window died kept both the handle and the
+        // advancing sampler, and confirmed itself healthy
+        // windowless. Live window, or a clean close after a
+        // live baseline — nothing else confirms.
+        let is_window = hwnd != 0
+            && unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd as *mut _) != 0
+            };
+        if !update::healthy_window_ok(
+            hwnd != 0,
+            is_window,
+            self.window_gone.load(Ordering::Relaxed),
+            self.window_closed_cleanly.load(Ordering::Relaxed),
+        ) {
             return false;
         }
-        let painted = self.painted_seq.load(Ordering::Relaxed);
         let seq = crate::sys::lock(&self.snap).seq;
-        if painted == 0 || seq == 0 {
+        if seq == 0 {
             return false;
         }
         let mut baseline = crate::sys::lock(&self.health_baseline);
         match *baseline {
             None => {
-                *baseline = Some((painted, seq, std::time::Instant::now()));
+                // Baseline only from a live window: a clean
+                // close with no baseline proves nothing about
+                // how long the copy ran.
+                if !is_window {
+                    return false;
+                }
+                *baseline = Some((seq, std::time::Instant::now()));
                 false
             }
-            Some((first_painted, first_seq, since)) => update::healthy_proof_met(
-                first_painted,
-                first_seq,
-                painted,
-                seq,
-                since.elapsed().as_millis() as u64,
-                self.visible.load(Ordering::Relaxed),
-            ),
+            Some((first_seq, since)) => {
+                update::healthy_proof_met(first_seq, seq, since.elapsed().as_millis() as u64)
+            }
         }
     }
 }

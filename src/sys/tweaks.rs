@@ -4,6 +4,7 @@
 //! persist, so even a crash restores on the next launch.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows_sys::core::GUID;
@@ -38,6 +39,12 @@ use crate::core::config::{DVR_KEY, DVR_KEY2};
 
 pub struct Tweaks {
     store: Arc<Store>,
+    /// The app's shutdown seal: once the install/relaunch
+    /// decision is made, this copy writes no restore points
+    /// and applies/restores nothing more — a wedged restore
+    /// finishing late must not overwrite the new copy's
+    /// heal or undo a tweak it just re-applied.
+    sealed: Arc<AtomicBool>,
     snaps: HashMap<TweakId, Vec<Snapshot>>,
     plan_orig: Option<Vec<u8>>,
     plan_dup: Option<Vec<u8>>,
@@ -256,7 +263,7 @@ fn priority_class(pid: u32, created: u64) -> Option<u32> {
 }
 
 impl Tweaks {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(store: Arc<Store>, sealed: Arc<AtomicBool>) -> Self {
         let rows: Vec<TweakRow> = TWEAK_IDS
             .iter()
             .map(|&id| TweakRow {
@@ -268,6 +275,7 @@ impl Tweaks {
         let mut t = Self {
             shared_rows: Arc::new(std::sync::Mutex::new(rows.clone())),
             store,
+            sealed,
             snaps: HashMap::new(),
             plan_orig: None,
             plan_dup: None,
@@ -491,6 +499,12 @@ impl Tweaks {
     /// before the first write on false: a tweak applied with
     /// no way back is worse than a tweak refused.
     fn persist(&self) -> bool {
+        if self.sealed.load(Ordering::Relaxed) {
+            // Sealed: the restore points on disk belong to
+            // the new copy's heal now. Refusing also aborts
+            // a late apply before its first write.
+            return false;
+        }
         if self.restore_blocked {
             self.store
                 .log_line("tweak restore points not saved: the existing file could not be read");
@@ -561,6 +575,9 @@ impl Tweaks {
     }
 
     pub fn set(&mut self, id: TweakId, on: bool, adapter_guid: Option<&str>) {
+        if self.sealed.load(Ordering::Relaxed) {
+            return;
+        }
         self.row(id).phase = TweakPhase::Working;
         self.publish();
         let result = if on {
@@ -1196,6 +1213,9 @@ impl Tweaks {
     /// Keep boosted processes at high priority while the tweak
     /// is on; restore exactly when they unboost or it turns off.
     pub fn sync_priority(&mut self, on: bool, boosted: &[(u32, u64)]) {
+        if self.sealed.load(Ordering::Relaxed) {
+            return;
+        }
         const HIGH: u32 = windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS;
         const REALTIME: u32 = windows_sys::Win32::System::Threading::REALTIME_PRIORITY_CLASS;
         if !on {
@@ -1353,6 +1373,14 @@ impl Tweaks {
     pub fn restore_everything(&mut self, adapter_guid: Option<&str>) -> Vec<String> {
         let mut failures = Vec::new();
         for id in TWEAK_IDS {
+            if self.sealed.load(Ordering::Relaxed) {
+                // Sealed mid-restore: stop here. Points for
+                // what remains stay on disk (persist is
+                // sealed too) and heal on the new copy.
+                failures
+                    .push("Game Boost (restore timed out; kept for the next launch)".to_string());
+                break;
+            }
             // A tweak whose restore failed earlier is still On
             // in Windows and still has its snapshot: restore it
             // too, or quitting would leave it applied forever.

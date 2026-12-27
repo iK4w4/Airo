@@ -1,5 +1,28 @@
 # Changelog
 
+## What's different since 0.5.1
+
+### Changed
+
+- **The window always opens on screen**: Airo now opens centred in the visible work area and checks its position on every show — tray click, second launch, zoom, display or DPI change — pulling itself back onto a real monitor if it ever lands off-screen, instead of reopening in the same unreachable spot forever.
+- **A rolled-back version can be retried by hand**: automatic checks still never re-offer a version that failed to start, but **Check for updates** in the ⋯ menu offers it again and Install accepts it, so one bad update can no longer lock out every later try.
+- **Update failures reopen Airo first, then tell you**: the previous copy is relaunched before any message appears (unless the traffic engine did not stop, where the message comes first so two copies never divert at once), and the message itself now comes to the front instead of sitting unseen behind other windows while Airo looks windowless.
+
+### Fixed
+
+- **In-app update can no longer strand a windowless process**: installing no longer waits behind unbounded shutdown work — the restore steps get a bounded window, then the swap proceeds and the new copy opens, so the app never sits alive with no window and no tray icon, closable only from Task Manager.
+- **A new copy that starts hidden or minimized still proves itself**: the healthy-start proof is now liveness — window created and measurements advancing for a few seconds — instead of requiring painted frames a hidden window cannot produce, so a good update is no longer rolled back for never painting, and the proof no longer gives up after 30 minutes.
+- **Close and tray clicks rescue instead of hiding**: closing while already hidden to the tray, or while the tray icon is missing, quits for real; clicking the tray icon while the window is visible but off-screen brings it back on screen instead of hiding it.
+- **A killed update recovers cleanly**: the update lock breaks at once when its owner process is dead instead of blocking for three minutes, a missing exe beside a held lock waits and then names the lock instead of running as `Airo-new.exe`, and a kill during rollback restores the previous exe instead of leaving no runnable file.
+- **The rollback copy survives until the swap lands**: the previous exe is no longer deleted before the new one is verified in place, an interrupted install puts it back, and updating from a copy named `Airo-new.exe` is refused with a clear message instead of failing mid-swap.
+- **Every update step is written to the log**: attempts counted, install landed, healthy confirmed, rollback and block are all recorded in `airo.log`, so a failed update explains itself instead of needing a guess.
+- **A maximized window stays maximized**: it is no longer judged off-screen for overhanging the work area by its frame border, so showing it, clicking the tray icon, zooming, or a display/DPI change never un-maximizes it, a tray click hides it like any visible window, and a display change while it is hidden to the tray never surfaces it unprompted.
+- **A hand-retried update killed mid-swap still lands**: recovery now tells a manual retry's install journal (verified staged copy beside it) from an interrupted rollback, so the retry installs instead of restoring the old exe or stranding the folder.
+- **A slow shutdown cannot write over the new copy**: stop is set before the shutdown joins, and once the install/relaunch is decided — or a bounded restore times out — this copy's state writes, queued commands, filter removals and tweak restores are sealed, so a wedged thread finishing late cannot overwrite the new copy's settings or undo its heal; when the engine did not stop, the message comes before the reopen so two copies never divert traffic at once.
+- **Update proof and lock tell the truth**: a copy whose window died no longer confirms itself healthy from a stale handle, the update-lock heartbeat retries transient failures instead of dying and letting a live install be stale-broken, stale locks are broken by handle so a fresh lock can never be stranded aside, and settings saves now really flush their folder to disk.
+- **Duplicate launches and stray icons settle quietly**: a second launch that waited through a shutdown signals the copy that won and exits without a false "still closing" error, the tray retry never re-adds its icon behind a quit, a second-launch show request never posts to a destroyed window, and the traffic watchdog can no longer shut down a later session's capture through a reused handle.
+- **Window creation failure says so**: if Airo cannot create its window it logs the error and shows a message in the foreground instead of exiting silently, and zoom/minimum-size clamps now use the monitor the window is actually on.
+
 ## What's different since 0.5.0
 
 ### Changed
