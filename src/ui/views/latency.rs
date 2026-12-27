@@ -24,7 +24,10 @@ fn grade_color(g: Grade) -> COLORREF {
 
 fn verdict(l: &LatencySnap) -> &'static str {
     let lossy = l.loss_pct >= 2.0;
-    match l.grade {
+    // A high idle ping with little added by load is a far
+    // server or a long route, not a busy line: say which.
+    let far = l.idle_ms >= 70.0 && Grade::from_extra(l.extra_ms) <= Grade::B;
+    match l.effective_grade() {
         _ if lossy && l.loss_pct >= 5.0 => {
             "Packets are being lost \u{2014} expect drops and stutter"
         }
@@ -32,9 +35,21 @@ fn verdict(l: &LatencySnap) -> &'static str {
         Grade::APlus | Grade::A | Grade::B => {
             "Fine for calls and streaming, a little slow for competitive games"
         }
+        Grade::C if far => {
+            "High base ping \u{2014} streaming and calls are fine, games will feel delayed"
+        }
         Grade::C => "Busy line \u{2014} streaming is fine, calls and games will lag",
+        _ if far => "Very high base ping \u{2014} streaming is fine, games will feel delayed",
         _ => "Very busy line \u{2014} everything interactive will lag",
     }
+}
+
+/// No answer for long enough that "waiting for replies"
+/// stops being the truth: offline, or the test pings are
+/// being blocked. The first seconds after probing starts
+/// (or restarts) are still honestly waiting.
+fn no_replies(l: &LatencySnap) -> bool {
+    !l.probe_alive && l.since_reply_secs >= 15.0
 }
 
 pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
@@ -96,10 +111,10 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             theme::MUTED,
         );
         // Grade badge.
-        let gc = grade_color(l.grade);
+        let gc = grade_color(l.effective_grade());
         let br = Rect::new(num_r.right() + sc(44), hero.y + badge_y, sc(42), sc(28));
         p.round(br, sc(7), theme::SURFACE_HI, Some(gc));
-        p.text_center(br, l.grade.label(), p.fonts.title, gc);
+        p.text_center(br, l.effective_grade().label(), p.fonts.title, gc);
         let vx = br.right() + sc(14);
         let vw = (hero.right() - sc(22) - vx).max(0);
         p.text(
@@ -117,7 +132,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
                 (hero.right() - sc(22) - vx).max(0),
                 sc(28),
             ),
-            "Waiting for replies from the test servers\u{2026}",
+            if no_replies(l) {
+                "No replies \u{2014} check your connection (test pings may be blocked)"
+            } else {
+                "Waiting for replies from the test servers\u{2026}"
+            },
             p.fonts.text,
             theme::WARN,
         );
@@ -147,7 +166,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             },
             "ms",
             if alive {
-                grade_color(l.grade)
+                grade_color(Grade::from_extra(l.extra_ms))
             } else {
                 theme::TEXT
             },
@@ -164,13 +183,16 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         ),
         (
             fmt::LATENCY_TILES[3].0,
-            if alive {
+            // Once replies have stopped long enough to say
+            // so, the loss number is the story (every probe
+            // timing out is 100%): a dash hid exactly that.
+            if alive || no_replies(l) {
                 format!("{:.1}", l.loss_pct)
             } else {
                 dash()
             },
             "%",
-            if alive && l.loss_pct >= 2.0 {
+            if (alive || no_replies(l)) && l.loss_pct >= 2.0 {
                 theme::BAD
             } else {
                 theme::TEXT
@@ -234,12 +256,43 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let gy = ty + th + gap;
     let by = gy + graph_h + gap;
     let bottom_h = guard_h;
-    if chrome::engine_ok(snap) {
+    {
+        // The Guard row always shows, state included: with
+        // rate controls off it used to vanish outright, so
+        // a Guard left on read as gone. Disabled it takes
+        // no click and no Tab stop, only its tooltip.
+        let engine_ok = chrome::engine_ok(snap);
         let gw = p.text_width("Latency Guard", p.fonts.text) + sc(8) + sc(36);
         let gr = Rect::new(inner.x, by, gw, bottom_h);
-        chrome::switch_labeled(p, ui, gr, "Latency Guard", l.guard_on, Act::Guard);
-        ui.tip("While Focus is on, trims the background budget whenever their traffic raises your ping, and gives it back when the line is clean.");
-        let status = if !l.guard_on {
+        if engine_ok {
+            chrome::switch_labeled(p, ui, gr, "Latency Guard", l.guard_on, Act::Guard);
+            ui.tip("While Focus is on, trims the background budget whenever their traffic raises your ping, and gives it back when the line is clean.");
+        } else {
+            let sr = Rect::new(
+                gr.right() - sc(36),
+                gr.y + (gr.h - sc(20)) / 2,
+                sc(36),
+                sc(20),
+            );
+            chrome::draw_switch(p, ui, sr, l.guard_on, false);
+            p.text(
+                Rect::new(gr.x, gr.y, (gr.w - sc(36) - sc(8)).max(0), gr.h),
+                "Latency Guard",
+                p.fonts.text,
+                theme::MUTED,
+            );
+            ui.push(gr, Act::None);
+            ui.tip("Rate controls are off, so the Guard cannot trim anything right now.");
+        }
+        let status = if !engine_ok {
+            if l.guard_on {
+                "On, but rate controls are off \u{2014} it cannot trim background traffic right now"
+                    .to_string()
+            } else {
+                "Off \u{2014} and rate controls are off, so it cannot trim background traffic"
+                    .to_string()
+            }
+        } else if !l.guard_on {
             "Off \u{2014} Focus keeps its full background budget".to_string()
         } else if !snap.focus {
             "Works while Focus is on: trims background traffic when it raises your ping".to_string()
@@ -406,7 +459,55 @@ fn graph(p: &Paint, l: &LatencySnap, r: Rect) {
 #[cfg(test)]
 mod tests {
     use super::super::super::state::{block_top, sc};
+    use super::{no_replies, verdict};
     use crate::core::layout::Rect;
+    use crate::model::LatencySnap;
+
+    #[test]
+    fn verdict_names_a_high_base_ping_not_a_busy_line() {
+        let far = LatencySnap {
+            idle_ms: 250.0,
+            extra_ms: 2.0,
+            now_ms: 252.0,
+            ..LatencySnap::default()
+        };
+        assert_eq!(far.effective_grade(), crate::model::Grade::F);
+        assert!(verdict(&far).contains("base ping"), "{}", verdict(&far));
+        let busy = LatencySnap {
+            idle_ms: 15.0,
+            extra_ms: 500.0,
+            now_ms: 515.0,
+            ..LatencySnap::default()
+        };
+        assert!(verdict(&busy).contains("busy line"), "{}", verdict(&busy));
+        let near = LatencySnap {
+            idle_ms: 15.0,
+            extra_ms: 2.0,
+            now_ms: 17.0,
+            ..LatencySnap::default()
+        };
+        assert!(verdict(&near).contains("Great for gaming"));
+    }
+
+    #[test]
+    fn waiting_turns_into_no_replies_after_fifteen_seconds() {
+        let mut l = LatencySnap::default();
+        // Just started probing: honestly waiting.
+        assert!(!no_replies(&l));
+        l.since_reply_secs = 14.9;
+        assert!(!no_replies(&l));
+        // Nothing ever answered, long enough: say so.
+        l.since_reply_secs = 15.0;
+        assert!(no_replies(&l));
+        // Answered before, then went quiet: same verdict.
+        l.ever_answered = true;
+        l.since_reply_secs = 120.0;
+        assert!(no_replies(&l));
+        // Answering again clears it at once.
+        l.probe_alive = true;
+        l.since_reply_secs = 0.0;
+        assert!(!no_replies(&l));
+    }
 
     #[test]
     fn stat_tile_block_and_legend_swatch_are_dead_center() {

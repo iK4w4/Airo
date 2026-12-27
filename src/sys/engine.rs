@@ -99,6 +99,13 @@ pub struct EngineShared {
     /// flow event, off the packet path.
     pub flows: Mutex<Arc<HashMap<SockKey, Option<AppKey>>>>,
     pub flows_version: AtomicU64,
+    /// Session generation for flow attribution. A flow
+    /// thread whose join timed out (wedged in the driver)
+    /// can outlive its session; its updates and its
+    /// rollback must not land in the next session's table.
+    /// Bumped under the flows lock at session start, and
+    /// every flow write checks it under the same lock.
+    pub flow_epoch: AtomicU64,
     /// Bumped by publish_block so a sampler tick that read
     /// the rules before a manual Block cannot publish its
     /// stale policy over the block (see publish_block).
@@ -138,6 +145,7 @@ impl EngineShared {
             ports_version: AtomicU64::new(0),
             flows: Mutex::new(Arc::new(HashMap::new())),
             flows_version: AtomicU64::new(0),
+            flow_epoch: AtomicU64::new(0),
             block_version: AtomicU64::new(0),
             ports_want: AtomicBool::new(false),
             ports_want_at: AtomicU64::new(0),
@@ -180,8 +188,14 @@ impl EngineShared {
             } else {
                 pol.blocked.retain(|b| b != path);
             }
+            // Inside the policy lock: publish_if_block_version
+            // checks the version under the same lock, so the
+            // edit and its version move as one. Bumped after
+            // the drop, a sampler tick could slip in between,
+            // see the old version, and publish its stale
+            // policy over the block just applied.
+            self.block_version.fetch_add(1, Ordering::Release);
         }
-        self.block_version.fetch_add(1, Ordering::Release);
         self.policy_version.fetch_add(1, Ordering::Release);
         let _g = lock(&self.wake_m);
         self.wake.notify_all();
@@ -300,9 +314,86 @@ impl EngineShared {
         }
     }
 
-    fn wait_wake(&self, ms: u64) {
-        let g = lock(&self.wake_m);
-        let _ = self.wake.wait_timeout(g, Duration::from_millis(ms));
+    /// Start a flow-attribution generation: bump the epoch
+    /// and clear the table as one step under the flows
+    /// lock, so a detached flow thread from the previous
+    /// session either applied before this (and is cleared
+    /// here) or applies after (and is refused by epoch).
+    fn begin_flow_epoch(&self) -> u64 {
+        let mut f = lock(&self.flows);
+        let epoch = self.flow_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if !f.is_empty() {
+            *f = Arc::new(HashMap::new());
+            drop(f);
+            self.flows_version.fetch_add(1, Ordering::Release);
+        }
+        epoch
+    }
+
+    fn flow_epoch_current(&self, epoch: u64) -> bool {
+        self.flow_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    /// Apply flow updates only if they belong to the live
+    /// generation. False means the session was superseded
+    /// and the caller must stop, not keep writing.
+    fn apply_flow_updates_if_epoch(
+        &self,
+        epoch: u64,
+        updates: Vec<(SockKey, Option<Option<AppKey>>)>,
+    ) -> bool {
+        if updates.is_empty() {
+            return self.flow_epoch_current(epoch);
+        }
+        let mut f = lock(&self.flows);
+        if !self.flow_epoch_current(epoch) {
+            return false;
+        }
+        apply_flow_updates(Arc::make_mut(&mut f), updates);
+        drop(f);
+        self.flows_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Roll claims back only for the live generation: a
+    /// detached previous-session flow thread exiting late
+    /// must not clear the current session's table.
+    fn clear_flows_if_epoch(&self, epoch: u64) {
+        let mut f = lock(&self.flows);
+        if self.flow_epoch_current(epoch) && !f.is_empty() {
+            *f = Arc::new(HashMap::new());
+            drop(f);
+            self.flows_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Wait up to `ms`, returning early when stop is set or
+    /// the policy version moves past `since_version` (the
+    /// version the caller read before deciding to wait).
+    /// The condvar alone missed wakeups: a publish or stop
+    /// that notified before this wait began was gone, and
+    /// the engine slept the whole idle second — or the
+    /// whole restart backoff, up to 25 s — over a policy
+    /// already sitting there. Short slices re-check the
+    /// predicate itself, so the notify is only a latency
+    /// shortcut and a missed one costs at most one slice.
+    fn wait_wake(&self, ms: u64, since_version: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.stop.load(Ordering::Relaxed)
+                || self.policy_version.load(Ordering::Acquire) != since_version
+            {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let g = lock(&self.wake_m);
+            let _ = self
+                .wake
+                .wait_timeout(g, left.min(Duration::from_millis(50)));
+        }
     }
 }
 
@@ -409,20 +500,67 @@ const SEND_FAIL_LIMIT: u32 = 16;
 /// How long the driver itself queues a packet before
 /// dropping it (PARAM_QUEUE_TIME, milliseconds).
 const QUEUE_TIME_MS: u64 = 2000;
-/// Scheduler silence (while packets are arriving) after
-/// which the reader force-ends the session. Must stay
-/// below the driver queue time, with margin for the
-/// reader's shutdown and drain: at the old 4 s the driver
-/// had already dropped queued packets a full queue-time
-/// before the watchdog fired. The scheduler heartbeats
-/// every loop (50 ms at most), so 1.5 s is thirty missed
-/// beats, never a busy flush.
+/// Scheduler (or busy-reader) silence after which the
+/// watchdog force-ends the session. Must stay below the
+/// driver queue time, with margin for the shutdown and
+/// drain: at the old 4 s the driver had already dropped
+/// queued packets a full queue-time before the watchdog
+/// fired. The scheduler heartbeats every loop (50 ms at
+/// most) and inside long flushes, so 1.5 s is thirty
+/// missed beats, never a busy flush.
 const WATCHDOG_NS: u64 = 1_500_000_000;
 const _: () = assert!(WATCHDOG_NS < QUEUE_TIME_MS * 1_000_000);
+/// Grace between the watchdog's RECV shutdown (new
+/// queueing stops, queued packets drain, the scheduler's
+/// flush keeps its send side) and its BOTH shutdown
+/// (a send wedged in the driver gets its last unblock).
+const WATCHDOG_GRACE_NS: u64 = 1_000_000_000;
+/// How long session end waits for the reader / flow
+/// thread before proceeding to flush and close without
+/// it. The joins used to be unbounded, before the flush
+/// and the close: one thread wedged in the driver held
+/// the capture open and the machine's traffic hostage
+/// forever. A thread that outlives the wait is detached
+/// and fenced by the capture gate (reader) and the flow
+/// epoch (flow), so it cannot touch the next session.
+const JOIN_WAIT: Duration = Duration::from_millis(750);
 
 struct Packet {
     data: Vec<u8>,
     addr: [u8; ADDR_LEN],
+}
+
+/// One session's capture gate: set dead the moment the
+/// handle is closed, checked under the send lock before
+/// every send. A reader detached by a timed-out join
+/// wakes to a dead gate and never sends (or shuts down)
+/// a handle value the next session may have reused.
+/// The closer takes the send lock before closing, so no
+/// send is in flight across the close — except a send
+/// wedged in the driver, where the closer stops waiting
+/// (bounded) and closes anyway: that in-flight call
+/// already entered the driver on the old handle, and
+/// every later send is fenced by the dead flag.
+struct CaptureGate {
+    dead: AtomicBool,
+    send_lock: Mutex<()>,
+}
+
+impl CaptureGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            dead: AtomicBool::new(false),
+            send_lock: Mutex::new(()),
+        })
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
 }
 
 /// One counter set per sending thread. The scheduler and
@@ -431,15 +569,63 @@ struct Packet {
 /// a scheduler send path failing on every held packet
 /// never tripped the breaker while overflow traffic kept
 /// succeeding beside it.
-#[derive(Default)]
 struct SendHealth {
     consecutive_failures: u32,
+    /// Leaky failure score: +4 per failure, -1 per
+    /// success, tripping at 4 * SEND_FAIL_LIMIT. The
+    /// consecutive counter alone never tripped on an
+    /// intermittent send path (fail, succeed, fail, ...)
+    /// losing half the machine's packets forever; the
+    /// score trips on any sustained failure rate above
+    /// one in five, while a burst that recovers decays.
+    score: u32,
     sent: u64,
     failed: u64,
+    gate: Arc<CaptureGate>,
+}
+
+impl Default for SendHealth {
+    fn default() -> Self {
+        Self::with_gate(CaptureGate::new())
+    }
 }
 
 impl SendHealth {
+    fn with_gate(gate: Arc<CaptureGate>) -> Self {
+        Self {
+            consecutive_failures: 0,
+            score: 0,
+            sent: 0,
+            failed: 0,
+            gate,
+        }
+    }
+
+    fn record(&mut self, ok: bool) -> bool {
+        if ok {
+            self.consecutive_failures = 0;
+            self.score = self.score.saturating_sub(1);
+            self.sent += 1;
+            true
+        } else {
+            self.consecutive_failures += 1;
+            self.score += 4;
+            self.failed += 1;
+            false
+        }
+    }
+
     fn send(&mut self, a: Api, handle: isize, data: &[u8], addr: &[u8; ADDR_LEN]) -> bool {
+        // Dead check and send under one lock: the closer
+        // marks dead, then takes this lock before closing,
+        // so a send either completes on the live handle or
+        // never starts. A dead-gate refusal is not a send
+        // failure and does not feed the breaker.
+        let gate = self.gate.clone();
+        let _g = lock(&gate.send_lock);
+        if gate.is_dead() {
+            return false;
+        }
         let mut sent = 0u32;
         let ok = unsafe {
             (a.send)(
@@ -450,19 +636,56 @@ impl SendHealth {
                 addr.as_ptr(),
             )
         };
-        if ok != 0 && sent as usize == data.len() {
-            self.consecutive_failures = 0;
-            self.sent += 1;
-            true
-        } else {
-            self.consecutive_failures += 1;
-            self.failed += 1;
-            false
-        }
+        self.record(ok != 0 && sent as usize == data.len())
     }
 
     fn broken(&self) -> bool {
-        self.consecutive_failures >= SEND_FAIL_LIMIT
+        self.consecutive_failures >= SEND_FAIL_LIMIT || self.score >= 4 * SEND_FAIL_LIMIT
+    }
+}
+
+/// Wait, bounded, for a session thread's done signal.
+/// False means it is wedged (or gone without signalling)
+/// and the caller proceeds without it.
+fn wait_done(rx: &Receiver<()>, timeout: Duration) -> bool {
+    rx.recv_timeout(timeout).is_ok()
+}
+
+/// What the independent watchdog does this tick. It runs
+/// on its own thread, so a wedged scheduler is caught
+/// even when no packet arrives to wake the reader's old
+/// check, and a reader wedged mid-send (busy, no
+/// progress) is caught even though its receive is the
+/// thing that normally proves it alive. A reader idle in
+/// receive is not busy and never trips this.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum WatchdogStep {
+    None,
+    ShutdownRecv,
+    ShutdownBoth,
+}
+
+fn watchdog_step(
+    now: u64,
+    scheduler_heartbeat: u64,
+    reader_busy: bool,
+    reader_progress: u64,
+    fired_at: Option<u64>,
+    both_done: bool,
+) -> WatchdogStep {
+    let stale = (scheduler_heartbeat != 0 && now.saturating_sub(scheduler_heartbeat) > WATCHDOG_NS)
+        || (reader_busy
+            && reader_progress != 0
+            && now.saturating_sub(reader_progress) > WATCHDOG_NS);
+    if !stale {
+        return WatchdogStep::None;
+    }
+    match fired_at {
+        None => WatchdogStep::ShutdownRecv,
+        Some(t) if !both_done && now.saturating_sub(t) >= WATCHDOG_GRACE_NS => {
+            WatchdogStep::ShutdownBoth
+        }
+        Some(_) => WatchdogStep::None,
     }
 }
 
@@ -494,17 +717,19 @@ struct CaptureGuard {
     a: Api,
     handle: Option<isize>,
     shared: Arc<EngineShared>,
+    gate: Arc<CaptureGate>,
     flow_stop: Option<Arc<AtomicBool>>,
     flow_live: Option<Arc<Mutex<LiveFlowSlot>>>,
 }
 
 impl CaptureGuard {
-    fn new(a: Api, handle: isize, shared: Arc<EngineShared>) -> Self {
+    fn new(a: Api, handle: isize, shared: Arc<EngineShared>, gate: Arc<CaptureGate>) -> Self {
         shared.session_live.store(true, Ordering::Release);
         Self {
             a,
             handle: Some(handle),
             shared,
+            gate,
             flow_stop: None,
             flow_live: None,
         }
@@ -527,8 +752,27 @@ impl CaptureGuard {
 
     /// Close exactly once; later calls and the drop are
     /// no-ops. Clears the live flag stop_and_wait polls.
+    /// The gate is marked dead first, then the send lock
+    /// is taken (bounded: a send wedged in the driver
+    /// must not hold the close hostage either), so no
+    /// detached thread can send on the closed handle or
+    /// on a later session's reuse of its value.
     fn close_now(&mut self) {
         if let Some(h) = self.handle.take() {
+            self.gate.mark_dead();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let _g = loop {
+                match self.gate.send_lock.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            };
             unsafe { (self.a.close)(h) };
             self.shared.session_live.store(false, Ordering::Release);
         }
@@ -599,10 +843,16 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
+        // Read before the policy: any publish after this
+        // point moves the version, so the waits below return
+        // at once instead of sleeping over a policy that
+        // arrived while the load/open was failing (see
+        // wait_wake).
+        let pol_ver = shared.policy_version.load(Ordering::Acquire);
         let pol = lock(&shared.policy).clone();
         if !pol.any {
             shared.set_state(EngineState::Idle);
-            shared.wait_wake(1000);
+            shared.wait_wake(1000, pol_ver);
             continue;
         }
         if api.is_none() {
@@ -611,7 +861,7 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
                 Err(e) => {
                     shared.set_state(EngineState::Unavailable(e));
                     let (wait, next) = restart_wait(backoff, None);
-                    shared.wait_wake(wait * 1000);
+                    shared.wait_wake(wait * 1000, pol_ver);
                     backoff = next;
                     continue;
                 }
@@ -636,7 +886,7 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
             }
             shared.set_state(EngineState::Unavailable(driver::open_error(code)));
             let (wait, next) = restart_wait(backoff, None);
-            shared.wait_wake(wait * 1000);
+            shared.wait_wake(wait * 1000, pol_ver);
             backoff = next;
             continue;
         }
@@ -648,9 +898,14 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // From here the guard owns the handle: any panic
         // or spawn failure below closes the capture
         // instead of leaking it open (see CaptureGuard).
-        let mut guard = CaptureGuard::new(a, handle, shared.clone());
+        let gate = CaptureGate::new();
+        let mut guard = CaptureGuard::new(a, handle, shared.clone(), gate.clone());
         let handle = guard.handle();
         configure(a, handle);
+        // New flow generation before the supervisor spawns:
+        // a detached flow thread from the last session is
+        // fenced from this session's table from here on.
+        let flow_epoch = shared.begin_flow_epoch();
         let flow_stop = Arc::new(AtomicBool::new(false));
         // The flow handle gets a supervisor, not one attempt:
         // an open that failed at session start used to leave
@@ -663,14 +918,16 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // loop's receive.
         let flow_live: Arc<Mutex<LiveFlowSlot>> = Arc::new(Mutex::new(LiveFlowSlot::default()));
         guard.watch_flow(flow_stop.clone(), flow_live.clone());
-        let ft = {
+        let (flow_done_tx, flow_done_rx) = sync_channel::<()>(1);
+        let _ft = {
             let fs = shared.clone();
             let stop = flow_stop.clone();
             let live = flow_live.clone();
             std::thread::spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    flow_supervisor(a, fs, stop, live)
+                    flow_supervisor(a, fs, stop, live, flow_epoch)
                 }));
+                let _ = flow_done_tx.send(());
             })
         };
         // The state says Running only once the reader thread is
@@ -681,10 +938,14 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         // capture open with nobody draining it — that is the
         // whole machine offline. Catch, close below, reopen
         // after backoff like any other session error.
-        let err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaper(a, handle, &shared, &pol))) {
+        let err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaper(a, handle, &shared, &pol, &gate))) {
             Ok(e) => e,
             Err(_) => Some("The traffic engine hit a fault and restarted. Rules were paused for a moment; your connection stayed up.".to_string()),
         };
+        // The backoff wait below wakes on a publish after
+        // the session ended, not on one the session already
+        // applied: capture the version here, before cleanup.
+        let ended_ver = shared.policy_version.load(Ordering::Acquire);
         *lock(&shared.applied) = None;
         // Session over: closing the capture hands every packet
         // back to the machine, whatever state the queues are in.
@@ -700,7 +961,11 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
                 unsafe { (a.shutdown)(fh, SHUTDOWN_RECV) };
             }
         }
-        let _ = ft.join();
+        // Bounded: a flow thread wedged in the driver must
+        // not hold the capture close hostage. If it outlives
+        // the wait it is detached, fenced by its epoch, and
+        // closes its own flow handle when it wakes.
+        let _ = wait_done(&flow_done_rx, JOIN_WAIT);
         // The flow loop rolls its claims back on exit; do it
         // again here so a panicked flow thread (or a flow
         // handle that never opened over a previous session's
@@ -714,7 +979,7 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
             // once used to make this loop spin a core.
             shared.set_state(EngineState::Unavailable(e));
             let (wait, next) = restart_wait(backoff, Some(session_started.elapsed().as_secs()));
-            shared.wait_wake(wait * 1000);
+            shared.wait_wake(wait * 1000, ended_ver);
             backoff = next;
         } else {
             // A clean end (policy emptied, or stop): no rate
@@ -752,7 +1017,12 @@ fn configure(a: Api, handle: isize) {
 /// unshaped is a small sin; a packet dropped is the machine
 /// offline. It also watches the scheduler's heartbeat: silence
 /// while traffic arrives means the scheduler is wedged, so it
-/// shuts the capture down and the session fails open.
+/// shuts the capture down and the session fails open. The
+/// watchdog thread covers the cases this check cannot see
+/// (no traffic arriving, this thread itself wedged mid-send);
+/// `busy`/`progress` are how it tells a wedged reader from
+/// one idle in receive.
+#[allow(clippy::too_many_arguments)]
 fn reader_loop(
     a: Api,
     handle: isize,
@@ -761,6 +1031,9 @@ fn reader_loop(
     heartbeat: Arc<AtomicU64>,
     health: Arc<Mutex<SendHealth>>,
     shared: Arc<EngineShared>,
+    gate: Arc<CaptureGate>,
+    busy: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
 ) {
     let mut buf = vec![0u8; PKT_BUF];
     let mut addr = [0u8; ADDR_LEN];
@@ -772,26 +1045,14 @@ fn reader_loop(
     // overloaded path that can least afford it, and a
     // snapshot from before the last policy change could
     // hand a newly blocked app its packets back.
-    let mut snap_cache: Option<(u64, Instant, Rollback)> = None;
-    // One cached rollback for every hand-back path:
-    // refreshed on a policy change (a snapshot from
-    // before it could hand a newly blocked app its
-    // packets back) and at most every 2 s besides, so
-    // the overflow path never clones tables per packet.
-    fn cached<'c>(
-        cache: &'c mut Option<(u64, Instant, Rollback)>,
-        shared: &EngineShared,
-    ) -> &'c Rollback {
-        let ver = shared.policy_version.load(Ordering::Acquire);
-        let stale = cache
-            .as_ref()
-            .is_none_or(|(v, at, _)| *v != ver || at.elapsed() >= Duration::from_secs(2));
-        if stale {
-            *cache = Some((ver, Instant::now(), rollback_snapshot(shared)));
-        }
-        &cache.as_ref().unwrap().2
-    }
+    let mut snap_cache: Option<RollbackCache> = None;
     loop {
+        if gate.is_dead() {
+            // Detached past a timed-out join and the handle
+            // is closed: never touch it (or its reuse) again.
+            return;
+        }
+        busy.store(false, Ordering::Relaxed);
         let mut len = 0u32;
         let ok = unsafe {
             (a.recv)(
@@ -807,6 +1068,11 @@ fn reader_loop(
             // handle: the session is ending.
             return;
         }
+        if gate.is_dead() {
+            return;
+        }
+        busy.store(true, Ordering::Relaxed);
+        progress.store(now_ns(), Ordering::Relaxed);
         if len == 0 || len as usize > buf.len() {
             // Nothing, or a packet the buffer truncated:
             // neither can be handed back whole.
@@ -826,21 +1092,38 @@ fn reader_loop(
             // so the drain ends when the queue is empty.
             // Send stays open, so the scheduler can still
             // flush what it holds.
-            unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-            let snap = cached(&mut snap_cache, &shared);
-            hand_back(
+            shutdown_recv_if_live(a, handle, &gate);
+            {
+                let snap = rollback_cached(&mut snap_cache, &shared, true);
+                hand_back(
+                    a,
+                    handle,
+                    &health,
+                    &buf[..len as usize],
+                    &addr,
+                    snap,
+                    &shared,
+                    &gate,
+                );
+            }
+            drain_queue(
                 a,
                 handle,
                 &health,
-                &buf[..len as usize],
-                &addr,
-                snap,
+                &mut buf,
+                &mut addr,
+                &mut snap_cache,
                 &shared,
+                &gate,
+                &progress,
             );
-            drain_queue(a, handle, &health, &mut buf, &mut addr, snap, &shared);
-            if lock(&health).broken() {
-                unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
-            }
+            // RECV only, even when this thread's sends are
+            // broken: SHUTDOWN_BOTH here also killed the
+            // scheduler's send side, so its session-end
+            // flush of held and channel packets failed on
+            // a handle the reader had already shut. The
+            // scheduler flushes, then run() shuts both
+            // ways and closes.
             return;
         }
         let pkt = Packet {
@@ -856,15 +1139,20 @@ fn reader_loop(
                 // the firewall filters, the same hole the
                 // held-queue flush closes. Everyone else is
                 // handed back unshaped, fail-open as before.
-                let snap = cached(&mut snap_cache, &shared);
-                hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared);
+                let snap = rollback_cached(&mut snap_cache, &shared, false);
+                hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared, &gate);
                 if lock(&health).broken() {
                     // The reader's own send path is broken:
                     // end the session fail-open instead of
                     // dropping every overflow packet quietly.
-                    // Shutdown both ways; the channel closing
-                    // behind this return ends the scheduler.
-                    unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+                    // RECV only: new queueing stops and the
+                    // channel closing behind this return ends
+                    // the scheduler, whose flush still needs
+                    // the send side SHUTDOWN_BOTH would kill.
+                    // run() shuts both ways and closes after
+                    // that flush, freeing whatever the driver
+                    // still queues.
+                    shutdown_recv_if_live(a, handle, &gate);
                     return;
                 }
             }
@@ -872,33 +1160,64 @@ fn reader_loop(
                 // The scheduler is gone: hand this packet and
                 // the queued rest back instead of dropping
                 // them on the way out.
-                unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-                let snap = cached(&mut snap_cache, &shared);
-                hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared);
-                drain_queue(a, handle, &health, &mut buf, &mut addr, snap, &shared);
-                if lock(&health).broken() {
-                    unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+                shutdown_recv_if_live(a, handle, &gate);
+                {
+                    let snap = rollback_cached(&mut snap_cache, &shared, true);
+                    hand_back(a, handle, &health, &p.data, &p.addr, snap, &shared, &gate);
                 }
+                drain_queue(
+                    a,
+                    handle,
+                    &health,
+                    &mut buf,
+                    &mut addr,
+                    &mut snap_cache,
+                    &shared,
+                    &gate,
+                    &progress,
+                );
+                // RECV only, as above: the scheduler's
+                // flush keeps its send side; run() closes.
                 return;
             }
         }
     }
 }
 
+/// RECV shutdown that cannot land on a closed (possibly
+/// reused) handle: dead check and shutdown under the
+/// send lock the closer takes before closing.
+fn shutdown_recv_if_live(a: Api, handle: isize, gate: &CaptureGate) {
+    let _g = lock(&gate.send_lock);
+    if !gate.is_dead() {
+        unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
+    }
+}
+
 /// Reinject everything the driver still queues, until the
 /// queue is empty (receive fails) or the handle dies. Only
 /// called after a RECV shutdown, so no new packets join the
-/// queue and the drain always ends.
+/// queue and the drain always ends. The snapshot is
+/// re-checked per packet: a Block (or an attribution
+/// claim) landing mid-drain used to leak the rest of the
+/// queue under the snapshot taken at drain start.
+#[allow(clippy::too_many_arguments)]
 fn drain_queue(
     a: Api,
     handle: isize,
     health: &Mutex<SendHealth>,
     buf: &mut [u8],
     addr: &mut [u8; ADDR_LEN],
-    snap: &Rollback,
+    snap_cache: &mut Option<RollbackCache>,
     shared: &EngineShared,
+    gate: &CaptureGate,
+    progress: &AtomicU64,
 ) {
     loop {
+        if gate.is_dead() {
+            return;
+        }
+        progress.store(now_ns(), Ordering::Relaxed);
         let mut len = 0u32;
         let ok = unsafe {
             (a.recv)(
@@ -909,25 +1228,37 @@ fn drain_queue(
                 addr.as_mut_ptr(),
             )
         };
-        if ok == 0 {
+        if ok == 0 || gate.is_dead() {
             return;
         }
         if len == 0 || len as usize > buf.len() {
             continue;
         }
-        hand_back(a, handle, health, &buf[..len as usize], addr, snap, shared);
+        progress.store(now_ns(), Ordering::Relaxed);
+        let snap = rollback_cached(snap_cache, shared, true);
+        hand_back(
+            a,
+            handle,
+            health,
+            &buf[..len as usize],
+            addr,
+            snap,
+            shared,
+            gate,
+        );
         if lock(health).broken() {
             // Sends are failing outright: stop draining
-            // into a dead path. The caller shuts the
-            // capture down and closing it hands whatever
-            // the driver still queues back untouched.
+            // into a dead path. RECV is already shut, the
+            // scheduler flushes what it holds, and run()
+            // closing the capture hands whatever the
+            // driver still queues back untouched.
             return;
         }
     }
 }
 
 /// Rules and attribution as they stand when a session rolls
-/// back, taken once for the whole drain: the hand-back paths
+/// back: the hand-back paths
 /// (reader's hand, driver queue, reader channel) must apply
 /// the same Block exception the held queues do, or a blocked
 /// app's packets already taken from the driver ride an
@@ -947,6 +1278,73 @@ fn rollback_snapshot(shared: &EngineShared) -> Rollback {
         // Pointer clone, not a map clone: this runs on
         // the overloaded path.
         flows: lock(&shared.flows).clone(),
+    }
+}
+
+/// (policy, ports, flows versions, taken at, snapshot)
+type RollbackCache = (u64, u64, u64, Instant, Rollback);
+
+/// One cached rollback for every hand-back path. Always
+/// refreshed on a policy change (a snapshot from before
+/// it could hand a newly blocked app its packets back)
+/// and at most every 2 s besides, so the overflow path
+/// never clones tables per packet. With `any_version`
+/// (the session-end drain, bounded by the driver queue)
+/// a ports or flows change refreshes too: an attribution
+/// claim landing mid-drain names the blocked owner the
+/// drain-start snapshot called unknown.
+fn rollback_cached<'c>(
+    cache: &'c mut Option<RollbackCache>,
+    shared: &EngineShared,
+    any_version: bool,
+) -> &'c Rollback {
+    let pol = shared.policy_version.load(Ordering::Acquire);
+    let ports = shared.ports_version.load(Ordering::Acquire);
+    let flows = shared.flows_version.load(Ordering::Acquire);
+    let stale = cache.as_ref().is_none_or(|(p, po, f, at, _)| {
+        *p != pol
+            || at.elapsed() >= Duration::from_secs(2)
+            || (any_version && (*po != ports || *f != flows))
+    });
+    if stale {
+        *cache = Some((pol, ports, flows, Instant::now(), rollback_snapshot(shared)));
+    }
+    &cache.as_ref().unwrap().4
+}
+
+/// Rules for the session-end flush: the current policy's
+/// rules, with the session's Blocks kept. Either source
+/// alone leaks: the session's rules miss a Block that
+/// landed after its last policy check (held and channel
+/// packets handed back into the new block), and the
+/// current policy alone drops the Block whose removal
+/// ended the session (packets held under it delivered
+/// anyway). A Block in either is a Block for the flush;
+/// everyone else is handed back fail-open.
+fn flush_rules(session: &HashMap<String, Rule>, current: &Policy) -> HashMap<String, Rule> {
+    let mut m = rules_of(current);
+    for (p, r) in session {
+        if matches!(r, Rule::Drop) {
+            m.insert(p.clone(), Rule::Drop);
+        }
+    }
+    m
+}
+
+/// The flow table and the version it belongs to, read
+/// version-first and retried if it moved (the policy
+/// snapshot pattern in shaper): reading the version after
+/// the clone let a writer land between the two, pairing
+/// the old table with the new version, and the scheduler
+/// then kept the stale table until the next flow change
+/// happened to bump the version again.
+fn flow_snapshot(shared: &EngineShared) -> (u64, Arc<HashMap<SockKey, Option<AppKey>>>) {
+    loop {
+        let ver = shared.flows_version.load(Ordering::Acquire);
+        let flows = lock(&shared.flows).clone();
+        if shared.flows_version.load(Ordering::Acquire) == ver {
+            return (ver, flows);
+        }
     }
 }
 
@@ -984,6 +1382,7 @@ fn flush_decision(
 
 /// Hand one taken packet back, unless it is proven to belong
 /// to a blocked app.
+#[allow(clippy::too_many_arguments)]
 fn hand_back(
     a: Api,
     handle: isize,
@@ -992,14 +1391,27 @@ fn hand_back(
     addr: &[u8; ADDR_LEN],
     snap: &Rollback,
     shared: &EngineShared,
+    gate: &CaptureGate,
 ) {
+    // A detached reader past the close hands nothing
+    // back: the handle is gone (or reused), and the
+    // driver already freed what it still queued.
+    if gate.is_dead() {
+        return;
+    }
     if hand_back_step(data, addr, snap, shared) == HeldStep::Send {
         lock(health).send(a, handle, data, addr);
     }
 }
 
 /// Returns Some(error) if the loop died unexpectedly.
-fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) -> Option<String> {
+fn shaper(
+    a: Api,
+    handle: isize,
+    shared: &Arc<EngineShared>,
+    _initial: &Policy,
+    gate: &Arc<CaptureGate>,
+) -> Option<String> {
     let mut shapes: HashMap<AppKey, AppShape> = HashMap::new();
     // Re-read policy and version together: driver load + capture
     // open took time, and a policy published in that window must
@@ -1029,22 +1441,91 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
     prune_debt(&mut tombstones);
     let mut global_q: usize = 0;
     // Scheduler and reader send health are separate
-    // counters (see SendHealth).
-    let health = Arc::new(Mutex::new(SendHealth::default()));
-    let reader_health = Arc::new(Mutex::new(SendHealth::default()));
+    // counters (see SendHealth), sharing the capture gate.
+    let health = Arc::new(Mutex::new(SendHealth::with_gate(gate.clone())));
+    let reader_health = Arc::new(Mutex::new(SendHealth::with_gate(gate.clone())));
     let heartbeat = Arc::new(AtomicU64::new(now_ns()));
     let reader_stop = Arc::new(AtomicBool::new(false));
+    let reader_busy = Arc::new(AtomicBool::new(false));
+    let reader_progress = Arc::new(AtomicU64::new(0));
+    // Set by the watchdog when it force-ends the session;
+    // the scheduler breaks on it at its next loop top.
+    let wedged = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::new(AtomicBool::new(false));
     let (tx, rx): (SyncSender<Packet>, Receiver<Packet>) = sync_channel(CHANNEL_CAP);
-    let reader = {
-        let (a2, stop2, hb2, h2, sh2) = (
-            a,
+    let (reader_done_tx, reader_done_rx) = sync_channel::<()>(1);
+    let _reader = {
+        let (stop2, hb2, h2, sh2, g2, b2, p2) = (
             reader_stop.clone(),
             heartbeat.clone(),
             reader_health.clone(),
             shared.clone(),
+            gate.clone(),
+            reader_busy.clone(),
+            reader_progress.clone(),
         );
-        std::thread::spawn(move || reader_loop(a2, handle, tx, stop2, hb2, h2, sh2))
+        std::thread::spawn(move || {
+            reader_loop(a, handle, tx, stop2, hb2, h2, sh2, g2, b2, p2);
+            let _ = reader_done_tx.send(());
+        })
     };
+    // The independent watchdog: neither the reader's
+    // packet-arrival check nor the scheduler can see every
+    // wedge (scheduler dead with no traffic arriving;
+    // reader dead mid-send). This thread only ever shuts
+    // the capture down — RECV first, BOTH after the grace
+    // — which stops new queueing and hands the network
+    // back even if both session threads stay wedged; the
+    // close itself stays with run()'s guard. It never
+    // fires on a live session: the heartbeat moves every
+    // loop and inside long flushes, and an idle reader is
+    // not busy.
+    {
+        let (hb2, b2, p2, stop2, w2, done2, g2) = (
+            heartbeat.clone(),
+            reader_busy.clone(),
+            reader_progress.clone(),
+            reader_stop.clone(),
+            wedged.clone(),
+            watchdog_done.clone(),
+            gate.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut fired_at: Option<u64> = None;
+            let mut both_done = false;
+            loop {
+                if done2.load(Ordering::Relaxed) || g2.is_dead() {
+                    return;
+                }
+                let now = now_ns();
+                match watchdog_step(
+                    now,
+                    hb2.load(Ordering::Relaxed),
+                    b2.load(Ordering::Relaxed),
+                    p2.load(Ordering::Relaxed),
+                    fired_at,
+                    both_done,
+                ) {
+                    WatchdogStep::None => {}
+                    WatchdogStep::ShutdownRecv => {
+                        fired_at = Some(now);
+                        w2.store(true, Ordering::Relaxed);
+                        stop2.store(true, Ordering::Relaxed);
+                        if !g2.is_dead() {
+                            unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
+                        }
+                    }
+                    WatchdogStep::ShutdownBoth => {
+                        both_done = true;
+                        if !g2.is_dead() {
+                            unsafe { (a.shutdown)(handle, SHUTDOWN_BOTH) };
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
     // The reader exists now: the session is really running.
     shared.set_state(EngineState::Running);
 
@@ -1057,6 +1538,9 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         'session: loop {
         heartbeat.store(now_ns(), Ordering::Relaxed);
+        if wedged.load(Ordering::Relaxed) {
+            break Some("Rate controls are off: the traffic engine stopped responding, so the capture was shut down and your connection was left untouched.".into());
+        }
         if shared.stop.load(Ordering::Relaxed) {
             break None;
         }
@@ -1087,6 +1571,12 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
             {
                 let now = now_ns();
                 let mut h = lock(&health);
+                // Heartbeat inside the flush: a long send
+                // batch holding the health lock must not
+                // read as a wedged scheduler to the reader
+                // or the watchdog (the coupling that made
+                // a busy flush force-end its own session).
+                let mut beat = 0u32;
                 for (p, s) in shapes.iter_mut() {
                     match rules.get(&**p) {
                         Some(Rule::Drop) => {
@@ -1101,6 +1591,10 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
                             global_q -= s.q_bytes();
                             for q in [&mut s.q_up, &mut s.q_down] {
                                 for held in q.drain(..) {
+                                    beat += 1;
+                                    if beat.is_multiple_of(256) {
+                                        heartbeat.store(now_ns(), Ordering::Relaxed);
+                                    }
                                     if matches!(rule, Some(Rule::Boost)) {
                                         let mut v = held.data;
                                         if let Some(info) = pkt::parse(&v) {
@@ -1166,8 +1660,7 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
             && (flows_at.elapsed() >= Duration::from_millis(50)
                 || (flows_force && flows_at.elapsed() >= Duration::from_millis(5)))
         {
-            flows_cache = lock(&shared.flows).clone();
-            flows_ver = shared.flows_version.load(Ordering::Acquire);
+            (flows_ver, flows_cache) = flow_snapshot(shared);
             flows_at = Instant::now();
             flows_force = false;
         }
@@ -1177,6 +1670,7 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
         let mut next_due = u64::MAX;
         {
             let mut h = lock(&health);
+            let mut beat = 0u32;
             for s in shapes.values_mut() {
                 for (dir, q) in [&mut s.q_up, &mut s.q_down].into_iter().enumerate() {
                     let mut removed = 0usize;
@@ -1185,6 +1679,10 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
                             let held = q.pop_front().unwrap();
                             removed += held.data.len();
                             global_q -= held.data.len();
+                            beat += 1;
+                            if beat.is_multiple_of(256) {
+                                heartbeat.store(now_ns(), Ordering::Relaxed);
+                            }
                             h.send(a, handle, &held.data, &held.addr);
                         } else {
                             next_due = next_due.min(front.due);
@@ -1257,21 +1755,38 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
     };
     // Stop the reader (a shutdown unblocks its receive), then
     // flush everything still held before the handle closes.
+    // The wait is bounded: a reader wedged in the driver
+    // used to hold this flush (and run()'s close) hostage
+    // forever. Past the wait it is detached and fenced by
+    // the gate; the flush proceeds beside it and the close
+    // frees whatever the driver still queues.
     reader_stop.store(true, Ordering::Relaxed);
-    unsafe { (a.shutdown)(handle, SHUTDOWN_RECV) };
-    let _ = reader.join();
+    shutdown_recv_if_live(a, handle, gate);
+    let _ = wait_done(&reader_done_rx, JOIN_WAIT);
+    // Flush rules merge the session's Blocks with the
+    // current policy's (see flush_rules): a Block that
+    // landed after the session's last policy check must
+    // drop held and channel packets, not leak them.
+    let rules_flush = flush_rules(&rules, &lock(&shared.policy));
+    heartbeat.store(now_ns(), Ordering::Relaxed);
     {
         let mut h = lock(&health);
+        let mut beat = 0u32;
         for (p, s) in shapes.iter_mut() {
             // Fail open for everyone except a blocked app: its
             // held packets were delayed by Airo, and sending
             // them now would deliver traffic the Block exists
             // to stop (the filters only refuse new flows).
-            if held_step(matches!(rules.get(&**p), Some(Rule::Drop))) == HeldStep::DropBlocked {
+            if held_step(matches!(rules_flush.get(&**p), Some(Rule::Drop))) == HeldStep::DropBlocked
+            {
                 continue;
             }
             for q in [&mut s.q_up, &mut s.q_down] {
                 for held in q.drain(..) {
+                    beat += 1;
+                    if beat.is_multiple_of(256) {
+                        heartbeat.store(now_ns(), Ordering::Relaxed);
+                    }
                     h.send(a, handle, &held.data, &held.addr);
                 }
             }
@@ -1280,12 +1795,36 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
         // channel are user-space too: closing the capture
         // would not free them, so they go back as well
         // (unshaped; the session is over either way).
+        // Attribution is re-read fresh for this flush: the
+        // caches are up to a throttle window (flows) or a
+        // sampler tick (ports) behind, and a blocked app
+        // whose claim landed in that window would be handed
+        // its channel packets back as an unknown. The rules
+        // are the merged flush rules above, Block exception
+        // included from both the session and the policy
+        // as it stands now.
+        // Re-merge before the channel drain: a Block that
+        // landed during the held flush above drops channel
+        // packets too.
+        let rules_flush = flush_rules(&rules_flush, &lock(&shared.policy));
+        let ports_now = lock(&shared.ports).1.clone();
+        let (_, flows_now) = flow_snapshot(shared);
         while let Ok(p) = rx.try_recv() {
+            beat += 1;
+            if beat.is_multiple_of(256) {
+                heartbeat.store(now_ns(), Ordering::Relaxed);
+            }
             // Same Block exception as the held queues above:
             // a blocked app's packet that reached the channel
             // is not handed back into its authorized flow.
-            if flush_decision(&p.data, &p.addr, &ports_cache, &flows_cache, &rules, shared)
-                == HeldStep::Send
+            if flush_decision(
+                &p.data,
+                &p.addr,
+                &ports_now,
+                &flows_now,
+                &rules_flush,
+                shared,
+            ) == HeldStep::Send
             {
                 h.send(a, handle, &p.data, &p.addr);
             }
@@ -1309,6 +1848,11 @@ fn shaper(a: Api, handle: isize, shared: &Arc<EngineShared>, _initial: &Policy) 
     }
     prune_debt(&mut tombstones);
     *lock(&shared.debt) = tombstones;
+    // The watchdog stays armed through the flush above (a
+    // wedged flush send is exactly its BOTH case) and
+    // stands down only now; run()'s close marks the gate
+    // dead, which also ends it if this never runs.
+    watchdog_done.store(true, Ordering::Relaxed);
     result
 }
 
@@ -1601,6 +2145,22 @@ fn handle_pkt(
 }
 
 const FLOW_CLAIMS_MAX: usize = 16384;
+/// Live endpoints are capped separately from claimed keys:
+/// many endpoints share one key (accepted connections on a
+/// listening port), so the key bound alone left the
+/// endpoint, generation and order tables growing without
+/// limit on a busy listener. At the cap the oldest
+/// evictable claims make room; when every live claim is
+/// poison-keeping and none can move, a new endpoint is
+/// refused (unclaimed, socket-table attribution) rather
+/// than letting the tables grow.
+const FLOW_ENDPOINTS_MAX: usize = 16384;
+/// How far the claim tables must move (either way) before
+/// a poison-blocked eviction is retried. The eviction
+/// walk and its shared-key scan run under the flows lock;
+/// retrying on every establish while poison held the
+/// tables over the bound rescanned both per flow event.
+const FLOW_EVICT_RETRY_DELTA: usize = 512;
 
 fn apply_flow_updates(
     f: &mut HashMap<SockKey, Option<AppKey>>,
@@ -1618,29 +2178,75 @@ fn apply_flow_updates(
     }
 }
 
-/// Evict oldest flow claims until at most `target` keys
-/// remain. Endpoints touching a shared/unresolved key
-/// (a None in the lookup table) are skipped and kept:
-/// their poison is what stops a shared port attributing
-/// to one of its apps, and evicting it would reopen
-/// exactly that hole. Skipped entries keep their order
-/// at the front for the next eviction. Stale queue
-/// entries (endpoint deleted, generation moved on) are
-/// dropped without touching claims.
+/// Keep the establish-order queue near the live set, the
+/// FragCache pattern: a deleted endpoint's entry stays
+/// queued as stale, so short-flow churn grew the queue
+/// for the whole session while the claims stayed small.
+/// Rebuilt from the live entries once it outgrows twice
+/// the live set (plus slack, so a small live set does not
+/// compact constantly); amortised O(1) per establish.
+fn compact_flow_order(
+    order: &mut VecDeque<(u64, u64, Vec<SockKey>)>,
+    live_gen: &HashMap<u64, u64>,
+) {
+    if order.len() > live_gen.len() * 2 + 1024 {
+        order.retain(|(endpoint, gen, _)| live_gen.get(endpoint) == Some(gen));
+    }
+}
+
+/// Whether an eviction may run: always, unless the last
+/// one was poison-blocked at `blocked_at` (keys + live
+/// endpoints then) and the tables have not moved
+/// FLOW_EVICT_RETRY_DELTA since. Churn at a constant size
+/// never retries; real growth (new evictable claims may
+/// have arrived) or real shrinkage (poison may have
+/// ended) retries once per delta, not per event.
+fn flow_eviction_due(blocked_at: Option<usize>, size: usize) -> bool {
+    blocked_at.is_none_or(|at| size.abs_diff(at) >= FLOW_EVICT_RETRY_DELTA)
+}
+
+/// The endpoint hard cap: a new endpoint is admitted only
+/// below it (after eviction had its chance to make room);
+/// an endpoint already live always re-establishes.
+fn flow_endpoint_admitted(is_new: bool, live_endpoints: usize) -> bool {
+    !is_new || live_endpoints < FLOW_ENDPOINTS_MAX
+}
+
+/// Evict oldest flow claims until at most `target_keys`
+/// keys and `target_endpoints` live endpoints remain.
+/// Endpoints touching a shared/unresolved key (a None in
+/// the lookup table) are skipped and kept: their poison
+/// is what stops a shared port attributing to one of its
+/// apps, and evicting it would reopen exactly that hole.
+/// Skipped entries keep their order at the front for the
+/// next eviction. Stale queue entries (endpoint deleted,
+/// generation moved on) are dropped without touching
+/// claims. Each queued entry is examined at most once
+/// per call — the old walk stopped after skipping half
+/// the queue, never reaching evictable claims queued
+/// behind poison. Returns whether both targets were
+/// reached; false is poison-blocked (or the queue ran
+/// out), and the caller gates the retry.
 fn evict_flow_claims(
     claims: &mut attrib::FlowClaims<SockKey, AppKey>,
     order: &mut VecDeque<(u64, u64, Vec<SockKey>)>,
     live_gen: &mut HashMap<u64, u64>,
     f: &mut HashMap<SockKey, Option<AppKey>>,
-    target: usize,
-) {
+    target_keys: usize,
+    target_endpoints: usize,
+) -> bool {
     let shared_keys: HashSet<SockKey> = f
         .iter()
         .filter(|(_, v)| v.is_none())
         .map(|(k, _)| *k)
         .collect();
     let mut skipped: Vec<(u64, u64, Vec<SockKey>)> = Vec::new();
-    while claims.len() > target {
+    // Examine each entry present at entry at most once:
+    // skipped poison goes back on the front afterwards,
+    // so the walk always ends and never rescans it.
+    let mut remaining = order.len();
+    while remaining > 0 && (claims.len() > target_keys || live_gen.len() > target_endpoints) {
+        remaining -= 1;
         let Some((endpoint, gen, keys)) = order.pop_front() else {
             break;
         };
@@ -1649,12 +2255,6 @@ fn evict_flow_claims(
         }
         if keys.iter().any(|k| shared_keys.contains(k)) {
             skipped.push((endpoint, gen, keys));
-            // Every remaining live entry is poison-keeping:
-            // stop rather than spin; the bound yields to
-            // the poison until those flows end.
-            if skipped.len() > order.len() {
-                break;
-            }
             continue;
         }
         live_gen.remove(&endpoint);
@@ -1664,6 +2264,55 @@ fn evict_flow_claims(
     for entry in skipped.into_iter().rev() {
         order.push_front(entry);
     }
+    claims.len() <= target_keys && live_gen.len() <= target_endpoints
+}
+
+/// One gated eviction pass toward half both bounds (the
+/// oldest half goes instead of clearing all: a clear
+/// dropped every claim and every shared-port poison at
+/// once, so attribution fell back to the socket table for
+/// the whole machine until flows re-established, which
+/// pre-existing flows never do). Poison-blocked passes
+/// arm the retry gate instead of rescanning per event.
+#[allow(clippy::too_many_arguments)]
+fn evict_flow_over_cap(
+    shared: &EngineShared,
+    epoch: u64,
+    claims: &mut attrib::FlowClaims<SockKey, AppKey>,
+    order: &mut VecDeque<(u64, u64, Vec<SockKey>)>,
+    live_gen: &mut HashMap<u64, u64>,
+    interned: &mut HashMap<String, AppKey>,
+    blocked_at: &mut Option<usize>,
+) {
+    if !flow_eviction_due(*blocked_at, claims.len() + live_gen.len()) {
+        return;
+    }
+    let before = live_gen.len();
+    let reached = {
+        let mut f = lock(&shared.flows);
+        if !shared.flow_epoch_current(epoch) {
+            // Superseded session: its table is not ours
+            // to evict from.
+            return;
+        }
+        evict_flow_claims(
+            claims,
+            order,
+            live_gen,
+            Arc::make_mut(&mut f),
+            FLOW_CLAIMS_MAX / 2,
+            FLOW_ENDPOINTS_MAX / 2,
+        )
+    };
+    if live_gen.len() != before {
+        interned.clear();
+        shared.flows_version.fetch_add(1, Ordering::Release);
+    }
+    *blocked_at = if reached {
+        None
+    } else {
+        Some(claims.len() + live_gen.len())
+    };
 }
 
 /// Own the flow handle for one session: open it, run the
@@ -1678,9 +2327,10 @@ fn flow_supervisor(
     shared: Arc<EngineShared>,
     stop: Arc<AtomicBool>,
     live: Arc<Mutex<LiveFlowSlot>>,
+    epoch: u64,
 ) {
     let mut backoff = RestartBackoff::new();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && shared.flow_epoch_current(epoch) {
         let handle = unsafe {
             (a.open)(
                 c"true".as_ptr() as *const u8,
@@ -1691,7 +2341,7 @@ fn flow_supervisor(
         };
         let ran = if handle != -1 && handle != 0 {
             let gen = lock(&live).publish(handle);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || !shared.flow_epoch_current(epoch) {
                 // The session ended while the open was in
                 // flight; nobody will shut this handle down
                 // for us, so close it here. Clear and close
@@ -1709,9 +2359,9 @@ fn flow_supervisor(
             // or its claims: catch, clear, close, and let
             // the supervisor reopen like any other death.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                flow_loop(a, handle, shared.clone(), stop.clone())
+                flow_loop(a, handle, shared.clone(), stop.clone(), epoch)
             }));
-            shared.clear_flows();
+            shared.clear_flows_if_epoch(epoch);
             {
                 let mut slot = lock(&live);
                 if slot.clear(gen) {
@@ -1722,13 +2372,13 @@ fn flow_supervisor(
         } else {
             0
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || !shared.flow_epoch_current(epoch) {
             return;
         }
         // Sleep the backoff in short slices so the session
         // end never waits on a retry.
         let mut left = backoff.wait_after(ran) * 10;
-        while left > 0 && !stop.load(Ordering::Relaxed) {
+        while left > 0 && !stop.load(Ordering::Relaxed) && shared.flow_epoch_current(epoch) {
             std::thread::sleep(Duration::from_millis(100));
             left -= 1;
         }
@@ -1737,7 +2387,7 @@ fn flow_supervisor(
 
 /// Flow events give exact per-process attribution. The driver
 /// reports every flow in 16-byte form; v4 rides appear mapped.
-fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicBool>) {
+fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicBool>, epoch: u64) {
     let mut cache = super::proc::ProcCache::default();
     let mut claims = attrib::FlowClaims::<SockKey, AppKey>::default();
     let mut interned: HashMap<String, AppKey> = HashMap::new();
@@ -1748,10 +2398,13 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
     // may have been reused since).
     let mut order: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
     let mut live_gen: HashMap<u64, u64> = HashMap::new();
+    // Size at the last poison-blocked eviction, gating
+    // the retry (see flow_eviction_due).
+    let mut evict_blocked_at: Option<usize> = None;
     let mut next_gen = 0u64;
     let mut seen = 0u64;
     let mut addr = [0u8; ADDR_LEN];
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && shared.flow_epoch_current(epoch) {
         let mut len = 0u32;
         let ok = unsafe { (a.recv)(handle, std::ptr::null_mut(), 0, &mut len, addr.as_mut_ptr()) };
         if ok == 0 {
@@ -1804,43 +2457,61 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
                 // them absent, which lookup would fall through
                 // to another app's wildcard socket claim.
                 let endpoint = u64::from_le_bytes(addr[16..24].try_into().unwrap());
-                if let std::collections::hash_map::Entry::Vacant(slot) = live_gen.entry(endpoint) {
-                    next_gen += 1;
-                    slot.insert(next_gen);
-                    order.push_back((endpoint, next_gen, keys.clone()));
+                let is_new = !live_gen.contains_key(&endpoint);
+                if is_new && live_gen.len() >= FLOW_ENDPOINTS_MAX {
+                    // Make room before admitting: evict the
+                    // oldest evictable half, gated so a
+                    // poison-held table is not rescanned on
+                    // every establish.
+                    evict_flow_over_cap(
+                        &shared,
+                        epoch,
+                        &mut claims,
+                        &mut order,
+                        &mut live_gen,
+                        &mut interned,
+                        &mut evict_blocked_at,
+                    );
                 }
-                let updates = match id {
-                    Some(id) => {
-                        let app = interned
-                            .entry(id.path.clone())
-                            .or_insert_with(|| Arc::from(id.path.as_str()))
-                            .clone();
-                        claims.establish(endpoint, keys, app)
+                if !flow_endpoint_admitted(is_new, live_gen.len()) {
+                    // Still full: every live claim is
+                    // poison-keeping. Refuse this endpoint
+                    // (unclaimed; the socket table still
+                    // attributes it, fail-open) instead of
+                    // growing past the hard cap. Its delete
+                    // later is a no-op, as for a flow that
+                    // predates the handle.
+                } else {
+                    if is_new {
+                        next_gen += 1;
+                        live_gen.insert(endpoint, next_gen);
+                        order.push_back((endpoint, next_gen, keys.clone()));
+                        compact_flow_order(&mut order, &live_gen);
                     }
-                    None => claims.establish_unresolved(endpoint, keys),
-                };
-                if !updates.is_empty() || claims.len() > FLOW_CLAIMS_MAX {
-                    let mut f = lock(&shared.flows);
-                    apply_flow_updates(Arc::make_mut(&mut f), updates);
-                    if claims.len() > FLOW_CLAIMS_MAX {
-                        // Evict the oldest half instead of
-                        // clearing all: a clear dropped every
-                        // claim and every shared-port poison
-                        // at once, so attribution fell back
-                        // to the socket table for the whole
-                        // machine until flows re-established
-                        // (which pre-existing flows never do).
-                        evict_flow_claims(
+                    let updates = match id {
+                        Some(id) => {
+                            let app = interned
+                                .entry(id.path.clone())
+                                .or_insert_with(|| Arc::from(id.path.as_str()))
+                                .clone();
+                            claims.establish(endpoint, keys, app)
+                        }
+                        None => claims.establish_unresolved(endpoint, keys),
+                    };
+                    if !shared.apply_flow_updates_if_epoch(epoch, updates) {
+                        break;
+                    }
+                    if claims.len() > FLOW_CLAIMS_MAX || live_gen.len() > FLOW_ENDPOINTS_MAX {
+                        evict_flow_over_cap(
+                            &shared,
+                            epoch,
                             &mut claims,
                             &mut order,
                             &mut live_gen,
-                            Arc::make_mut(&mut f),
-                            FLOW_CLAIMS_MAX / 2,
+                            &mut interned,
+                            &mut evict_blocked_at,
                         );
-                        interned.clear();
                     }
-                    drop(f);
-                    shared.flows_version.fetch_add(1, Ordering::Release);
                 }
             }
             // The pid cache only grows; start it afresh now and
@@ -1856,17 +2527,16 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
             let endpoint = u64::from_le_bytes(addr[16..24].try_into().unwrap());
             live_gen.remove(&endpoint);
             let updates = claims.delete(endpoint);
-            if !updates.is_empty() {
-                let mut f = lock(&shared.flows);
-                apply_flow_updates(Arc::make_mut(&mut f), updates);
-                drop(f);
-                shared.flows_version.fetch_add(1, Ordering::Release);
+            if !shared.apply_flow_updates_if_epoch(epoch, updates) {
+                break;
             }
         }
     }
     // However this loop ended, its claims end with it: no
     // later handle will ever report these flows deleting.
-    shared.clear_flows();
+    // Epoch-fenced: a detached loop exiting into the next
+    // session must not clear that session's claims.
+    shared.clear_flows_if_epoch(epoch);
 }
 
 #[cfg(test)]
@@ -1885,6 +2555,10 @@ mod tests {
     static SCRIPT: Mutex<Option<ScriptRx>> = Mutex::new(None);
     static SENT: Mutex<Vec<(Instant, Vec<u8>)>> = Mutex::new(Vec::new());
     static FAKE_STOP: AtomicBool = AtomicBool::new(false);
+    // Reader-breaker test: packets left to hand out, and
+    // every shutdown mode the reader asks for.
+    static READER_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static READER_SHUTDOWNS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
     unsafe extern "system" fn fake_open(_f: *const u8, _l: i32, _p: i16, _fl: u64) -> isize {
         7
@@ -1969,6 +2643,84 @@ mod tests {
 
     fn sport_of(p: &[u8]) -> u16 {
         u16::from_be_bytes([p[20], p[21]])
+    }
+
+    #[test]
+    fn reader_send_breaker_shuts_recv_only() {
+        unsafe extern "system" fn reader_recv(
+            _h: isize,
+            buf: *mut u8,
+            _buflen: u32,
+            len: *mut u32,
+            addrp: *mut u8,
+        ) -> i32 {
+            if READER_LEFT.load(Ordering::Relaxed) == 0 {
+                return 0;
+            }
+            READER_LEFT.fetch_sub(1, Ordering::Relaxed);
+            let (data, addr) = tcp_packet(5999, 100);
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+                std::ptr::copy_nonoverlapping(addr.as_ptr(), addrp, ADDR_LEN);
+                *len = data.len() as u32;
+            }
+            1
+        }
+        unsafe extern "system" fn failing_send(
+            _h: isize,
+            _d: *const u8,
+            _l: u32,
+            sent: *mut u32,
+            _a: *const u8,
+        ) -> i32 {
+            unsafe { *sent = 0 };
+            0
+        }
+        unsafe extern "system" fn recording_shutdown(_h: isize, how: i32) -> i32 {
+            lock(&READER_SHUTDOWNS).push(how);
+            1
+        }
+        let mut api = fake_api();
+        api.recv = reader_recv;
+        api.send = failing_send;
+        api.shutdown = recording_shutdown;
+        let run_reader = |tx: SyncSender<Packet>, stop: bool, left: usize| {
+            READER_LEFT.store(left, Ordering::Relaxed);
+            lock(&READER_SHUTDOWNS).clear();
+            let gate = CaptureGate::new();
+            let health = Arc::new(Mutex::new(SendHealth::with_gate(gate.clone())));
+            reader_loop(
+                api,
+                7,
+                tx,
+                Arc::new(AtomicBool::new(stop)),
+                Arc::new(AtomicU64::new(0)),
+                health.clone(),
+                EngineShared::new(),
+                gate,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            (lock(&READER_SHUTDOWNS).clone(), health)
+        };
+        // Overflow with a broken send path: RECV only, so
+        // the scheduler's flush keeps its send side. (The
+        // rendezvous channel is always full here.)
+        let (tx, _rx) = sync_channel::<Packet>(0);
+        let (modes, health) = run_reader(tx, false, 100);
+        assert_eq!(modes, vec![SHUTDOWN_RECV]);
+        assert!(lock(&health).broken());
+        assert_eq!(lock(&health).failed, u64::from(SEND_FAIL_LIMIT));
+        // Scheduler gone (channel disconnected): RECV only.
+        let (tx, rx) = sync_channel::<Packet>(1);
+        drop(rx);
+        let (modes, _health) = run_reader(tx, false, 1);
+        assert_eq!(modes, vec![SHUTDOWN_RECV]);
+        // Session ending (hand-back and drain): RECV only,
+        // even though the hand-back send failed.
+        let (tx, _rx) = sync_channel::<Packet>(1);
+        let (modes, _health) = run_reader(tx, true, 1);
+        assert_eq!(modes, vec![SHUTDOWN_RECV]);
     }
 
     #[test]
@@ -2234,16 +2986,21 @@ mod tests {
         // Unwind path: drop alone shuts down and closes,
         // and clears the live flag.
         let shared = EngineShared::new();
+        let gate = CaptureGate::new();
         {
-            let _guard = CaptureGuard::new(api, 42, shared.clone());
+            let _guard = CaptureGuard::new(api, 42, shared.clone(), gate.clone());
             assert!(shared.session_live.load(Ordering::Relaxed));
+            assert!(!gate.is_dead());
         }
+        // Close marked the gate dead: a detached thread
+        // waking now cannot send on the closed handle.
+        assert!(gate.is_dead());
         assert_eq!(SHUTDOWNS.load(Ordering::Relaxed), 1);
         assert_eq!(CLOSES.load(Ordering::Relaxed), 1);
         assert!(!shared.session_live.load(Ordering::Relaxed));
         // Normal path: explicit close, drop is a no-op.
         {
-            let mut guard = CaptureGuard::new(api, 43, shared.clone());
+            let mut guard = CaptureGuard::new(api, 43, shared.clone(), CaptureGate::new());
             guard.shutdown_both();
             guard.close_now();
             guard.close_now();
@@ -2253,7 +3010,7 @@ mod tests {
         // Panic path: the guard still closes.
         let shared2 = shared.clone();
         let r = std::panic::catch_unwind(move || {
-            let _guard = CaptureGuard::new(api, 44, shared2);
+            let _guard = CaptureGuard::new(api, 44, shared2, CaptureGate::new());
             panic!("session fault outside the shaper");
         });
         assert!(r.is_err());
@@ -2373,6 +3130,7 @@ mod tests {
         });
         let seen = shared.block_version();
         shared.publish_block("c:\\bad.exe", true);
+        assert_eq!(shared.block_version(), seen + 1);
         // Caps survive, block lands at once.
         let pol = lock(&shared.policy).clone();
         assert_eq!(pol.blocked, vec!["c:\\bad.exe".to_string()]);
@@ -2468,6 +3226,190 @@ mod tests {
     }
 
     #[test]
+    fn send_breaker_trips_on_intermittent_failures() {
+        // Fail/succeed alternating: the consecutive counter
+        // never passes 1, but half the packets are being
+        // lost, so the leaky score must trip the breaker.
+        let mut h = SendHealth::default();
+        for _ in 0..100 {
+            h.record(false);
+            if h.broken() {
+                break;
+            }
+            h.record(true);
+        }
+        assert!(h.broken(), "score {}", h.score);
+        assert_eq!(h.consecutive_failures, 1);
+        // One failure in five is the sustained-rate floor:
+        // it decays exactly and never trips.
+        let mut h = SendHealth::default();
+        for _ in 0..200 {
+            h.record(false);
+            for _ in 0..4 {
+                h.record(true);
+            }
+        }
+        assert!(!h.broken(), "score {}", h.score);
+        // A burst just under the consecutive limit that
+        // then recovers decays instead of staying armed.
+        let mut h = SendHealth::default();
+        for _ in 0..SEND_FAIL_LIMIT - 1 {
+            h.record(false);
+        }
+        assert!(!h.broken());
+        for _ in 0..100 {
+            h.record(true);
+        }
+        assert_eq!(h.score, 0);
+        assert!(!h.broken());
+    }
+
+    #[test]
+    fn dead_gate_refuses_sends_without_feeding_breaker() {
+        let gate = CaptureGate::new();
+        let mut h = SendHealth::with_gate(gate.clone());
+        gate.mark_dead();
+        // fake_send would succeed; the dead gate must not
+        // let the call reach the (closed, maybe reused)
+        // handle, and the refusal is not a send failure.
+        assert!(!h.send(fake_api(), 7, b"x", &[0u8; ADDR_LEN]));
+        assert_eq!(h.sent, 0);
+        assert_eq!(h.failed, 0);
+        assert!(!h.broken());
+    }
+
+    #[test]
+    fn flush_rules_keep_blocks_from_session_and_current_policy() {
+        let mut session = HashMap::new();
+        session.insert("c:\\old-block.exe".to_string(), Rule::Drop);
+        session.insert("c:\\capped.exe".to_string(), Rule::Cap(1_000));
+        // Block landed after the session's last policy
+        // check, and the session's block was since removed:
+        // both must drop in the flush, the capped app (no
+        // longer in the policy) is handed back.
+        let current = Policy {
+            caps: Vec::new(),
+            boosted: Vec::new(),
+            blocked: vec!["c:\\new-block.exe".to_string()],
+            any: true,
+        };
+        let m = flush_rules(&session, &current);
+        assert_eq!(m.get("c:\\old-block.exe"), Some(&Rule::Drop));
+        assert_eq!(m.get("c:\\new-block.exe"), Some(&Rule::Drop));
+        assert_eq!(m.get("c:\\capped.exe"), None);
+        // Current cap/boost still read through for
+        // everyone the session did not block.
+        let current = Policy {
+            caps: vec![("c:\\capped.exe".to_string(), 2_000)],
+            boosted: vec!["c:\\old-block.exe".to_string()],
+            blocked: Vec::new(),
+            any: true,
+        };
+        let m = flush_rules(&session, &current);
+        assert_eq!(m.get("c:\\capped.exe"), Some(&Rule::Cap(2_000)));
+        // Session Block wins over a current Boost.
+        assert_eq!(m.get("c:\\old-block.exe"), Some(&Rule::Drop));
+    }
+
+    #[test]
+    fn drain_snapshot_refreshes_on_block_and_attribution() {
+        let shared = EngineShared::new();
+        let mut cache: Option<RollbackCache> = None;
+        assert!(rollback_cached(&mut cache, &shared, true).rules.is_empty());
+        // A Block landing mid-drain refreshes the snapshot
+        // the next drained packet is judged under.
+        shared.publish_block("c:\\blocked.exe", true);
+        let snap = rollback_cached(&mut cache, &shared, true);
+        assert_eq!(snap.rules.get("c:\\blocked.exe"), Some(&Rule::Drop));
+        // An attribution change alone refreshes the drain
+        // snapshot, but not the overflow one (which only
+        // follows policy, plus its 2 s bound).
+        shared.flows_version.fetch_add(1, Ordering::Release);
+        let before = cache.as_ref().unwrap().3;
+        let _ = rollback_cached(&mut cache, &shared, false);
+        assert_eq!(cache.as_ref().unwrap().3, before);
+        let _ = rollback_cached(&mut cache, &shared, true);
+        assert!(cache.as_ref().unwrap().3 >= before);
+        assert_eq!(
+            cache.as_ref().unwrap().2,
+            shared.flows_version.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn watchdog_steps_recv_then_both_and_never_on_idle() {
+        let t = 10_000_000_000u64;
+        // Fresh heartbeat, reader idle in receive: nothing,
+        // however old the reader's last progress is.
+        assert_eq!(
+            watchdog_step(t, t, false, 1, None, false),
+            WatchdogStep::None
+        );
+        // Scheduler silent past the bound: RECV first.
+        assert_eq!(
+            watchdog_step(t, t - WATCHDOG_NS - 1, false, 0, None, false),
+            WatchdogStep::ShutdownRecv
+        );
+        // Reader busy with no progress (wedged mid-send):
+        // RECV first even with a fresh scheduler heartbeat.
+        assert_eq!(
+            watchdog_step(t, t, true, t - WATCHDOG_NS - 1, None, false),
+            WatchdogStep::ShutdownRecv
+        );
+        // Still stale inside the grace: no escalation yet.
+        assert_eq!(
+            watchdog_step(t, 1, false, 0, Some(t - WATCHDOG_GRACE_NS + 1), false),
+            WatchdogStep::None
+        );
+        // Still stale past the grace: BOTH, once.
+        assert_eq!(
+            watchdog_step(t, 1, false, 0, Some(t - WATCHDOG_GRACE_NS), false),
+            WatchdogStep::ShutdownBoth
+        );
+        assert_eq!(
+            watchdog_step(t, 1, false, 0, Some(t - WATCHDOG_GRACE_NS), true),
+            WatchdogStep::None
+        );
+        // Recovered heartbeat after firing: no escalation.
+        assert_eq!(
+            watchdog_step(t, t, false, 0, Some(t - WATCHDOG_GRACE_NS), false),
+            WatchdogStep::None
+        );
+    }
+
+    #[test]
+    fn bounded_join_wait_is_bounded() {
+        let (tx, rx) = sync_channel::<()>(1);
+        let started = Instant::now();
+        assert!(!wait_done(&rx, Duration::from_millis(30)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tx.send(()).unwrap();
+        assert!(wait_done(&rx, Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn detached_flow_thread_cannot_write_next_session() {
+        let shared = EngineShared::new();
+        let key: SockKey = (6, false, [0u8; 16], 5001);
+        let app: AppKey = Arc::from("c:\\a.exe");
+        let epoch1 = shared.begin_flow_epoch();
+        assert!(shared.apply_flow_updates_if_epoch(epoch1, vec![(key, Some(Some(app.clone())))],));
+        assert_eq!(lock(&shared.flows).len(), 1);
+        // Next session: the table clears at the epoch bump,
+        // and the old generation can neither write nor
+        // clear the new session's claims.
+        let epoch2 = shared.begin_flow_epoch();
+        assert!(epoch2 > epoch1);
+        assert!(lock(&shared.flows).is_empty());
+        assert!(shared.apply_flow_updates_if_epoch(epoch2, vec![(key, Some(Some(app.clone())))],));
+        assert!(!shared.apply_flow_updates_if_epoch(epoch1, vec![(key, None)]));
+        shared.clear_flows_if_epoch(epoch1);
+        assert_eq!(lock(&shared.flows).len(), 1);
+        shared.clear_flows_if_epoch(epoch2);
+        assert!(lock(&shared.flows).is_empty());
+    }
+
+    #[test]
     fn eviction_keeps_newest_half_and_shared_poison() {
         let mut claims = attrib::FlowClaims::<SockKey, AppKey>::default();
         let mut f: HashMap<SockKey, Option<AppKey>> = HashMap::new();
@@ -2493,13 +3435,199 @@ mod tests {
             order.push_back((ep, ep + 1, vec![key(port)]));
         }
         assert_eq!(claims.len(), 11);
-        evict_flow_claims(&mut claims, &mut order, &mut live_gen, &mut f, 5);
+        assert!(evict_flow_claims(
+            &mut claims,
+            &mut order,
+            &mut live_gen,
+            &mut f,
+            5,
+            5
+        ));
         assert!(claims.len() <= 5, "len {}", claims.len());
+        assert!(live_gen.len() <= 5, "endpoints {}", live_gen.len());
         // Shared poison kept, newest claims kept, oldest
         // unshared evicted.
         assert_eq!(f.get(&key(1000)), Some(&None));
         assert!(f.contains_key(&key(1011)));
         assert!(!f.contains_key(&key(1002)));
+    }
+
+    #[test]
+    fn eviction_reaches_behind_poison_and_reports_blocked() {
+        let mut claims = attrib::FlowClaims::<SockKey, AppKey>::default();
+        let mut f: HashMap<SockKey, Option<AppKey>> = HashMap::new();
+        let mut order: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
+        let mut live_gen: HashMap<u64, u64> = HashMap::new();
+        let key = |port: u16| (17u8, false, [0u8; 16], port);
+        // Three poison-keeping endpoints queued ahead of
+        // two evictable ones: the old walk stopped after
+        // skipping half the queue and never reached them.
+        for (ep, port, app) in [
+            (0u64, 1000u16, "c:\\a.exe"),
+            (1, 1000, "c:\\b.exe"),
+            (2, 1000, "c:\\c.exe"),
+            (3, 1003, "c:\\a.exe"),
+            (4, 1004, "c:\\a.exe"),
+        ] {
+            let app: AppKey = Arc::from(app);
+            let updates = claims.establish(ep, vec![key(port)], app);
+            apply_flow_updates(&mut f, updates);
+            live_gen.insert(ep, ep + 1);
+            order.push_back((ep, ep + 1, vec![key(port)]));
+        }
+        assert_eq!(f.get(&key(1000)), Some(&None));
+        assert!(evict_flow_claims(
+            &mut claims,
+            &mut order,
+            &mut live_gen,
+            &mut f,
+            1,
+            3
+        ));
+        assert_eq!(live_gen.len(), 3);
+        assert!(!f.contains_key(&key(1003)));
+        assert!(!f.contains_key(&key(1004)));
+        assert_eq!(f.get(&key(1000)), Some(&None));
+        // Nothing evictable left: poison-blocked is
+        // reported, poison and order survive for the retry.
+        assert!(!evict_flow_claims(
+            &mut claims,
+            &mut order,
+            &mut live_gen,
+            &mut f,
+            0,
+            0
+        ));
+        assert_eq!(live_gen.len(), 3);
+        assert_eq!(order.len(), 3);
+        assert_eq!(f.get(&key(1000)), Some(&None));
+    }
+
+    #[test]
+    fn flow_order_compacts_to_live_and_eviction_gate_holds() {
+        let key = |port: u16| (17u8, false, [0u8; 16], port);
+        let mut live_gen: HashMap<u64, u64> = HashMap::new();
+        live_gen.insert(1, 10);
+        live_gen.insert(2, 20);
+        // Short-flow churn: thousands of stale entries
+        // around two live ones.
+        let mut order: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
+        order.push_back((1, 10, vec![key(1001)]));
+        for ep in 1000..4000u64 {
+            order.push_back((ep, 1, vec![key(2000)]));
+        }
+        order.push_back((2, 20, vec![key(1002)]));
+        compact_flow_order(&mut order, &live_gen);
+        assert_eq!(
+            order.iter().map(|(ep, _, _)| *ep).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        // Below the bound nothing is rebuilt.
+        let mut small: VecDeque<(u64, u64, Vec<SockKey>)> = VecDeque::new();
+        small.push_back((9, 1, vec![key(1009)]));
+        compact_flow_order(&mut small, &live_gen);
+        assert_eq!(small.len(), 1);
+        // The poison-blocked retry gate: no retry at a
+        // constant size or inside the delta, one retry
+        // once the tables really moved either way.
+        assert!(flow_eviction_due(None, 0));
+        assert!(!flow_eviction_due(Some(10_000), 10_000));
+        assert!(!flow_eviction_due(
+            Some(10_000),
+            10_000 + FLOW_EVICT_RETRY_DELTA - 1
+        ));
+        assert!(flow_eviction_due(
+            Some(10_000),
+            10_000 + FLOW_EVICT_RETRY_DELTA
+        ));
+        assert!(flow_eviction_due(
+            Some(10_000),
+            10_000 - FLOW_EVICT_RETRY_DELTA
+        ));
+        // The endpoint hard cap itself.
+        assert!(flow_endpoint_admitted(true, FLOW_ENDPOINTS_MAX - 1));
+        assert!(!flow_endpoint_admitted(true, FLOW_ENDPOINTS_MAX));
+        assert!(flow_endpoint_admitted(false, FLOW_ENDPOINTS_MAX));
+    }
+
+    #[test]
+    fn wait_wake_survives_a_missed_notify() {
+        // Publish (and its notify) lands before the wait
+        // begins: the wait must still return at once, not
+        // sleep the whole backoff over the new policy.
+        let shared = EngineShared::new();
+        let ver = shared.policy_version.load(Ordering::Acquire);
+        shared.publish_block("c:\\bad.exe", true);
+        let t0 = Instant::now();
+        shared.wait_wake(5_000, ver);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        // Stop already set before the wait: same.
+        let shared = EngineShared::new();
+        let ver = shared.policy_version.load(Ordering::Acquire);
+        shared.stop.store(true, Ordering::Relaxed);
+        let t0 = Instant::now();
+        shared.wait_wake(5_000, ver);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        // Nothing moves: the wait really waits.
+        let shared = EngineShared::new();
+        let ver = shared.policy_version.load(Ordering::Acquire);
+        let t0 = Instant::now();
+        shared.wait_wake(150, ver);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(140),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // A publish during the wait wakes it early.
+        let shared = EngineShared::new();
+        let ver = shared.policy_version.load(Ordering::Acquire);
+        let sh = shared.clone();
+        let th = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sh.publish_block("c:\\bad.exe", true);
+        });
+        let t0 = Instant::now();
+        shared.wait_wake(5_000, ver);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let _ = th.join();
+    }
+
+    #[test]
+    fn flow_snapshot_pairs_version_with_table() {
+        let shared = EngineShared::new();
+        let blocked: AppKey = Arc::from("c:\\blocked.exe");
+        let mut local = [0u8; 16];
+        local[..4].copy_from_slice(&[10, 0, 0, 2]);
+        {
+            let mut f = lock(&shared.flows);
+            Arc::make_mut(&mut f).insert((6, false, local, 5001), Some(blocked));
+        }
+        shared.flows_version.store(7, Ordering::Release);
+        let (ver, flows) = flow_snapshot(&shared);
+        assert_eq!(ver, 7);
+        assert_eq!(flows.len(), 1);
+        // The session-end flush reading this fresh table
+        // refuses the blocked app's channel packet, where
+        // the stale empty cache handed it back.
+        let mut rules = HashMap::new();
+        rules.insert("c:\\blocked.exe".to_string(), Rule::Drop);
+        let (pkt, addr) = tcp_packet(5001, 100);
+        let ports: HashMap<SockKey, Option<AppKey>> = HashMap::new();
+        assert_eq!(
+            flush_decision(&pkt, &addr, &ports, &flows, &rules, &shared),
+            HeldStep::DropBlocked
+        );
+        assert_eq!(
+            flush_decision(&pkt, &addr, &ports, &HashMap::new(), &rules, &shared),
+            HeldStep::Send
+        );
+        // After a rollback the snapshot is the new empty
+        // table at the bumped version, never the old pair.
+        shared.clear_flows();
+        let (ver, flows) = flow_snapshot(&shared);
+        assert_eq!(ver, 8);
+        assert!(flows.is_empty());
     }
 
     #[test]
@@ -2578,7 +3706,7 @@ mod tests {
         let pol2 = policy.clone();
         let (done_tx, done_rx) = channel();
         let th = std::thread::spawn(move || {
-            let r = shaper(fake_api(), 7, &sh, &pol2);
+            let r = shaper(fake_api(), 7, &sh, &pol2, &CaptureGate::new());
             let _ = done_tx.send(r);
         });
 

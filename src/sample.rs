@@ -14,7 +14,7 @@ use crate::core::rate::{
     RateHist, RateMeter, LOSS_WINDOW_SECS,
 };
 use crate::core::settings::Mode;
-use crate::core::{attrib, diag, game, guard, sched, shape, usage};
+use crate::core::{attrib, diag, game, guard, pkt, sched, shape, usage};
 use crate::model::{
     AppRow, ConnRow, EngineState, Grade, Snapshot, TweakId, TweakPhase, LONG_HIST_LEN,
 };
@@ -168,6 +168,17 @@ fn ports_scan_due(since_last: Duration, wanted: bool) -> bool {
     since_last >= Duration::from_secs(2) || (wanted && since_last >= Duration::from_millis(200))
 }
 
+/// The engine's fallback key for one socket row, normalized
+/// the way the engine normalizes packet addresses: an
+/// IPv4-mapped IPv6 socket (dual-stack listener, mapped
+/// local address) must claim the plain IPv4 key, or packets
+/// for it -- unmapped at lookup -- never match the claim and
+/// fall through to another app's wildcard or no cap at all.
+fn sock_key(proto: u8, v6: bool, local: [u8; 16], lport: u16) -> crate::sys::engine::SockKey {
+    let (v6, local) = pkt::unmapped(v6, local);
+    (proto, v6, local, lport)
+}
+
 /// Connections + engine port fallback. The scan result
 /// lives in state and is republished on every tick;
 /// rebuilding it empty between scans made the
@@ -218,14 +229,14 @@ fn scan_sockets(app: &Arc<App>, st: &mut AppState, now: Instant, wanted: bool) {
                         // by that app's rule.
                         attrib::claim_unresolved_port(
                             &mut portmap,
-                            (s.proto, s.v6, s.local, s.lport),
+                            sock_key(s.proto, s.v6, s.local, s.lport),
                         );
                         continue;
                     }
                 };
                 socket_pids.insert(s.pid);
                 *links.entry(id.path.clone()).or_insert(0) += 1;
-                let key = (s.proto, s.v6, s.local, s.lport);
+                let key = sock_key(s.proto, s.v6, s.local, s.lport);
                 let app_key = interned
                     .entry(id.path.clone())
                     .or_insert_with(|| Arc::from(id.path.as_str()))
@@ -533,13 +544,23 @@ pub fn sampler(app: Arc<App>) {
         // so it can never replace or delete one the user set,
         // and turning it off (or quitting) leaves nothing behind.
         // A manual or schedule rule for the game always wins.
+        // The app auto-boost is holding at Boost, so its row
+        // can say so: the overlay laid Boost over the manual
+        // rule, or a manual Boost is already there and the
+        // overlay would keep holding it if that rule were
+        // clicked away. A manual or schedule Limit wins and
+        // the overlay holds nothing.
+        let mut autoboosted: Option<String> = None;
         if rules.settings.autoboost {
             let fg = foreground_path(&mut st.proc_cache, &mut st.last_fg, &|p| {
                 st.paths.get(p).is_some_and(|a| !a.pids.is_empty())
             });
             if let Some(g) = fg.as_deref().filter(|p| game::is_game(p)) {
-                if !rules.blocked.contains_key(g) {
+                if !rules.blocked.contains_key(g)
+                    && matches!(eff_modes.get(g), None | Some(Mode::Boost))
+                {
                     eff_modes.entry(g.to_string()).or_insert(Mode::Boost);
+                    autoboosted = Some(g.to_string());
                 }
             }
         }
@@ -582,6 +603,7 @@ pub fn sampler(app: Arc<App>) {
                 focus_share: None,
                 long_hist: agg.long_hist.snapshot(),
                 scheduled: sched::firing(&rules.schedules, path, weekday, minute).map(|s| s.mode),
+                autoboosted: autoboosted.as_deref() == Some(path.as_str()),
             });
         }
 
@@ -609,6 +631,7 @@ pub fn sampler(app: Arc<App>) {
                     long_hist: Arc::default(),
                     scheduled: sched::firing(&rules.schedules, path, weekday, minute)
                         .map(|s| s.mode),
+                    autoboosted: autoboosted.as_deref() == Some(path.as_str()),
                 });
             }
         }
@@ -653,8 +676,14 @@ pub fn sampler(app: Arc<App>) {
                 })
                 .collect();
             bg.sort_by(|a, b| a.path.cmp(&b.path));
-            let demands: Vec<u64> = bg.iter().map(|a| (a.down + a.up) as u64).collect();
-            // Quantized to 5% steps: raw shares move every tick,
+            // The engine enforces a cap per direction (one
+            // pacer each way at the full cap), so the budget
+            // being split is a per-direction budget: demand
+            // is the busier direction, not down+up. Splitting
+            // the total and enforcing it each way handed the
+            // background twice the Focus budget.
+            let demands: Vec<u64> = bg.iter().map(|a| a.down.max(a.up) as u64).collect();
+            // Quantized to small steps: raw shares move every tick,
             // and every move republishes the policy and rebuilds
             // the engine's rule map for a difference nobody can
             // feel. The step shrinks when there are more apps
@@ -665,8 +694,9 @@ pub fn sampler(app: Arc<App>) {
             for (a, share) in bg.iter().zip(shares) {
                 caps_extra.push((a.path.clone(), share));
             }
-            // Publish for the Guard.
-            let load: f64 = bg.iter().map(|a| a.down + a.up).sum();
+            // Publish for the Guard, in the same per-direction
+            // terms as the budget it is compared against.
+            let load: f64 = bg.iter().map(|a| a.down.max(a.up)).sum();
             *crate::sys::lock(&app.guard_input) = GuardInput {
                 focus_on: true,
                 budget_bps: budget,
@@ -733,7 +763,12 @@ pub fn sampler(app: Arc<App>) {
                 }
             }
             if let Ok(mut t) = app.tweaks.try_lock() {
-                t.sync_priority(on, &boosted);
+                // Re-check under the lock: shutdown restore
+                // may have run while the boosted set computed;
+                // never re-raise priority after it.
+                if !app.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    t.sync_priority(on, &boosted);
+                }
             }
         }
 
@@ -971,7 +1006,16 @@ fn foreground_path(
 pub fn latency_loop(app: Arc<App>) {
     let echo = match icmp::Echo::new() {
         Some(e) => e,
-        None => return,
+        None => {
+            // No echo handle at all: nothing will ever
+            // answer, so the view must not sit on "waiting
+            // for replies" — mark the reply clock long past
+            // waiting and let it say no replies.
+            let mut lat = crate::sys::lock(&app.latency);
+            lat.ever_answered = false;
+            lat.since_reply_secs = 60.0;
+            return;
+        }
     };
     const N: usize = icmp::REFLECTORS.len();
     let mut active = [0usize, 1, 2];
@@ -996,7 +1040,11 @@ pub fn latency_loop(app: Arc<App>) {
     let epoch = Instant::now();
     let mut last_guard = Instant::now();
     let mut gateway: Option<f32> = None;
+    // When a test server last answered, or when probing
+    // (re)started: the view's "waiting for replies" is
+    // only honest for the first seconds of this clock.
     let mut last_ok = Instant::now();
+    let mut ever_answered = false;
     let mut last_probe: Option<Instant> = None;
 
     loop {
@@ -1033,6 +1081,17 @@ pub fn latency_loop(app: Arc<App>) {
             ring.clear();
             outcomes.clear();
             gateway = None;
+            // The Guard too: its multiplier and bloat ring
+            // describe the pre-pause network, and a cut earned
+            // there must not throttle the background on a
+            // network it has never measured.
+            guard = guard::Guard::new();
+            last_guard = Instant::now();
+            // The reply clock too: answers from before the
+            // pause say nothing about this network, and the
+            // view gets its honest waiting seconds again.
+            last_ok = Instant::now();
+            ever_answered = false;
         }
         last_probe = Some(Instant::now());
         let gi = crate::sys::lock(&app.guard_input).clone();
@@ -1053,6 +1112,7 @@ pub fn latency_loop(app: Arc<App>) {
         match rtt {
             Some(ms) => {
                 last_ok = Instant::now();
+                ever_answered = true;
                 misses[idx] = 0;
                 samples[idx] += 1;
                 // Weighted by the real gap since this
@@ -1171,6 +1231,8 @@ pub fn latency_loop(app: Arc<App>) {
         lat.gateway_ms = gateway;
         lat.ring = ring.iter().copied().collect();
         lat.probe_alive = probe_alive;
+        lat.ever_answered = ever_answered;
+        lat.since_reply_secs = last_ok.elapsed().as_secs_f32();
         lat.guard_on = guard_on;
         drop(lat);
         std::thread::sleep(icmp::PROBE_INTERVAL);
@@ -1200,6 +1262,32 @@ mod tests {
         assert!(ports_scan_due(Duration::from_secs(2), false));
         assert!(ports_scan_due(Duration::from_secs(2), true));
         assert!(!ports_scan_due(Duration::ZERO, true));
+    }
+
+    #[test]
+    fn mapped_v6_socket_claims_the_ipv4_key() {
+        // Dual-stack socket row: local ::ffff:192.168.1.5.
+        let mut mapped = [0u8; 16];
+        mapped[10] = 0xff;
+        mapped[11] = 0xff;
+        mapped[12..].copy_from_slice(&[192, 168, 1, 5]);
+        let mut v4 = [0u8; 16];
+        v4[..4].copy_from_slice(&[192, 168, 1, 5]);
+        // The claim/poison key is exactly the key the engine
+        // builds from the packet's unmapped local address.
+        assert_eq!(sock_key(6, true, mapped, 51000), (6, false, v4, 51000));
+        assert_eq!(sock_key(17, true, mapped, 53), (17, false, v4, 53));
+        // Plain v4 and real v6 rows pass through untouched.
+        assert_eq!(sock_key(6, false, v4, 51000), (6, false, v4, 51000));
+        let mut v6 = [0u8; 16];
+        v6[0] = 0x20;
+        v6[15] = 1;
+        assert_eq!(sock_key(6, true, v6, 51000), (6, true, v6, 51000));
+        // A mapped wildcard claims the v4 wildcard.
+        let mut wild = [0u8; 16];
+        wild[10] = 0xff;
+        wild[11] = 0xff;
+        assert_eq!(sock_key(6, true, wild, 8080), (6, false, [0; 16], 8080));
     }
 
     #[test]

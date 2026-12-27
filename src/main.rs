@@ -150,8 +150,30 @@ fn main() {
                 message_box(
                     "Airo updated, but the previous copy is still running after 15 seconds, so the new copy could not start. Close Airo completely, then open it again.",
                 );
+                return;
             }
-            return;
+            // A second launch during shutdown signalled a
+            // dying window and exited, and then nothing was
+            // running. When the running copy is shutting
+            // down, wait for its lock and become the running
+            // copy instead. The grace re-check covers quit
+            // beginning just as this launch signalled.
+            if !sys::single::shutting_down_or_soon() {
+                return;
+            }
+            match sys::single::acquire_wait(std::time::Duration::from_secs(30)) {
+                Ok(i) => i,
+                Err(sys::single::AcquireError::AlreadyRunning) => {
+                    message_box(
+                        "The previous copy of Airo is still closing after 30 seconds, so this copy could not start. Close Airo completely, then open it again.",
+                    );
+                    return;
+                }
+                Err(sys::single::AcquireError::Blocked(msg)) => {
+                    message_box(&msg);
+                    return;
+                }
+            }
         }
         Err(sys::single::AcquireError::Blocked(msg)) => {
             message_box(&msg);
@@ -182,6 +204,23 @@ fn main() {
     let app = app::App::new();
     app.store
         .log_line(concat!("Airo ", env!("CARGO_PKG_VERSION"), " starting"));
+
+    // Mark shutdown the moment it begins, so a second launch
+    // landing in it waits for the lock (above) instead of
+    // signalling a dying window. Main is inside the message
+    // loop when quit flips stop/window_gone, so a watcher
+    // does the marking; it exits once marked.
+    {
+        let marker = instance.shutdown_marker();
+        let a = app.clone();
+        std::thread::spawn(move || loop {
+            if a.stop.load(Ordering::Relaxed) || a.window_gone.load(Ordering::Relaxed) {
+                marker.mark();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+    }
 
     // GDI+ starts once for the whole process; the footer glyphs
     // use it on every paint, and starting/stopping it per paint
@@ -231,30 +270,56 @@ fn main() {
     {
         let a = app.clone();
         std::thread::spawn(move || {
-            let mut seq_at_paint: Option<u64> = None;
-            for _ in 0..18_000 {
-                if a.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if a.healthy_proof() {
-                    let seq = sys::lock(&a.snap).seq;
-                    match seq_at_paint {
-                        None => seq_at_paint = Some(seq),
-                        Some(first) if seq > first => {
-                            if sys::updater::confirm_healthy() {
-                                return;
-                            }
-                            // Lock busy / journal write failed:
-                            // retry on a slow cadence.
-                            std::thread::sleep(std::time::Duration::from_secs(2));
-                            continue;
+            // Supervised: a fault here used to end the proof
+            // silently, and a healthy swapped-in copy burned
+            // rollback attempts for a thread's panic. Restart
+            // inside the same overall window.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1_800);
+            loop {
+                let a2 = a.clone();
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    healthy_proof_loop(&a2, deadline)
+                }));
+                match done {
+                    Ok(()) => return,
+                    Err(_) => {
+                        if a.stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+                            return;
                         }
-                        _ => {}
+                        a.thread_restarts.fetch_add(1, Ordering::Relaxed);
+                        a.store
+                            .log_line("healthy-proof thread faulted; restarting it");
+                        std::thread::sleep(std::time::Duration::from_secs(1));
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         });
+    }
+
+    fn healthy_proof_loop(a: &app::App, deadline: std::time::Instant) {
+        let mut seq_at_paint: Option<u64> = None;
+        while std::time::Instant::now() < deadline {
+            if a.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if a.healthy_proof() {
+                let seq = sys::lock(&a.snap).seq;
+                match seq_at_paint {
+                    None => seq_at_paint = Some(seq),
+                    Some(first) if seq > first => {
+                        if sys::updater::confirm_healthy() {
+                            return;
+                        }
+                        // Lock busy / journal write failed:
+                        // retry on a slow cadence.
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     // Sleep out a restart wait in short slices, so quitting
@@ -282,9 +347,17 @@ fn main() {
                 if a.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if faulted {
-                    a.thread_restarts.fetch_add(1, Ordering::Relaxed);
+                if !faulted {
+                    // A clean return is Quit (or the channel
+                    // closing): the drain is done. Restarting
+                    // it re-asserted every Block, reset their
+                    // connections, and sat in recv while main
+                    // waited out its whole 10-second join
+                    // bound on every ordinary quit and every
+                    // install close. Only a fault restarts.
+                    return;
                 }
+                a.thread_restarts.fetch_add(1, Ordering::Relaxed);
                 wait_restart(&a, backoff.wait_after(started.elapsed().as_secs()));
             }
         })
@@ -348,6 +421,7 @@ fn main() {
 
     let hwnd = ui::window::run(app.clone(), &instance);
     app.window_gone.store(true, Ordering::Relaxed);
+    instance.mark_shutting_down();
     unsafe {
         windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(gdiplus_token);
     }
@@ -357,7 +431,23 @@ fn main() {
     // command still in flight must land before the restore
     // pass, never after it.
     app.send(app::Cmd::Quit);
-    let _ = control_thread.join();
+    // Bounded like the engine join below: a wedged control
+    // call (WFP, NIC restart) must not hang shutdown forever
+    // holding the single-instance names. A command still in
+    // flight past the bound cannot re-apply tweaks after the
+    // restore: workers re-check stop inside the tweaks lock.
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !control_thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if control_thread.is_finished() {
+            let _ = control_thread.join();
+        } else {
+            app.store
+                .log_line("control thread did not stop within 10 seconds; continuing shutdown");
+        }
+    }
     // A clean user quit after the window painted confirms a
     // swapped-in copy healthy: quick quits must not burn all
     // rollback attempts. (No-op for a normal copy.)
@@ -416,6 +506,16 @@ fn main() {
         sys::lock(&app.update).phase,
         app::UpdatePhase::Installing { .. }
     );
+    // The waiting offer behind this install: re-saved with a
+    // current timestamp on every discard/failure path below
+    // (so the banner returns on the reopened old copy), and
+    // cleared only once the swap has actually landed.
+    let offer_release = sys::lock(&app.update).phase.release().cloned();
+    let resave_offer = |release: &Option<core::update::Release>| {
+        if let Some(release) = release {
+            sys::updater::save_waiting_offer(release, unix_now_secs(), true);
+        }
+    };
     let staged = sys::lock(&app.update_staged).take();
     if let Some(staged) = staged {
         if !installing || staged.expired() || !engine_stopped {
@@ -429,6 +529,7 @@ fn main() {
             app.store
                 .log_line(&format!("staged update discarded: {why}"));
             sys::updater::discard_staged(&staged);
+            resave_offer(&offer_release);
             if installing {
                 message_box(&format!(
                     "The update was not installed because {why}. Airo will reopen with the previous version; check for updates to try again."
@@ -440,6 +541,7 @@ fn main() {
         } else {
             match sys::updater::install_staged(&staged) {
                 Ok(exe) => {
+                    sys::updater::clear_waiting_offer();
                     app.store
                         .log_line(&format!("update {} installed; reopening", staged.version));
                     if !tweak_failures.is_empty() {
@@ -457,6 +559,7 @@ fn main() {
                     }
                 }
                 Err(e) => {
+                    resave_offer(&offer_release);
                     app.store.log_line(&format!("update install failed: {e}"));
                     message_box(&format!(
                         "The update could not be installed: {e}. Airo will reopen with the previous version."
@@ -470,6 +573,7 @@ fn main() {
     } else if installing {
         // Installing phase with nothing staged should not
         // happen; reopen rather than vanish.
+        resave_offer(&offer_release);
         app.store
             .log_line("installing phase with no staged update; reopening");
         if let Ok(exe) = std::env::current_exe() {
@@ -488,6 +592,14 @@ fn main() {
         }
     }
     app.store.log_line("Airo stopped");
+}
+
+#[cfg(windows)]
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(windows)]
@@ -522,7 +634,13 @@ fn relaunch_elevated(updated: bool) {
             sei.lpParameters = params.as_ptr();
         }
         sei.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&mut sei);
+        // A declined UAC prompt or failed launch must not be
+        // a silent exit: say so instead of vanishing.
+        if ShellExecuteExW(&mut sei) == 0 {
+            message_box(
+                "Airo could not reopen with administrator rights. Open Airo.exe yourself and accept the Windows prompt to continue.",
+            );
+        }
     }
 }
 

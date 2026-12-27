@@ -167,6 +167,9 @@ pub struct App {
     /// seeing, even though the app recovered by itself.
     pub thread_restarts: std::sync::atomic::AtomicU64,
     pub save_failing: std::sync::atomic::AtomicBool,
+    /// Over-cap rule count last warned about on save, so the
+    /// warning repeats only when the count changes.
+    pub overcap_warned: std::sync::atomic::AtomicUsize,
     /// The physical adapter's GUID, resolved once and cached:
     /// it cannot change mid-session, and re-resolving after an
     /// adapter restart races the adapter coming back.
@@ -181,6 +184,9 @@ pub struct App {
     /// Filters whose removal has not been proven yet; retried
     /// the same way, so "allowed" never lies either.
     pub pending_unblocks: Mutex<std::collections::HashSet<String>>,
+    /// Blocked paths whose open connections could not be reset
+    /// yet; retried on the block cadence until proven.
+    pub pending_resets: Mutex<std::collections::HashSet<String>>,
     /// Daily usage history, owned by the sampler and saved on a
     /// slow cadence.
     pub usage: Mutex<crate::core::usage::Usage>,
@@ -300,10 +306,12 @@ impl App {
             load_bps: std::sync::atomic::AtomicU64::new(0),
             thread_restarts: std::sync::atomic::AtomicU64::new(0),
             save_failing: std::sync::atomic::AtomicBool::new(false),
+            overcap_warned: std::sync::atomic::AtomicUsize::new(0),
             adapter_guid: Mutex::new(None),
             filter_error: Mutex::new(None),
             unenforced_blocks: Mutex::new(Default::default()),
             pending_unblocks: Mutex::new(Default::default()),
+            pending_resets: Mutex::new(Default::default()),
             usage: Mutex::new(usage),
             tz_offset_min: Mutex::new(local_offset_minutes()),
             notice: Mutex::new(note),
@@ -385,9 +393,17 @@ fn wfp_handle_dead(err: &str) -> bool {
 fn note_wfp_error(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>, err: &str) -> bool {
     if wfp_handle_dead(err) && wfp.is_some() {
         *wfp = None;
+        // With no Block rules saved there is nothing being
+        // left unenforced: say Block is unavailable, not
+        // that saved rules may not be enforced.
+        let has_blocked = !crate::sys::lock(&app.state).blocked.is_empty();
         *crate::sys::lock(&app.filter_error) = Some(
-            "The firewall filter engine connection was lost, so saved Block rules may not be enforced right now. Airo keeps retrying."
-                .to_string(),
+            if has_blocked {
+                "The firewall filter engine connection was lost, so saved Block rules may not be enforced right now. Airo keeps retrying."
+            } else {
+                "Block is unavailable right now: the firewall filter engine connection was lost. Airo keeps retrying."
+            }
+            .to_string(),
         );
         app.store
             .log_line(&format!("filter engine handle dropped after: {err}"));
@@ -421,6 +437,15 @@ fn reset_blocked(app: &Arc<App>, path: &str) {
     if n > 0 {
         app.store
             .log_line(&format!("reset {n} open connection(s) of {path}"));
+        crate::sys::lock(&app.pending_resets).remove(path);
+    } else if n < 0 {
+        app.store.log_line(&format!(
+            "could not reset open connection(s) of {path} ({}); will retry",
+            -n
+        ));
+        crate::sys::lock(&app.pending_resets).insert(path.to_string());
+    } else {
+        crate::sys::lock(&app.pending_resets).remove(path);
     }
 }
 
@@ -455,6 +480,14 @@ fn retry_blocks(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>) {
         let blocked = crate::sys::lock(&app.state).blocked.clone();
         crate::sys::lock(&app.unenforced_blocks).retain(|p| blocked.contains_key(p));
         crate::sys::lock(&app.pending_unblocks).retain(|p| !blocked.contains_key(p));
+        crate::sys::lock(&app.pending_resets).retain(|p| blocked.contains_key(p));
+    }
+    let resets: Vec<String> = crate::sys::lock(&app.pending_resets)
+        .iter()
+        .cloned()
+        .collect();
+    for path in resets {
+        reset_blocked(app, &path);
     }
     // Sweep orphaned filters every retry, not only when the
     // engine first opens: a sweep that failed at startup (or a
@@ -533,6 +566,76 @@ fn retry_blocks(app: &Arc<App>, wfp: &mut Option<wfp::Wfp>) {
     }
 }
 
+/// Pending unblocks still worth attempting: queued removals
+/// whose app is not saved Blocked again. Sorted so the log
+/// order is stable.
+fn unblocks_to_attempt(
+    pending: &std::collections::HashSet<String>,
+    blocked: &std::collections::HashMap<String, ()>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = pending
+        .iter()
+        .filter(|p| !blocked.contains_key(*p))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// One last attempt to remove queued Block filters before
+/// exit. The retry cadence is 30 s; quitting inside it used
+/// to leave an allowed app blocked by a persistent filter
+/// with no saved rule, until the next launch's sweep — and
+/// forever if Airo never launched again. Runs on the control
+/// thread's Quit (it owns the engine handle) and again from
+/// save_and_restore when anything is still queued (session
+/// end, or a control thread that never drained). Failures
+/// stay queued and logged; the next launch sweep is the
+/// backstop, never a claim that removal happened.
+fn final_pending_unblocks(app: &App, wfp: &mut Option<wfp::Wfp>) {
+    let pending = {
+        let blocked = crate::sys::lock(&app.state).blocked.clone();
+        let mut queued = crate::sys::lock(&app.pending_unblocks);
+        queued.retain(|p| !blocked.contains_key(p));
+        unblocks_to_attempt(&queued, &blocked)
+    };
+    if pending.is_empty() {
+        return;
+    }
+    if wfp.is_none() {
+        *wfp = wfp::Wfp::open().ok();
+        if wfp.is_some() {
+            *crate::sys::lock(&app.filter_error) = None;
+        }
+    }
+    for path in pending {
+        match wfp.as_ref().map(|w| w.unblock(&path)) {
+            Some(Ok(())) => {
+                crate::sys::lock(&app.pending_unblocks).remove(&path);
+                app.store
+                    .log_line(&format!("filter removed on exit: {path}"));
+            }
+            Some(Err(e)) => {
+                app.store.log_line(&format!(
+                    "filter removal failed on exit for {path}: {e}; it stays queued for the next launch"
+                ));
+                if wfp_handle_dead(&e) {
+                    // Dead handle: drop it; a fresh one is
+                    // opened by the save_and_restore attempt.
+                    *wfp = None;
+                    return;
+                }
+            }
+            None => {
+                app.store.log_line(
+                    "filter engine unavailable on exit; queued filter removals stay for the next launch",
+                );
+                return;
+            }
+        }
+    }
+}
+
 /// The control thread: every system mutation happens here, one
 /// at a time, verified, then persisted.
 pub fn control_loop(app: Arc<App>) {
@@ -543,16 +646,22 @@ pub fn control_loop(app: Arc<App>) {
         // Saved Block rules stay saved and read as unenforced;
         // the engine open is retried on the slow cadence below,
         // because a transient failure must not disable Block
-        // for the whole session.
-        let why = "Windows would not open the firewall filter engine, so saved Block rules are not being enforced right now.";
-        *crate::sys::lock(&app.filter_error) = Some(why.to_string());
-        app.store
-            .log_line("filter engine unavailable at startup; saved blocks not re-asserted");
+        // for the whole session. With no Block rules saved
+        // the banner must not claim saved rules are going
+        // unenforced: Block is simply unavailable.
         let blocked: Vec<String> = crate::sys::lock(&app.state)
             .blocked
             .keys()
             .cloned()
             .collect();
+        let why = if blocked.is_empty() {
+            "Block is unavailable right now: Windows would not open the firewall filter engine. Airo keeps retrying."
+        } else {
+            "Windows would not open the firewall filter engine, so saved Block rules are not being enforced right now."
+        };
+        *crate::sys::lock(&app.filter_error) = Some(why.to_string());
+        app.store
+            .log_line("filter engine unavailable at startup; saved blocks not re-asserted");
         crate::sys::lock(&app.unenforced_blocks).extend(blocked);
     }
     // Re-assert persisted blocks; sweep anything orphaned first.
@@ -629,9 +738,19 @@ pub fn control_loop(app: Arc<App>) {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
-        if app.stop.load(Ordering::Relaxed) {
-            break;
-        }
+        // No stop check here: tray Quit sets stop before the
+        // window closes, and breaking on it dropped every
+        // command still queued ahead of main's Quit — a Block
+        // or mode change clicked just before quitting silently
+        // never applied and never saved. The channel is FIFO,
+        // so Quit itself is the drain barrier: everything the
+        // user asked for before it runs first, then Quit ends
+        // the loop. Tweak commands are the one exception and
+        // check stop in their own arm, because shutdown
+        // restores tweaks either way and none may land after
+        // the restore. Session end sends no Quit; there the
+        // queue drains the same way and the timeout above
+        // ends the loop once it is empty.
         match cmd {
             Cmd::Mode(path, mode) => {
                 let mut st = crate::sys::lock(&app.state);
@@ -763,9 +882,20 @@ pub fn control_loop(app: Arc<App>) {
                 persist_state(&app);
             }
             Cmd::Tweak(id, on) => {
+                if app.stop.load(Ordering::Relaxed) {
+                    continue;
+                }
                 app.store.log_line(&format!("tweak {id:?} -> {on}"));
                 let guid = app.adapter_guid();
-                crate::sys::lock(&app.tweaks).set(id, on, guid.as_deref());
+                {
+                    let mut t = crate::sys::lock(&app.tweaks);
+                    // Re-check under the lock: session end may
+                    // have restored while the GUID resolved.
+                    if app.stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    t.set(id, on, guid.as_deref());
+                }
                 let rows = crate::sys::lock(&app.tweaks).rows.clone();
                 if let Some(r) = rows.iter().find(|r| r.id == id) {
                     app.store
@@ -1018,7 +1148,10 @@ pub fn control_loop(app: Arc<App>) {
                 crate::sys::lock(&app.state).settings.update_check = on;
                 persist_state(&app);
             }
-            Cmd::Quit => break,
+            Cmd::Quit => {
+                final_pending_unblocks(&app, &mut wfp);
+                break;
+            }
         }
     }
 }
@@ -1039,25 +1172,145 @@ pub fn default_adapter_guid() -> Option<String> {
 /// state again.
 /// Returns tweak-restore failures, one line each; empty is a
 /// clean restore.
+/// Lock with a bound: Some(guard) when it lands in time,
+/// None when another thread still holds it at the deadline.
+/// A poisoned lock still yields its guard, like sys::lock.
+fn lock_bounded<T>(
+    m: &Mutex<T>,
+    timeout: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 pub fn save_and_restore(app: &App) -> Vec<String> {
+    // Stop first, before the restore: workers check this
+    // inside the tweaks lock, so an in-flight sampler or
+    // control command cannot re-apply a tweak or priority
+    // after the restore pass has run.
+    app.stop.store(true, Ordering::Relaxed);
     {
         // Keep today's usage even if the minute timer had not
         // fired: the file is tiny and the user asked for it.
         let u = crate::sys::lock(&app.usage);
         let text = crate::core::usage::serialize(&u);
         drop(u);
-        let _ = persist::save_usage(&app.store, &text);
+        if let Err(e) = persist::save_usage(&app.store, &text) {
+            app.store.log_line(&format!("usage save failed: {e}"));
+        }
     }
+    // Settings first, before anything that can wait: at
+    // session end Windows may terminate the process when its
+    // budget runs out, and the save must not sit behind the
+    // tweaks lock or the restore itself.
+    persist_state(app);
+    // Queued filter removals get their final attempt here
+    // too when the control thread never drained (session
+    // end) or its attempt failed. No-op when none are queued,
+    // which is the normal quit after the Quit drain.
+    final_pending_unblocks(app, &mut None);
     let guid = app.cached_adapter_guid().or_else(default_adapter_guid);
-    let failures = crate::sys::lock(&app.tweaks).restore_everything(guid.as_deref());
+    // Bounded wait for the tweaks lock: a tweak apply in
+    // flight (adapter restart) holds it for seconds, and at
+    // session end an unbounded wait ate the whole budget —
+    // restore and save both lost to the kill. Past the bound
+    // the restore points stay on disk and heal next launch,
+    // and the failure is reported, never claimed clean.
+    let failures = match lock_bounded(&app.tweaks, std::time::Duration::from_secs(3)) {
+        Some(mut t) => t.restore_everything(guid.as_deref()),
+        None => {
+            app.store.log_line(
+                "Game Boost restore timed out waiting for a tweak still in progress; restore points kept for the next launch",
+            );
+            vec!["Game Boost (restore timed out; kept for the next launch)".to_string()]
+        }
+    };
     persist_state(app);
     failures
 }
 
+/// Rules the config file will not carry: serialize drops
+/// over-length paths and profile names, and parse keeps
+/// over-cardinality excess verbatim but unenforced. Either
+/// way the rule applies now and is gone (or inert) after a
+/// restart, which used to happen silently. Counted here, at
+/// the one save choke point, so persist_state can say so.
+fn over_cap_dropped(st: &State) -> usize {
+    use crate::core::settings::{
+        MAX_PATH_LEN, MAX_PROFILES, MAX_PROFILE_ENTRIES, MAX_PROFILE_NAME_LEN, MAX_RULES,
+        MAX_SCHEDULES,
+    };
+    let long = |path: &str| path.len() > MAX_PATH_LEN;
+    let mut n = 0usize;
+    n += st
+        .modes
+        .iter()
+        .filter(|(p, m)| **m != Mode::Free && long(p))
+        .count();
+    n += st.limits.keys().filter(|p| long(p)).count();
+    n += st.blocked.keys().filter(|p| long(p)).count();
+    n += st.schedules.iter().filter(|sc| long(&sc.path)).count();
+    n += st.modes.len().saturating_sub(MAX_RULES);
+    n += st.limits.len().saturating_sub(MAX_RULES);
+    n += st.blocked.len().saturating_sub(MAX_RULES);
+    n += st.schedules.len().saturating_sub(MAX_SCHEDULES);
+    n += st.profiles.len().saturating_sub(MAX_PROFILES);
+    for p in &st.profiles {
+        if p.name.len() > MAX_PROFILE_NAME_LEN {
+            n += 1;
+            continue;
+        }
+        n += p
+            .modes
+            .iter()
+            .filter(|(path, m)| *m != Mode::Free && long(path))
+            .count();
+        n += p.blocked.iter().filter(|path| long(path)).count();
+        n += p.limits.iter().filter(|(path, _)| long(path)).count();
+        if let Some(schedules) = &p.schedules {
+            n += schedules.iter().filter(|sc| long(&sc.path)).count();
+            n += schedules.len().saturating_sub(MAX_PROFILE_ENTRIES);
+        }
+        n += p.modes.len().saturating_sub(MAX_PROFILE_ENTRIES);
+        n += p.blocked.len().saturating_sub(MAX_PROFILE_ENTRIES);
+        n += p.limits.len().saturating_sub(MAX_PROFILE_ENTRIES);
+    }
+    n
+}
+
 pub fn persist_state(app: &App) {
-    // Clone under the lock, write after dropping it: the atomic
-    // write + fsync must not stall the sampler and UI.
+    // One mutex across clone + serialize + write: two racing
+    // persists must land in clone order, or the slower write
+    // of an older clone resurrects what the newer one cleared
+    // (a Dismiss or Later coming back). The state lock itself
+    // is still dropped before the write, so the atomic write +
+    // fsync does not stall the sampler and UI.
+    static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+    let _persist = crate::sys::lock(&PERSIST_LOCK);
     let st = crate::sys::lock(&app.state).clone();
+    // Over-cap rules are dropped by serialize/parse caps;
+    // say so once per changed count instead of letting the
+    // rule vanish on restart without a word.
+    let dropped = over_cap_dropped(&st);
+    if dropped != app.overcap_warned.swap(dropped, Ordering::Relaxed) && dropped > 0 {
+        app.store.log_line(&format!(
+            "{dropped} rule(s) over the config size caps will not be saved"
+        ));
+        *crate::sys::lock(&app.notice) = Some(format!(
+            "{dropped} rule(s) are too large to save and will not survive a restart. They apply until Airo closes."
+        ));
+    }
     match persist::save_config(&app.store, &st) {
         Ok(()) => {
             app.save_failing.store(false, Ordering::Relaxed);
@@ -1203,119 +1456,126 @@ impl App {
             .clone();
         let app = self.clone();
         std::thread::spawn(move || {
-            let result = updater::check_latest(&cancel, &blocked, &dismissed);
-            if !app.gen_current(gen) {
-                return; // Cancelled or superseded meanwhile.
-            }
-            // Decide the new phase and the side effects under
-            // the lock; run the side effects after dropping it.
-            enum Side {
-                None,
-                Offer(Release, bool),
-                NotOffered,
-            }
-            let (side, log) = {
-                let mut ui = crate::sys::lock(&app.update);
-                if !matches!(ui.phase, UpdatePhase::Checking) {
-                    return;
+            run_update_worker(&app, gen, || {
+                let result = updater::check_latest(&cancel, &blocked, &dismissed);
+                if !app.gen_current(gen) {
+                    return; // Cancelled or superseded meanwhile.
                 }
-                let resume = ui.resume_phase.take();
-                match result {
-                    Ok(release) => {
-                        let (dismissed, later) = {
-                            let st = crate::sys::lock(&app.state);
-                            (
-                                st.settings.update_dismissed.clone(),
-                                st.settings.update_later.clone(),
-                            )
-                        };
-                        match update::check_verdict(
-                            &release,
-                            updater::current_version(),
-                            &ui.blocked_version,
-                            &dismissed,
-                        ) {
-                            update::CheckVerdict::Offer => {
-                                let log = format!("update {} is available", release.version);
-                                // The persisted Later is spent by
-                                // this re-offer, unless the user
-                                // put this version off during this
-                                // run: then it still owes a remind
-                                // next launch.
-                                let clear_later = !later.is_empty()
-                                    && !update::versions_equal(&ui.later_version, &release.version);
-                                ui.phase = UpdatePhase::Available {
-                                    release: release.clone(),
-                                    manual: manual || later_remind,
-                                };
-                                (Side::Offer(release, clear_later), Some(log))
-                            }
-                            update::CheckVerdict::NotOffered(message) => {
-                                let log =
-                                    format!("update {} not offered: {message}", release.version);
-                                // Whatever Later was waiting for
-                                // is no longer offered — including
-                                // when it names this very version
-                                // (dismissed, blocked, no longer
-                                // newer): clear it, session too.
-                                ui.later_version.clear();
-                                ui.phase = if !manual {
-                                    UpdatePhase::Idle
-                                } else if message.starts_with("You're up to date") {
-                                    UpdatePhase::UpToDate
-                                } else {
-                                    UpdatePhase::Failed {
-                                        message,
-                                        release: None,
-                                        retryable: false,
-                                    }
-                                };
-                                (Side::NotOffered, Some(log))
+                // Decide the new phase and the side effects under
+                // the lock; run the side effects after dropping it.
+                enum Side {
+                    None,
+                    Offer(Release, bool),
+                    NotOffered,
+                }
+                let (side, log) = {
+                    let mut ui = crate::sys::lock(&app.update);
+                    if !matches!(ui.phase, UpdatePhase::Checking) {
+                        return;
+                    }
+                    let resume = ui.resume_phase.take();
+                    match result {
+                        Ok(release) => {
+                            let (dismissed, later) = {
+                                let st = crate::sys::lock(&app.state);
+                                (
+                                    st.settings.update_dismissed.clone(),
+                                    st.settings.update_later.clone(),
+                                )
+                            };
+                            match update::check_verdict(
+                                &release,
+                                updater::current_version(),
+                                &ui.blocked_version,
+                                &dismissed,
+                            ) {
+                                update::CheckVerdict::Offer => {
+                                    let log = format!("update {} is available", release.version);
+                                    // The persisted Later is spent by
+                                    // this re-offer, unless the user
+                                    // put this version off during this
+                                    // run: then it still owes a remind
+                                    // next launch.
+                                    let clear_later = !later.is_empty()
+                                        && !update::versions_equal(
+                                            &ui.later_version,
+                                            &release.version,
+                                        );
+                                    ui.phase = UpdatePhase::Available {
+                                        release: release.clone(),
+                                        manual: manual || later_remind,
+                                    };
+                                    (Side::Offer(release, clear_later), Some(log))
+                                }
+                                update::CheckVerdict::NotOffered(message) => {
+                                    let log = format!(
+                                        "update {} not offered: {message}",
+                                        release.version
+                                    );
+                                    // Whatever Later was waiting for
+                                    // is no longer offered — including
+                                    // when it names this very version
+                                    // (dismissed, blocked, no longer
+                                    // newer): clear it, session too.
+                                    ui.later_version.clear();
+                                    ui.phase = if !manual {
+                                        UpdatePhase::Idle
+                                    } else if message.starts_with("You're up to date") {
+                                        UpdatePhase::UpToDate
+                                    } else {
+                                        UpdatePhase::Failed {
+                                            message,
+                                            release: None,
+                                            retryable: false,
+                                        }
+                                    };
+                                    (Side::NotOffered, Some(log))
+                                }
                             }
                         }
+                        Err(e) if e == "cancelled" => {
+                            ui.phase = resume.unwrap_or(UpdatePhase::Idle);
+                            (Side::None, None)
+                        }
+                        Err(e) => {
+                            let log = format!("update check failed: {e}");
+                            ui.phase = match (manual, resume) {
+                                // A failed refresh keeps the waiting
+                                // offer, with the failure shown on it.
+                                (true, Some(resume)) => UpdatePhase::Failed {
+                                    message: format!("Update check failed: {e}."),
+                                    release: resume.release().cloned(),
+                                    retryable: true,
+                                },
+                                (true, None) => UpdatePhase::Failed {
+                                    message: format!("Update check failed: {e}."),
+                                    release: None,
+                                    retryable: false,
+                                },
+                                (false, Some(resume)) => resume,
+                                (false, None) => UpdatePhase::Idle,
+                            };
+                            (Side::None, Some(log))
+                        }
                     }
-                    Err(e) if e == "cancelled" => {
-                        ui.phase = resume.unwrap_or(UpdatePhase::Idle);
-                        (Side::None, None)
-                    }
-                    Err(e) => {
-                        let log = format!("update check failed: {e}");
-                        ui.phase = match (manual, resume) {
-                            // A failed refresh keeps the waiting
-                            // offer, with the failure shown on it.
-                            (true, Some(resume)) => UpdatePhase::Failed {
-                                message: format!("Update check failed: {e}."),
-                                release: resume.release().cloned(),
-                                retryable: true,
-                            },
-                            (true, None) => UpdatePhase::Failed {
-                                message: format!("Update check failed: {e}."),
-                                release: None,
-                                retryable: false,
-                            },
-                            (false, Some(resume)) => resume,
-                            (false, None) => UpdatePhase::Idle,
-                        };
-                        (Side::None, Some(log))
-                    }
+                };
+                if let Some(log) = log {
+                    app.store.log_line(&log);
                 }
-            };
-            if let Some(log) = log {
-                app.store.log_line(&log);
-            }
-            match side {
-                Side::Offer(release, clear_later) => {
-                    updater::save_waiting_offer(&release, now, manual || later_remind);
-                    if clear_later {
+                match side {
+                    Side::Offer(release, clear_later) => {
+                        updater::save_waiting_offer(&release, now, manual || later_remind);
+                        if clear_later {
+                            app.clear_later(false);
+                        }
+                    }
+                    Side::NotOffered => {
+                        updater::clear_waiting_offer();
                         app.clear_later(false);
                     }
+                    Side::None => {}
                 }
-                Side::NotOffered => {
-                    updater::clear_waiting_offer();
-                    app.clear_later(false);
-                }
-                Side::None => {}
-            }
+            });
         });
     }
 
@@ -1340,12 +1600,14 @@ impl App {
                 _ => return,
             }
         };
-        // The Install click spends any Later and the saved
-        // offer, whatever happens next: a successful install
-        // must not leave a Later bypassing every launch, and a
-        // failure re-saves the offer below if it is retryable.
+        // The Install click spends any Later: a successful
+        // install must not leave a Later bypassing every
+        // launch. The saved offer is kept, not cleared: every
+        // failure/discard path below re-saves it with a current
+        // timestamp, and main clears it only once the swap has
+        // actually landed — clearing it here lost the waiting
+        // offer on any install-stage failure.
         self.clear_later(true);
-        updater::clear_waiting_offer();
         // Refuse before any download when the release cannot
         // install (no checksum, downgrade, rolled back,
         // dismissed). These are not retryable identically.
@@ -1358,6 +1620,7 @@ impl App {
             update::install_guard(&release, updater::current_version(), &blocked, &dismissed)
                 .and_then(|()| update::checksum_preflight(&release))
         {
+            updater::save_waiting_offer(&release, unix_now_secs(), true);
             crate::sys::lock(&self.update).phase = UpdatePhase::Failed {
                 message: e,
                 release: Some(release),
@@ -1375,85 +1638,81 @@ impl App {
         };
         let app = self.clone();
         std::thread::spawn(move || {
-            let progress_app = app.clone();
-            let progress_release = release.clone();
-            let result =
-                updater::download_and_stage(&release, &dismissed, &cancel, &mut |progress| {
-                    if !progress_app.gen_current(gen) {
-                        return; // Cancelled: phase already moved.
-                    }
-                    let mut ui = crate::sys::lock(&progress_app.update);
-                    ui.phase = match progress {
-                        updater::Progress::Downloading { done, total } => {
-                            UpdatePhase::Downloading {
-                                release: progress_release.clone(),
-                                done,
-                                total,
-                            }
+            run_update_worker(&app, gen, || {
+                let progress_app = app.clone();
+                let progress_release = release.clone();
+                let result =
+                    updater::download_and_stage(&release, &dismissed, &cancel, &mut |progress| {
+                        if !progress_app.gen_current(gen) {
+                            return; // Cancelled: phase already moved.
                         }
-                        updater::Progress::Verifying | updater::Progress::Staged => {
-                            UpdatePhase::Verifying {
-                                release: progress_release.clone(),
+                        let mut ui = crate::sys::lock(&progress_app.update);
+                        ui.phase = match progress {
+                            updater::Progress::Downloading { done, total } => {
+                                UpdatePhase::Downloading {
+                                    release: progress_release.clone(),
+                                    done,
+                                    total,
+                                }
                             }
+                            updater::Progress::Verifying | updater::Progress::Staged => {
+                                UpdatePhase::Verifying {
+                                    release: progress_release.clone(),
+                                }
+                            }
+                        };
+                    });
+                if !app.gen_current(gen) {
+                    // Cancel or quit won the race: whatever landed
+                    // on disk goes, nothing installs.
+                    if let Ok(staged) = result {
+                        updater::discard_staged(&staged);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(staged) => {
+                        app.store.log_line(&format!(
+                            "update {} downloaded and verified; installing",
+                            staged.version
+                        ));
+                        // Save settings and usage first, before
+                        // anything stops.
+                        persist_state(&app);
+                        {
+                            let u = crate::sys::lock(&app.usage);
+                            let text = crate::core::usage::serialize(&u);
+                            drop(u);
+                            let _ = persist::save_usage(&app.store, &text);
                         }
-                    };
-                });
-            if !app.gen_current(gen) {
-                // Cancel or quit won the race: whatever landed
-                // on disk goes, nothing installs.
-                if let Ok(staged) = result {
-                    updater::discard_staged(&staged);
-                }
-                return;
-            }
-            match result {
-                Ok(staged) => {
-                    app.store.log_line(&format!(
-                        "update {} downloaded and verified; installing",
-                        staged.version
-                    ));
-                    // Save settings and usage first, before
-                    // anything stops.
-                    persist_state(&app);
-                    {
-                        let u = crate::sys::lock(&app.usage);
-                        let text = crate::core::usage::serialize(&u);
-                        drop(u);
-                        let _ = persist::save_usage(&app.store, &text);
+                        *crate::sys::lock(&app.update_staged) = Some(staged);
+                        crate::sys::lock(&app.update).phase = UpdatePhase::Installing { release };
+                        app.close_for_install(gen);
                     }
-                    *crate::sys::lock(&app.update_staged) = Some(staged);
-                    crate::sys::lock(&app.update).phase = UpdatePhase::Installing { release };
-                    app.close_for_install(gen);
-                }
-                Err(e) if e.message == "cancelled" => {
-                    app.store.log_line("update download cancelled");
-                    updater::save_waiting_offer(
-                        &release,
-                        crate::sys::lock(&app.state).settings.update_last_check,
-                        true,
-                    );
-                    crate::sys::lock(&app.update).phase = UpdatePhase::Available {
-                        release,
-                        manual: true,
-                    };
-                }
-                Err(e) => {
-                    app.store
-                        .log_line(&format!("update download failed: {}", e.message));
-                    if e.retryable {
-                        updater::save_waiting_offer(
-                            &release,
-                            crate::sys::lock(&app.state).settings.update_last_check,
-                            true,
-                        );
+                    Err(e) if e.message == "cancelled" => {
+                        app.store.log_line("update download cancelled");
+                        updater::save_waiting_offer(&release, unix_now_secs(), true);
+                        crate::sys::lock(&app.update).phase = UpdatePhase::Available {
+                            release,
+                            manual: true,
+                        };
                     }
-                    crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
-                        message: e.message,
-                        release: Some(release),
-                        retryable: e.retryable,
-                    };
+                    Err(e) => {
+                        app.store
+                            .log_line(&format!("update download failed: {}", e.message));
+                        // Retryable or not, the waiting offer is
+                        // re-saved with a current timestamp: the
+                        // banner returns next launch instead of the
+                        // update vanishing until the next check.
+                        updater::save_waiting_offer(&release, unix_now_secs(), true);
+                        crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
+                            message: e.message,
+                            release: Some(release),
+                            retryable: e.retryable,
+                        };
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -1475,11 +1734,7 @@ impl App {
             app.store
                 .log_line(&format!("update install aborted: {why}"));
             if let Some(release) = &release {
-                updater::save_waiting_offer(
-                    release,
-                    crate::sys::lock(&app.state).settings.update_last_check,
-                    true,
-                );
+                updater::save_waiting_offer(release, unix_now_secs(), true);
             }
             crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
                 message: format!(
@@ -1549,11 +1804,7 @@ impl App {
             }
         }
         if let Some(release) = save_offer {
-            updater::save_waiting_offer(
-                &release,
-                crate::sys::lock(&self.state).settings.update_last_check,
-                true,
-            );
+            updater::save_waiting_offer(&release, unix_now_secs(), true);
         }
     }
 
@@ -1657,12 +1908,19 @@ impl App {
     /// Dismiss: saved, and final for that version — phase
     /// cleared so banner, badge, menu offer and Install are
     /// all gone; a manual check only reports the dismissal.
+    /// Phase-guarded to a waiting/failed offer (Later already
+    /// is): mid-download the worker would install the
+    /// dismissed version anyway.
     pub fn dismiss_update(&self) {
         let version = {
             let mut ui = crate::sys::lock(&self.update);
-            let version = ui.phase.release().map(|r| {
-                update::canonical_version(&r.version).unwrap_or_else(|| r.version.clone())
-            });
+            let version = if phase_dismissible(&ui.phase) {
+                ui.phase.release().map(|r| {
+                    update::canonical_version(&r.version).unwrap_or_else(|| r.version.clone())
+                })
+            } else {
+                None
+            };
             if version.is_some() {
                 ui.phase = UpdatePhase::Idle;
                 ui.later_version.clear();
@@ -1723,6 +1981,91 @@ fn fresh_cancel_token(slot: &Mutex<Arc<AtomicBool>>) -> Arc<AtomicBool> {
     token
 }
 
+/// The phase a panicked update worker leaves behind, or
+/// None when the phase needs no rescue. A check panic
+/// restores the waiting offer it replaced; a download or
+/// install panic becomes a retryable failure carrying the
+/// release, so Install can be clicked again. Without this a
+/// panic left the phase busy forever: no check, no install,
+/// and the automatic loop ineligible for the whole session.
+fn phase_after_worker_panic(
+    phase: &UpdatePhase,
+    resume: Option<UpdatePhase>,
+) -> Option<UpdatePhase> {
+    match phase {
+        UpdatePhase::Checking => Some(resume.unwrap_or(UpdatePhase::Idle)),
+        UpdatePhase::Downloading { release, .. }
+        | UpdatePhase::Verifying { release }
+        | UpdatePhase::Installing { release } => Some(UpdatePhase::Failed {
+            message:
+                "The update hit an internal fault and stopped. Nothing was installed; click Install to try again."
+                    .into(),
+            release: Some(release.clone()),
+            retryable: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Run one update worker body supervised: a panic is caught,
+/// counted, logged, and the phase rescued (above) instead of
+/// stranding the flow. A superseded generation rescues
+/// nothing — its phase already belongs to a newer flow. An
+/// Installing phase with the window already gone is main's
+/// shutdown path now, so it is left exactly as it stands.
+fn run_update_worker(app: &Arc<App>, gen: u64, body: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_ok() {
+        return;
+    }
+    app.thread_restarts.fetch_add(1, Ordering::Relaxed);
+    if !app.gen_current(gen) {
+        return;
+    }
+    let rescued = {
+        let mut ui = crate::sys::lock(&app.update);
+        if matches!(ui.phase, UpdatePhase::Installing { .. })
+            && app.window_gone.load(Ordering::Relaxed)
+        {
+            None
+        } else {
+            let resume = ui.resume_phase.take();
+            match phase_after_worker_panic(&ui.phase, resume) {
+                Some(phase) => {
+                    ui.phase = phase;
+                    Some(())
+                }
+                None => None,
+            }
+        }
+    };
+    if rescued.is_some() {
+        // A staged download from the faulted flow must not
+        // install at a later quit.
+        if let Some(staged) = crate::sys::lock(&app.update_staged).take() {
+            updater::discard_staged(&staged);
+        }
+        app.install_close_gen.store(0, Ordering::Relaxed);
+        app.store
+            .log_line("update worker faulted; the update flow was reset so it can be retried");
+    }
+}
+
+/// Whether Dismiss may act in this phase: only a waiting or
+/// failed offer. During Downloading/Verifying (or Installing)
+/// a dismiss would save the dismissal while the worker —
+/// already past its install guard — still stages, closes and
+/// installs that very version; Cancel is the in-flight exit.
+fn phase_dismissible(phase: &UpdatePhase) -> bool {
+    matches!(
+        phase,
+        UpdatePhase::Available { .. }
+            | UpdatePhase::Failed {
+                release: Some(_),
+                ..
+            }
+    )
+}
+
 /// Whether the automatic loop may (re-)check from this phase:
 /// idle phases and a waiting or failed offer (refreshed on
 /// the throttle), never a flow already in flight.
@@ -1748,53 +2091,79 @@ fn auto_check_eligible(phase: &UpdatePhase) -> bool {
 /// short slices so quitting never waits on it.
 pub fn spawn_auto_update(app: Arc<App>) {
     std::thread::spawn(move || {
-        let mut later_bypass_used = false;
+        // Supervised like the other workers: a fault in the
+        // loop restarts it instead of ending automatic checks
+        // silently for the rest of the session.
         loop {
+            let a = app.clone();
+            let faulted =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || auto_update_loop(a)))
+                    .is_err();
             if app.stop.load(Ordering::Relaxed) {
                 return;
             }
-            let (enabled, last, later) = {
-                let st = crate::sys::lock(&app.state);
-                (
-                    st.settings.update_check,
-                    st.settings.update_last_check,
-                    st.settings.update_later.clone(),
-                )
-            };
-            let (eligible, waiting_version) = {
-                let ui = crate::sys::lock(&app.update);
-                (
-                    auto_check_eligible(&ui.phase),
-                    ui.phase.release().map(|r| r.version.clone()),
-                )
-            };
-            let mut later_due = !later.is_empty() && !later_bypass_used;
-            if later_due && waiting_version.is_some() {
-                // An offer is already waiting this run (restored
-                // at launch, or put off with Later just now):
-                // the remind has happened or is the user's own
-                // choice this run, so no bypass check fires.
-                later_bypass_used = true;
-                later_due = false;
-                if !update::versions_equal(waiting_version.as_deref().unwrap_or(""), &later) {
-                    app.clear_later(false);
-                }
+            if faulted {
+                app.thread_restarts.fetch_add(1, Ordering::Relaxed);
+                app.store
+                    .log_line("automatic update check loop faulted; restarting it");
             }
-            let due = enabled && update::auto_check_due(unix_now_secs(), last);
-            if eligible && (later_due || due) {
-                if later_due {
-                    later_bypass_used = true;
-                }
-                app.check_updates_kind(false, later_due);
-            }
-            for _ in 0..60 {
+            for _ in 0..50 {
                 if app.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     });
+}
+
+fn auto_update_loop(app: Arc<App>) {
+    let mut later_bypass_used = false;
+    loop {
+        if app.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (enabled, last, later) = {
+            let st = crate::sys::lock(&app.state);
+            (
+                st.settings.update_check,
+                st.settings.update_last_check,
+                st.settings.update_later.clone(),
+            )
+        };
+        let (eligible, waiting_version) = {
+            let ui = crate::sys::lock(&app.update);
+            (
+                auto_check_eligible(&ui.phase),
+                ui.phase.release().map(|r| r.version.clone()),
+            )
+        };
+        let mut later_due = !later.is_empty() && !later_bypass_used;
+        if later_due && waiting_version.is_some() {
+            // An offer is already waiting this run (restored
+            // at launch, or put off with Later just now):
+            // the remind has happened or is the user's own
+            // choice this run, so no bypass check fires.
+            later_bypass_used = true;
+            later_due = false;
+            if !update::versions_equal(waiting_version.as_deref().unwrap_or(""), &later) {
+                app.clear_later(false);
+            }
+        }
+        let due = enabled && update::auto_check_due(unix_now_secs(), last);
+        if eligible && (later_due || due) {
+            if later_due {
+                later_bypass_used = true;
+            }
+            app.check_updates_kind(false, later_due);
+        }
+        for _ in 0..60 {
+            if app.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1874,6 +2243,46 @@ mod tests {
     }
 
     #[test]
+    fn dismiss_only_from_waiting_or_failed() {
+        let release = Release {
+            version: "0.5.0".into(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset: None,
+            draft: false,
+            prerelease: false,
+            checksum_error: None,
+        };
+        assert!(phase_dismissible(&UpdatePhase::Available {
+            release: release.clone(),
+            manual: false,
+        }));
+        assert!(phase_dismissible(&UpdatePhase::Failed {
+            message: "x".into(),
+            release: Some(release.clone()),
+            retryable: true,
+        }));
+        // In flight, Dismiss must not act: the worker would
+        // install the dismissed version anyway.
+        assert!(!phase_dismissible(&UpdatePhase::Downloading {
+            release: release.clone(),
+            done: 0,
+            total: 1,
+        }));
+        assert!(!phase_dismissible(&UpdatePhase::Verifying {
+            release: release.clone()
+        }));
+        assert!(!phase_dismissible(&UpdatePhase::Installing { release }));
+        assert!(!phase_dismissible(&UpdatePhase::Checking));
+        assert!(!phase_dismissible(&UpdatePhase::Idle));
+        assert!(!phase_dismissible(&UpdatePhase::Failed {
+            message: "x".into(),
+            release: None,
+            retryable: false,
+        }));
+    }
+
+    #[test]
     fn retry_resets_only_on_new_enforcement_or_repair() {
         // Queued unenforced, now enforced (filters created):
         // reset. Queued unenforced but filters already exact
@@ -1889,5 +2298,109 @@ mod tests {
         // every blocked app loses its connections every
         // 30 seconds for nothing.
         assert!(!reset_after_retry(false, false));
+    }
+
+    #[test]
+    fn final_unblocks_skip_apps_blocked_again() {
+        let pending: std::collections::HashSet<String> =
+            ["c:\\b.exe".into(), "c:\\a.exe".into(), "c:\\c.exe".into()]
+                .into_iter()
+                .collect();
+        let mut blocked = std::collections::HashMap::new();
+        blocked.insert("c:\\b.exe".to_string(), ());
+        // Sorted, and the re-blocked app is never unblocked
+        // by the exit attempt.
+        assert_eq!(
+            unblocks_to_attempt(&pending, &blocked),
+            vec!["c:\\a.exe".to_string(), "c:\\c.exe".to_string()]
+        );
+        assert!(unblocks_to_attempt(&Default::default(), &blocked).is_empty());
+    }
+
+    #[test]
+    fn bounded_lock_gives_up_instead_of_hanging() {
+        let m = Mutex::new(1u32);
+        // Free lock lands at once.
+        assert_eq!(
+            *lock_bounded(&m, std::time::Duration::from_secs(1)).unwrap(),
+            1
+        );
+        // Held lock: None at the bound, not a hang — the
+        // session-end tweaks wait depends on this.
+        let _held = m.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert!(lock_bounded(&m, std::time::Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn over_cap_rules_are_counted_not_silent() {
+        use crate::core::settings::MAX_PATH_LEN;
+        let mut st = State::default();
+        assert_eq!(over_cap_dropped(&st), 0);
+        st.modes.insert("c:\\ok.exe".into(), Mode::Boost);
+        assert_eq!(over_cap_dropped(&st), 0);
+        let long = format!("c:\\{}.exe", "a".repeat(MAX_PATH_LEN));
+        st.modes.insert(long.clone(), Mode::Boost);
+        st.blocked.insert(long, ());
+        assert_eq!(over_cap_dropped(&st), 2);
+        // A Free entry is not written anyway; it is not a
+        // dropped rule.
+        let long2 = format!("c:\\{}.exe", "b".repeat(MAX_PATH_LEN));
+        st.modes.insert(long2, Mode::Free);
+        assert_eq!(over_cap_dropped(&st), 2);
+    }
+
+    #[test]
+    fn worker_panic_rescues_the_phase() {
+        let release = Release {
+            version: "0.5.0".into(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset: None,
+            draft: false,
+            prerelease: false,
+            checksum_error: None,
+        };
+        // Check panic restores the waiting offer, or Idle.
+        let resume = UpdatePhase::Available {
+            release: release.clone(),
+            manual: false,
+        };
+        assert!(matches!(
+            phase_after_worker_panic(&UpdatePhase::Checking, Some(resume)),
+            Some(UpdatePhase::Available { .. })
+        ));
+        assert!(matches!(
+            phase_after_worker_panic(&UpdatePhase::Checking, None),
+            Some(UpdatePhase::Idle)
+        ));
+        // Download/install panic: retryable failure with the
+        // release, never a busy phase with no worker.
+        for phase in [
+            UpdatePhase::Downloading {
+                release: release.clone(),
+                done: 1,
+                total: 2,
+            },
+            UpdatePhase::Verifying {
+                release: release.clone(),
+            },
+            UpdatePhase::Installing {
+                release: release.clone(),
+            },
+        ] {
+            assert!(matches!(
+                phase_after_worker_panic(&phase, None),
+                Some(UpdatePhase::Failed {
+                    release: Some(_),
+                    retryable: true,
+                    ..
+                })
+            ));
+        }
+        // Idle phases need no rescue.
+        assert!(phase_after_worker_panic(&UpdatePhase::Idle, None).is_none());
+        assert!(phase_after_worker_panic(&UpdatePhase::UpToDate, None).is_none());
     }
 }

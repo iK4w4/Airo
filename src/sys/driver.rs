@@ -15,7 +15,7 @@ use crate::core::config::{extract_dir_step, extract_step, ExtractDirStep, Extrac
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use super::{on_disk, wide};
+use super::{on_disk, wide_os};
 
 const DLL_BYTES: &[u8] = include_bytes!("../../vendor/WinDivert.dll");
 const SYS_BYTES: &[u8] = include_bytes!("../../vendor/WinDivert64.sys");
@@ -84,31 +84,50 @@ fn extract_candidates(
     ordered.into_iter().flatten().collect()
 }
 
-/// Extract once (content-checked), then load. Extraction
-/// refusal in the first location falls back to the other;
-/// a library that extracted fine but will not load is a
-/// load failure, reported as itself.
+/// Try each candidate in order until one works; the last
+/// failure is the one reported when none does. Split out
+/// so the fall-through itself is testable without a real
+/// driver load.
+fn first_working<T>(
+    candidates: &[(PathBuf, usize)],
+    mut try_one: impl FnMut(&Path, usize) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last_err = String::new();
+    for (dir, created) in candidates {
+        match try_one(dir, *created) {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Extract once (content-checked), then load, per
+/// candidate: extraction refusal in the first location
+/// falls back to the other, and so does a library that
+/// extracted fine but will not load or lacks an entry
+/// point there (locked, quarantined mid-load, a planted
+/// incompatible copy extraction could not replace) — the
+/// other location may be perfectly healthy, and rate
+/// controls used to stay off for the session over the
+/// first location alone.
 pub fn load(exe_dir: &std::path::Path, writable: bool) -> Result<Api, String> {
     let local = super::persist::local_app_data();
     let candidates = extract_candidates(exe_dir, local, writable);
     if candidates.is_empty() {
         return Err("no local app data".to_string());
     }
-    let mut last_err = String::new();
-    let mut dll = PathBuf::new();
-    for (dir, created) in &candidates {
-        match extract_to(dir, *created) {
-            Ok(d) => {
-                dll = d;
-                break;
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    if dll.as_os_str().is_empty() {
-        return Err(last_err);
-    }
-    let module = unsafe { LoadLibraryW(wide(&dll.to_string_lossy()).as_ptr()) };
+    first_working(&candidates, |dir, created| {
+        let dll = extract_to(dir, created)?;
+        load_dll(&dll)
+    })
+}
+
+fn load_dll(dll: &Path) -> Result<Api, String> {
+    // wide_os, not to_string_lossy: a folder name with an
+    // unpaired surrogate is legal on Windows and lossy
+    // conversion silently named a different path.
+    let module = unsafe { LoadLibraryW(wide_os(dll.as_os_str()).as_ptr()) };
     if module.is_null() {
         return Err(format!("driver library would not load ({})", unsafe {
             GetLastError()
@@ -214,7 +233,11 @@ fn write_fresh(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn open_error(code: u32) -> String {
     let hint = match code {
         2 => "the driver file is missing",
-        5 => "Windows refused - run Airo as administrator",
+        // No "run as administrator" hint: the manifest
+        // already requires it, so error 5 here is Windows
+        // refusing an elevated process, and the old hint
+        // sent the user to do what was already done.
+        5 => "Windows refused to start the driver",
         577 => "Windows rejected the driver's signature",
         654 => "an incompatible packet driver is already loaded - restart Windows",
         1275 => "the driver was blocked by antivirus or memory integrity",
@@ -258,6 +281,53 @@ mod tests {
             extract_candidates(exe, None, false),
             vec![(PathBuf::from("C:\\apps\\airo\\engine"), 1)]
         );
+    }
+
+    #[test]
+    fn load_falls_through_candidates_on_any_failure() {
+        let candidates = vec![
+            (PathBuf::from("C:\\first\\engine"), 1),
+            (PathBuf::from("C:\\second\\engine"), 2),
+        ];
+        // Extraction fine, load refused in the first
+        // location: the second is tried, not reported dead.
+        let mut tried: Vec<PathBuf> = Vec::new();
+        let got = first_working(&candidates, |dir, _| {
+            tried.push(dir.to_path_buf());
+            if tried.len() == 1 {
+                Err("driver library would not load (5)".to_string())
+            } else {
+                Ok(dir.to_path_buf())
+            }
+        });
+        assert_eq!(got.unwrap(), PathBuf::from("C:\\second\\engine"));
+        assert_eq!(tried.len(), 2);
+        // First success wins and the fallback is untouched.
+        let mut tried = 0;
+        let got = first_working(&candidates, |dir, _| {
+            tried += 1;
+            Ok::<_, String>(dir.to_path_buf())
+        });
+        assert_eq!(got.unwrap(), PathBuf::from("C:\\first\\engine"));
+        assert_eq!(tried, 1);
+        // All fail: the last failure is reported.
+        let got = first_working::<()>(&candidates, |dir, _| {
+            Err(format!("nope: {}", dir.display()))
+        });
+        assert_eq!(got.unwrap_err(), "nope: C:\\second\\engine");
+    }
+
+    #[test]
+    fn open_error_never_asks_for_administrator() {
+        // The manifest requires administrator already; the
+        // error-5 sentence must not tell the user to go and
+        // get what the process already has.
+        for code in [2, 5, 577, 654, 1275, 999] {
+            let msg = open_error(code);
+            assert!(msg.starts_with("Rate controls are off: "), "{msg}");
+            assert!(!msg.contains("administrator"), "{msg}");
+            assert!(msg.contains(&format!("(error {code})")), "{msg}");
+        }
     }
 
     #[test]

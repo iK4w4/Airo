@@ -42,6 +42,10 @@ pub fn draw(
                     a.mode,
                     a.scheduled == Some(a.mode),
                     a.running,
+                    snap.focus && snap.protected.as_deref() == Some(a.path.as_str()),
+                    a.focus_share.is_some(),
+                    !rate && a.mode != Mode::Free,
+                    a.blocked && (snap.filter_error.is_some() || !a.block_live),
                     &q,
                 )
         })
@@ -66,10 +70,21 @@ pub fn draw(
         Some(SortKey::Name),
         false,
     );
+    // The rate headings widen leftward, right edge fixed:
+    // the old rect (slot minus the unit slot) ellipsized
+    // "DOWN \u{25be}" in a narrow slot even though the room
+    // to its left was empty. The DOWN rect stops at the APP
+    // heading's right edge instead of overlapping it.
+    let down_head_x = (cols.down.x - sc(40)).max(cols.name.right());
     heading(
         p,
         ui,
-        at_head(Rect::new(cols.down.x, 0, cols.down.w - sc(40), 0)),
+        at_head(Rect::new(
+            down_head_x,
+            0,
+            cols.down.right() - sc(40) - down_head_x,
+            0,
+        )),
         fmt::APP_HEADINGS[1].0,
         fmt::APP_HEADINGS[1].1,
         Some(SortKey::Down),
@@ -78,7 +93,7 @@ pub fn draw(
     heading(
         p,
         ui,
-        at_head(Rect::new(cols.up.x, 0, cols.up.w - sc(40), 0)),
+        at_head(Rect::new(cols.up.x - sc(40), 0, cols.up.w, 0)),
         fmt::APP_HEADINGS[2].0,
         fmt::APP_HEADINGS[2].1,
         Some(SortKey::Up),
@@ -187,21 +202,25 @@ fn row(
     let s = ui.scale;
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let pad = sc(layout::PAD);
+    // The row region ends at the more button, not at the
+    // list edge: spanning the scrollbar gutter let the row
+    // answer clicks and hover where the thumb is grabbed.
+    let row_r = Rect::new(rr.x, rr.y, (cols.more.right() - rr.x).max(0), rr.h);
     // The row's own region comes first, so the buttons pushed
     // after it win the hit test; its index gives the hover.
     let idx = ui.next();
     let row_hover =
-        ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
+        ui.hovered(idx) || ui.mouse_in(row_r) && ui.hover.map(|h| h > idx).unwrap_or(false);
     // Whole row opens detail; buttons pushed later win the hit
     // test, right-click still gets the menu everywhere.
     if a.is_file() {
         ui.push_ctx(
-            rr,
+            row_r,
             Act::AppDetail(a.path.clone()),
             Act::AppMenu(a.path.clone()),
         );
     } else {
-        ui.push_ctx(rr, Act::None, Act::AppMenu(a.path.clone()));
+        ui.push_ctx(row_r, Act::None, Act::AppMenu(a.path.clone()));
     }
     ui.tip(a.path.clone());
     if row_hover {
@@ -326,7 +345,7 @@ fn row(
         // A schedule-driven state gets the outline style and an
         // honest tip: the click toggles the manual rule, it does
         // not stop the schedule.
-        let sched_boost = a.scheduled == Some(Mode::Boost) && a.manual_mode != Mode::Boost;
+        let held = a.boost_held();
         let on = a.mode == Mode::Boost && !a.blocked;
         button(
             p,
@@ -334,7 +353,7 @@ fn row(
             at(cols.boost),
             "Boost",
             Act::Mode(a.path.clone(), Mode::Boost),
-            if sched_boost && !a.blocked {
+            if held {
                 BtnStyle::OnSched
             } else if on {
                 BtnStyle::On
@@ -342,13 +361,7 @@ fn row(
                 BtnStyle::Ghost
             },
         );
-        ui.tip(if sched_boost {
-            "Boosted by a schedule. Click to also set a manual Boost rule; edit the schedule to stop it.".to_string()
-        } else if on {
-            "Boosted: its traffic goes first and is never slowed. Click to stop.".to_string()
-        } else {
-            "Send this app's traffic first and keep Focus from slowing it".to_string()
-        });
+        ui.tip(a.boost_tip().to_string());
         let sched_limit = a.scheduled == Some(Mode::Limit) && a.manual_mode != Mode::Limit;
         let on = a.mode == Mode::Limit && !a.blocked;
         let (v, u) = fmt::rate(a.limit_kb as f64 * 1000.0);
@@ -454,6 +467,11 @@ fn state_line(
             if a.scheduled == Some(Mode::Boost) {
                 (
                     "Boosted by a schedule \u{b7} sent first".into(),
+                    theme::ACCENT_SOFT,
+                )
+            } else if a.autoboosted {
+                (
+                    "Boosted by auto-boost \u{b7} sent first".into(),
                     theme::ACCENT_SOFT,
                 )
             } else {

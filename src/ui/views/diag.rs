@@ -5,12 +5,34 @@
 
 use crate::core::diag::Report;
 use crate::core::layout::{self, Rect};
-use crate::model::Snapshot;
+use crate::model::{EngineState, Snapshot};
 
 use super::super::chrome;
 use super::super::paint::Paint;
 use super::super::state::{centered_dot, Act, UiState};
 use super::super::theme;
+
+/// What the self-check card may claim. Drift is empty by
+/// design while the engine is not running (there is
+/// nothing to compare), so an empty drift list alone must
+/// never read as green: with rate controls unavailable or
+/// Block unenforced, the honest state is "cannot verify".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Card {
+    Match,
+    Disagree,
+    CannotVerify,
+}
+
+fn card_state(snap: &Snapshot) -> Card {
+    if !snap.drift.is_empty() {
+        Card::Disagree
+    } else if matches!(snap.engine, EngineState::Unavailable(_)) || snap.filter_error.is_some() {
+        Card::CannotVerify
+    } else {
+        Card::Match
+    }
+}
 
 pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &Report) {
     let s = ui.scale;
@@ -41,8 +63,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
         p.fonts.small,
         theme::FAINT,
     );
+    // Buttons center in the header band, like the title
+    // text that fills it: top-aligned they sat high.
+    let header = Rect::new(inner.x, inner.y, inner.w, hh);
     let bw = p.text_width("Save report", p.fonts.small) + sc(24);
-    let sr = Rect::new(inner.right() - bw, inner.y, bw, sc(26));
+    let sr = Rect::new(inner.right() - bw, 0, bw, sc(26)).center_in(header, sc(26));
     chrome::button(
         p,
         ui,
@@ -53,7 +78,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     );
     ui.tip("Write airo-diagnostics.txt beside the exe");
     let cw = p.text_width("Copy report", p.fonts.small) + sc(24);
-    let cr = Rect::new(sr.x - sc(8) - cw, inner.y, cw, sc(26));
+    let cr = Rect::new(sr.x - sc(8) - cw, 0, cw, sc(26)).center_in(header, sc(26));
     chrome::button(
         p,
         ui,
@@ -73,7 +98,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     let drift_rows = drift_shown as i32 + i32::from(snap.drift.len() > drift_shown);
     let drift_h = layout::drift_card_h(s, drift_rows);
     let dc = Rect::new(inner.x, y, inner.w, drift_h);
-    let ok = snap.drift.is_empty();
+    let card = card_state(snap);
+    let ok = card == Card::Match;
     p.round(
         dc,
         sc(10),
@@ -89,20 +115,24 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
     );
     p.text(
         title_r,
-        if ok {
-            "Rules match what the engine is running"
-        } else {
-            "The engine and your saved rules disagree"
+        match card {
+            Card::Match => "Rules match what the engine is running",
+            Card::Disagree => "The engine and your saved rules disagree",
+            Card::CannotVerify => "Cannot verify the rules right now",
         },
         p.fonts.strong,
         if ok { theme::TEXT } else { theme::WARN },
     );
     p.text(
         Rect::new(dc.x + sc(32), dc.y + sc(30), dc.w - sc(48), sc(18)),
-        if ok {
-            "Every Boost, Limit and Block you set is the one in force."
-        } else {
-            "Airo will re-send the rules on the next tick; if this stays, the engine is not taking them."
+        match card {
+            Card::Match => "Every Boost, Limit and Block you set is the one in force.",
+            Card::Disagree => {
+                "Airo will re-send the rules on the next tick; if this stays, the engine is not taking them."
+            }
+            Card::CannotVerify => {
+                "Rate controls are off or Block is not being enforced, so this check cannot confirm your rules."
+            }
         },
         p.fonts.small,
         theme::FAINT,
@@ -190,7 +220,43 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
 #[cfg(test)]
 mod tests {
     use super::super::super::state::{centered_dot, sc};
+    use super::{card_state, Card};
     use crate::core::layout::Rect;
+    use crate::model::{EngineState, Snapshot};
+
+    #[test]
+    fn empty_drift_is_not_green_when_nothing_can_be_checked() {
+        let mut snap = Snapshot::default();
+        // Idle engine, no filter error, no drift: green is
+        // true, there is nothing to enforce.
+        assert_eq!(card_state(&snap), Card::Match);
+        snap.engine = EngineState::Running;
+        assert_eq!(card_state(&snap), Card::Match);
+        // Rate controls unavailable: drift is empty by
+        // design, and the card must not claim a match.
+        snap.engine = EngineState::Unavailable("off".into());
+        assert_eq!(card_state(&snap), Card::CannotVerify);
+        // Block unenforced, engine fine: same.
+        snap.engine = EngineState::Running;
+        snap.filter_error = Some("filter engine unavailable".into());
+        assert_eq!(card_state(&snap), Card::CannotVerify);
+        // Real drift outranks both.
+        snap.drift = vec!["x".into()];
+        assert_eq!(card_state(&snap), Card::Disagree);
+    }
+
+    #[test]
+    fn header_buttons_center_in_the_band() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let header = Rect::new(0, sc(14, s), sc(800, s), sc(30, s));
+            let btn = Rect::new(0, 0, sc(110, s), sc(26, s)).center_in(header, sc(26, s));
+            assert!(
+                ((2 * btn.y + btn.h) - (2 * header.y + header.h)).abs() <= 1,
+                "scale {s}"
+            );
+            assert!(btn.y >= header.y && btn.bottom() <= header.bottom());
+        }
+    }
 
     #[test]
     fn drift_dot_centers_on_the_title() {

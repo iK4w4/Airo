@@ -386,14 +386,20 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
 }
 
 /// Set an exact priority class on the process created at
-/// `created` (used to restore originals); a recycled pid is
-/// left alone.
-pub fn set_priority_class(pid: u32, created: u64, class: u32) {
+/// `created` (used to raise boosted apps and restore
+/// originals); a recycled pid is left alone. True only when
+/// the class reads back exact on the same handle: the set
+/// used to be fire-and-forget, so a refused raise read as
+/// boosted and a refused restore dropped its record while
+/// the process stayed high.
+pub fn set_priority_class(pid: u32, created: u64, class: u32) -> bool {
     unsafe {
-        if let Some(h) = open_verified(pid, created, PROCESS_SET_INFORMATION) {
-            SetPriorityClass(h, class);
-            CloseHandle(h);
-        }
+        let Some(h) = open_verified(pid, created, PROCESS_SET_INFORMATION) else {
+            return false;
+        };
+        let ok = SetPriorityClass(h, class) != 0 && GetPriorityClass(h) == class;
+        CloseHandle(h);
+        ok
     }
 }
 

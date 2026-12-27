@@ -362,19 +362,24 @@ pub fn split_budget(demands: &[u64], budget: u64) -> Vec<u64> {
 
 /// Quantize raw shares to whole steps so small tick-to-tick
 /// moves do not republish the policy. Largest remainder keeps
-/// the total within the budget. The step is 5% of the budget
-/// (at least 1 KB/s), but never so large that there are fewer
-/// steps than apps: a zero share means "no cap" to the
-/// engine, so with more than 20 background apps the old fixed
-/// step left the rest completely uncapped in Focus. When the
+/// the total within the budget. The step is 0.5% of the
+/// budget, floored at 1 B/s, and never more than a quarter
+/// of the equal share: the old step (5%, at least 1 KB/s,
+/// capped at budget/apps) had exactly as many steps as apps
+/// once more than 20 background apps shared the budget, so
+/// every app quantized to one step and fair shares collapsed
+/// to equal shares however uneven the demands were. With at
+/// least four steps per app on average, a heavy app keeps
+/// its lead and a light one its small share. When the
 /// budget can pay for it, every share is at least one step,
-/// taken from the largest holders if rounding left a zero.
+/// taken from the largest holders if rounding left a zero --
+/// a zero share means "no cap" to the engine.
 pub fn quantize_shares(raw: &[u64], budget: u64) -> Vec<u64> {
     let n = raw.len();
     if n == 0 || budget == 0 {
         return vec![0; n];
     }
-    let step = (budget / 20).max(1000).min((budget / n as u64).max(1));
+    let step = (budget / 200).max(1).min((budget / (4 * n as u64)).max(1));
     let units_total = (budget / step).max(1);
     let mut units: Vec<u64> = raw.iter().map(|v| v / step).collect();
     // Largest remainder first; ties keep input order.
@@ -624,20 +629,27 @@ mod tests {
         // 30 background apps on the default 100 KB/s budget:
         // the old fixed 5 KB/s step had only 20 steps, so 10
         // apps got a zero share — no cap at all in Focus.
+        // Now nobody is zero, the total is the whole budget,
+        // and equal demands stay within one 500 B/s step of
+        // each other.
         let raw = split_budget(&[0; 30], 100_000);
         let shares = quantize_shares(&raw, 100_000);
-        assert_eq!(shares, vec![3_333; 30]);
-        assert_eq!(shares.iter().sum::<u64>(), 99_990);
+        assert!(shares.iter().all(|&v| v >= 3_000), "{shares:?}");
+        assert!(shares.iter().all(|&v| v <= 3_500), "{shares:?}");
+        assert_eq!(shares.iter().sum::<u64>(), 100_000);
         // 15 apps on a 10 KB/s budget: the 1 KB/s step floor
         // left 5 uncapped the same way.
         let raw = split_budget(&[0; 15], 10_000);
         let shares = quantize_shares(&raw, 10_000);
-        assert_eq!(shares, vec![666; 15]);
-        assert_eq!(shares.iter().sum::<u64>(), 9_990);
-        // A heavy app still keeps most of the budget, and the
-        // light ones keep one real step each.
+        assert!(
+            shares.iter().all(|&v| (600..=700).contains(&v)),
+            "{shares:?}"
+        );
+        assert_eq!(shares.iter().sum::<u64>(), 10_000);
+        // A heavy app keeps its lead exactly and the light
+        // ones keep their small shares, not one fat step.
         let shares = quantize_shares(&[95_000, 1_000, 1_000, 1_000, 1_000, 1_000], 100_000);
-        assert_eq!(shares, vec![75_000, 5_000, 5_000, 5_000, 5_000, 5_000]);
+        assert_eq!(shares, vec![95_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
         // Ordinary shares quantize exactly as before.
         assert_eq!(
             quantize_shares(&[60_000, 40_000], 100_000),
@@ -649,6 +661,31 @@ mod tests {
         assert_eq!(shares.iter().sum::<u64>(), 2);
         assert!(quantize_shares(&[], 100_000).is_empty());
         assert_eq!(quantize_shares(&[5, 5], 0), vec![0, 0]);
+    }
+
+    #[test]
+    fn focus_shares_stay_fair_past_twenty_apps() {
+        // 25 apps, one taking half the budget and 24 sharing
+        // the rest: the old step (budget/apps past 20 apps)
+        // gave every app exactly one step -- 4,000 each --
+        // however uneven the demands. Exact now: the heavy
+        // app keeps 50,000 and each light app its raw share
+        // rounded to the 500 B/s step (2,083 -> 2,000, with
+        // the largest remainders taking the spare steps).
+        let mut raw = vec![50_000u64];
+        raw.extend(std::iter::repeat_n(50_000 / 24, 24));
+        let shares = quantize_shares(&raw, 100_000);
+        assert_eq!(shares[0], 50_000);
+        assert!(
+            shares[1..].iter().all(|&v| v == 2_000 || v == 2_500),
+            "{shares:?}"
+        );
+        assert_eq!(shares.iter().sum::<u64>(), 100_000);
+        // A 1 B/s floor: a tiny budget still floors every
+        // app at a real cap instead of a zero (no cap).
+        let shares = quantize_shares(&[97, 1, 1, 1], 100);
+        assert!(shares.iter().all(|&v| v >= 1), "{shares:?}");
+        assert_eq!(shares.iter().sum::<u64>(), 100);
     }
 
     #[test]

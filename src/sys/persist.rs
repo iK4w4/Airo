@@ -56,7 +56,10 @@ fn read_state(path: &Path) -> std::io::Result<Vec<u8>> {
 pub struct Store {
     dir: PathBuf,
     pub writable: bool,
-    log: Mutex<()>,
+    /// Last restore-point sequence this run stamped, so the
+    /// next stamp advances past it even if both copies were
+    /// deleted in between (see write_anywhere).
+    last_seq: std::sync::atomic::AtomicU64,
     /// One writer at a time: two threads saving at once shared one
     /// temp file and could rename a half-written one into place.
     write: Mutex<()>,
@@ -82,7 +85,7 @@ impl Store {
         Self {
             dir,
             writable,
-            log: Mutex::new(()),
+            last_seq: std::sync::atomic::AtomicU64::new(0),
             write: Mutex::new(()),
             unknown: Mutex::new(Vec::new()),
             config_unreadable: std::sync::atomic::AtomicBool::new(false),
@@ -149,14 +152,43 @@ impl Store {
         }
     }
 
+    /// Write a restore-point file to whichever home takes
+    /// it, stamped with a sequence past every copy already
+    /// there (core::config::restore_seq): freshness used to
+    /// be mtime alone, so a stale exe-folder copy with a
+    /// newer clock beat the fallback truth. Whichever copy
+    /// loses is removed best-effort, so only the stamped
+    /// truth remains when removal is possible at all.
     pub fn write_anywhere(&self, name: &str, data: &str) -> Result<(), String> {
-        match self.write(name, data) {
+        use std::sync::atomic::Ordering;
+        // Rank against what is actually on disk, not just
+        // what this run stamped: a copy from a previous run
+        // may carry the higher sequence.
+        let seq_of = |p: &Path| {
+            read_state(p)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|t| crate::core::config::restore_seq(&t).0)
+                .unwrap_or(0)
+        };
+        let mut seen = seq_of(&self.path(name));
+        if let Some(d) = fallback_dir() {
+            seen = seen.max(seq_of(&d.join(name)));
+        }
+        let seq = seen
+            .max(self.last_seq.load(Ordering::Relaxed))
+            .saturating_add(1);
+        let stamped = format!("seq {seq}\n{data}");
+        match self.write(name, &stamped) {
             Ok(()) => {
+                self.last_seq.store(seq, Ordering::Relaxed);
                 // The exe-folder copy is now the truth; a stale
                 // fallback must not resurrect ancient restore
                 // points if the exe copy is later deleted.
                 if let Some(d) = fallback_dir() {
-                    let _ = fs::remove_file(d.join(name));
+                    if fs::remove_file(d.join(name)).is_ok() {
+                        sync_dir(&d);
+                    }
                 }
                 Ok(())
             }
@@ -165,8 +197,16 @@ impl Store {
                 write_atomic(
                     &d.join(format!("{name}.tmp")),
                     &d.join(name),
-                    data.as_bytes(),
-                )
+                    stamped.as_bytes(),
+                )?;
+                self.last_seq.store(seq, Ordering::Relaxed);
+                // The fallback copy is now the truth; the
+                // stale exe-folder copy goes too when it can,
+                // and the sequence outranks it when it cannot.
+                if fs::remove_file(self.path(name)).is_ok() {
+                    sync_dir(&self.dir);
+                }
+                Ok(())
             }
         }
     }
@@ -189,20 +229,35 @@ impl Store {
         // Newest copy wins: the exe folder may have been writable
         // once (old snapshots there) and read-only later (new
         // snapshots in the fallback). Preferring the exe folder
-        // unconditionally healed from stale restore points.
+        // unconditionally healed from stale restore points, and
+        // ranking by mtime alone let a stale copy with a newer
+        // clock win — the stamped sequence ranks first now,
+        // mtime only breaks ties between unstamped copies.
         let here = self.path(name);
         let there = fallback_dir().map(|d| d.join(name));
         let mtime = |p: &Path| fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
         let here_read = copy(&here);
         let there_read = there.as_deref().map(copy).unwrap_or(Read::Missing);
         let blocked = crate::core::config::restore_save_blocked(&here_read, &there_read);
+        // The stamp is persist's own bookkeeping: strip it
+        // here so callers only ever see the restore points.
         let text = |r: &Read| match r {
-            Read::Bytes(b) => String::from_utf8(b.clone()).ok(),
+            Read::Bytes(b) => String::from_utf8(b.clone())
+                .ok()
+                .map(|t| crate::core::config::restore_seq(&t).1.to_string()),
             _ => None,
         };
-        let fallback_newer = matches!(
-            (mtime(&here), there.as_deref().and_then(mtime)),
-            (Some(h), Some(f)) if f > h
+        let seq = |r: &Read| match r {
+            Read::Bytes(b) => std::str::from_utf8(b)
+                .map(|t| crate::core::config::restore_seq(t).0)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let fallback_newer = crate::core::config::fallback_copy_newer(
+            seq(&here_read),
+            seq(&there_read),
+            mtime(&here),
+            there.as_deref().and_then(mtime),
         );
         let found = if fallback_newer {
             text(&there_read).or_else(|| text(&here_read))
@@ -213,36 +268,65 @@ impl Store {
     }
 
     pub fn remove_anywhere(&self, name: &str) {
-        let _ = fs::remove_file(self.path(name));
+        // Dir-sync both folders: without it a power cut can
+        // resurrect a deleted restore point, and the next
+        // launch heal would re-restore over manual changes.
+        if fs::remove_file(self.path(name)).is_ok() {
+            sync_dir(&self.dir);
+        }
         if let Some(d) = fallback_dir() {
-            let _ = fs::remove_file(d.join(name));
+            if fs::remove_file(d.join(name)).is_ok() {
+                sync_dir(&d);
+            }
         }
-    }
-
-    pub fn append(&self, name: &str, data: &str) -> Result<(), String> {
-        if !self.writable {
-            return Err("folder is read-only".into());
-        }
-        append_plain(&self.path(name), data.as_bytes())
     }
 
     pub fn log_line(&self, msg: &str) {
-        let _g = lock(&self.log);
-        let p = self.path("airo.log");
-        if on_disk(&p) == OnDisk::PlainFile {
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.len() > crate::core::config::LOG_LIMIT {
-                    rotate_log(&p, &self.path("airo.log.1"));
-                }
+        if !self.writable {
+            return;
+        }
+        append_log_line(&self.path("airo.log"), msg);
+    }
+}
+
+/// The one lock every airo.log writer shares. The store and
+/// the updater each rotated and appended under their own
+/// lock (or none), so two writers could rotate the same
+/// log at once and lose or interleave lines. Any writer of
+/// airo.log goes through append_log_line (or holds this
+/// guard across its own rotate + append).
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn log_guard() -> std::sync::MutexGuard<'static, ()> {
+    lock(&LOG_LOCK)
+}
+
+/// One stamped line in the log at `path`, rotating first
+/// when it is past the limit — rotate and append under the
+/// shared lock, so no second writer can rotate between
+/// them. The older copy is `path` with ".1" appended to
+/// its file name (airo.log -> airo.log.1).
+pub fn append_log_line(path: &Path, msg: &str) {
+    let _g = log_guard();
+    if on_disk(path) == OnDisk::PlainFile {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.len() > crate::core::config::LOG_LIMIT {
+                let older = path.with_file_name(format!(
+                    "{}.1",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+                rotate_log(path, &older);
             }
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let stamp = crate::core::fmt::utc_stamp(stamp);
-        let _ = self.append("airo.log", &format!("{stamp}Z {msg}\n"));
     }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = crate::core::fmt::utc_stamp(stamp);
+    let _ = append_plain(path, format!("{stamp}Z {msg}\n").as_bytes());
 }
 
 /// Fallback copies for files that MUST survive (the tweak
@@ -363,10 +447,29 @@ pub fn append_plain(path: &Path, data: &[u8]) -> Result<(), String> {
     f.write_all(data).map_err(|e| e.to_string())
 }
 
+/// Flush a directory entry change (rename/create/remove)
+/// toward disk, best effort: Windows allows FlushFileBuffers
+/// on a directory handle opened with backup semantics. The
+/// updater already synced its renames this way; the atomic
+/// save synced the file but not the folder, so a power cut
+/// could roll the rename back and resurrect the old state
+/// file (or lose the new one) however durable its bytes were.
+pub(crate) fn sync_dir(dir: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    if let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+    {
+        let _ = f.sync_all();
+    }
+}
+
 /// Write `data` to `tmp`, flush it to disk, then rename over
-/// `final_p`. The handle is dropped before the rename, and a
-/// failed step removes the temp file so no half-written copy
-/// is left beside the real one.
+/// `final_p` and sync the folder. The handle is dropped
+/// before the rename, and a failed step removes the temp
+/// file so no half-written copy is left beside the real one.
 pub(crate) fn write_atomic(tmp: &Path, final_p: &Path, data: &[u8]) -> Result<(), String> {
     // create_new after removing any leftover temp: File::create
     // truncated whatever a planted link (or hard link) at the
@@ -405,7 +508,12 @@ pub(crate) fn write_atomic(tmp: &Path, final_p: &Path, data: &[u8]) -> Result<()
             f.write_all(data).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
             drop(f);
-            fs::rename(&tmp, final_p).map_err(|e| e.to_string())
+            fs::rename(&tmp, final_p).map_err(|e| e.to_string())?;
+            // Best effort: the rename already landed, so a
+            // folder that will not sync must not report the
+            // save as failed.
+            sync_dir(dir);
+            Ok(())
         })();
         if step.is_err() {
             let _ = fs::remove_file(&tmp);
@@ -563,4 +671,53 @@ pub fn save_usage(store: &Store, text: &str) -> Result<(), String> {
         );
     }
     store.write("airo-usage.txt", text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("airo-persist-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_atomic_save_lands_and_syncs_its_folder() {
+        let dir = scratch("atomic");
+        let tmp = dir.join("state.txt.tmp");
+        let fin = dir.join("state.txt");
+        write_atomic(&tmp, &fin, b"one").unwrap();
+        assert_eq!(fs::read(&fin).unwrap(), b"one");
+        // Rename over an existing file, and no temp left.
+        write_atomic(&tmp, &fin, b"two").unwrap();
+        assert_eq!(fs::read(&fin).unwrap(), b"two");
+        assert!(!tmp.exists());
+        sync_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_lines_rotate_under_the_shared_lock() {
+        let dir = scratch("log");
+        let log = dir.join("airo.log");
+        append_log_line(&log, "first");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains(" first\n"), "{text}");
+        // Past the limit, the next line rotates the old log
+        // aside instead of growing it.
+        fs::write(
+            &log,
+            vec![b'x'; crate::core::config::LOG_LIMIT as usize + 1],
+        )
+        .unwrap();
+        append_log_line(&log, "second");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains(" second\n"), "{text}");
+        assert!(dir.join("airo.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

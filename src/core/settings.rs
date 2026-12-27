@@ -455,7 +455,11 @@ impl State {
     /// nothing. Returns whether a profile was saved.
     pub fn save_profile(&mut self, name: &str) -> bool {
         let name = name.trim();
-        if name.is_empty() {
+        // Over the parse cap the profile would be written
+        // but never read back as a profile: refuse here,
+        // where the caller can say so, instead of saving a
+        // name that silently dies on the next launch.
+        if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
             return false;
         }
         let p = self.capture(name);
@@ -518,7 +522,18 @@ pub fn serialize(s: &State) -> String {
 /// Serialize, then re-emit every line this build did not
 /// understand, in its original order. Unknown lines go last so a
 /// reader that stops at the first junk line still sees our rules.
+///
+/// The parse caps are enforced here too: a profile name over
+/// MAX_PROFILE_NAME_LEN or a path over MAX_PATH_LEN is not
+/// written at all. Writing it produced a line parse kept
+/// verbatim but never enforced — a rule that looked saved
+/// and did nothing after a restart. Paths have no UI
+/// refusal path (they come from running apps), so the cap
+/// is applied at write time and noted here; profile names
+/// are refused earlier, in save_profile and the prompt.
 pub fn serialize_with(s: &State, unknown: &[String]) -> String {
+    let path_ok = |path: &str| path.len() <= MAX_PATH_LEN;
+    let name_ok = |name: &str| name.len() <= MAX_PROFILE_NAME_LEN;
     let mut out = String::from("airo 2\n");
     let st = &s.settings;
     out.push_str(&format!("set tray {}\n", st.tray as u8));
@@ -528,7 +543,7 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     out.push_str(&format!("set zoom {}\n", st.zoom));
     out.push_str(&format!("set autoboost {}\n", st.autoboost as u8));
     out.push_str(&format!("set budget_mb {}\n", st.budget_mb));
-    if !st.profile.is_empty() {
+    if !st.profile.is_empty() && name_ok(&st.profile) {
         out.push_str(&format!("set profile {}\n", hex(&st.profile)));
     }
     out.push_str(&format!(
@@ -542,13 +557,13 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     // written verbatim rather than silently dropped.
     let canonical =
         |v: &str| crate::core::update::canonical_version(v).unwrap_or_else(|| v.to_string());
-    if !st.update_dismissed.is_empty() {
+    if !st.update_dismissed.is_empty() && canonical(&st.update_dismissed).len() <= 256 {
         out.push_str(&format!(
             "set update_dismissed {}\n",
             hex(&canonical(&st.update_dismissed))
         ));
     }
-    if !st.update_later.is_empty() {
+    if !st.update_later.is_empty() && canonical(&st.update_later).len() <= 256 {
         out.push_str(&format!(
             "set update_later {}\n",
             hex(&canonical(&st.update_later))
@@ -558,7 +573,7 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     let mut modes: Vec<_> = s.modes.iter().collect();
     modes.sort();
     for (path, mode) in modes {
-        if *mode == Mode::Free {
+        if *mode == Mode::Free || !path_ok(path) {
             continue;
         }
         out.push_str(&format!("mode {} {}\n", hex(path), mode.word()));
@@ -566,19 +581,31 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     let mut limits: Vec<_> = s.limits.iter().collect();
     limits.sort();
     for (path, kb) in limits {
-        out.push_str(&format!("limit {} {kb}\n", hex(path)));
+        if path_ok(path) {
+            out.push_str(&format!("limit {} {kb}\n", hex(path)));
+        }
     }
     let mut blocked: Vec<_> = s.blocked.keys().collect();
     blocked.sort();
     for path in blocked {
-        out.push_str(&format!("block {}\n", hex(path)));
+        if path_ok(path) {
+            out.push_str(&format!("block {}\n", hex(path)));
+        }
     }
     let mut profiles = s.profiles.clone();
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     for p in &profiles {
-        if p.modes.iter().all(|(_, m)| *m == Mode::Free)
-            && p.blocked.is_empty()
-            && p.limits.is_empty()
+        if !name_ok(&p.name) {
+            continue;
+        }
+        // Writable emptiness: a profile whose only entries
+        // are over-cap paths writes no entry lines, so it
+        // still needs the empty marker to survive reload.
+        if p.modes
+            .iter()
+            .all(|(path, m)| *m == Mode::Free || !path_ok(path))
+            && p.blocked.iter().all(|path| !path_ok(path))
+            && p.limits.iter().all(|(path, _)| !path_ok(path))
             && p.limit_kb.is_none()
             && p.focus.is_none()
             && p.guard.is_none()
@@ -591,7 +618,7 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
             out.push_str(&format!("profile {} empty\n", hex(&p.name)));
         }
         for (path, mode) in &p.modes {
-            if *mode == Mode::Free {
+            if *mode == Mode::Free || !path_ok(path) {
                 continue;
             }
             out.push_str(&format!(
@@ -602,15 +629,19 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
             ));
         }
         for path in &p.blocked {
-            out.push_str(&format!("profile {} block {}\n", hex(&p.name), hex(path)));
+            if path_ok(path) {
+                out.push_str(&format!("profile {} block {}\n", hex(&p.name), hex(path)));
+            }
         }
         for (path, kb) in &p.limits {
-            out.push_str(&format!(
-                "profile {} limit {} {}\n",
-                hex(&p.name),
-                hex(path),
-                kb
-            ));
+            if path_ok(path) {
+                out.push_str(&format!(
+                    "profile {} limit {} {}\n",
+                    hex(&p.name),
+                    hex(path),
+                    kb
+                ));
+            }
         }
         if let Some(kb) = p.limit_kb {
             out.push_str(&format!("profile {} rate {}\n", hex(&p.name), kb));
@@ -633,6 +664,9 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
             // profile written before schedules were captured.
             out.push_str(&format!("profile {} schedules\n", hex(&p.name)));
             for sc in schedules {
+                if !path_ok(&sc.path) {
+                    continue;
+                }
                 out.push_str(&format!(
                     "profile {} sched {} {} {} {} {} {}\n",
                     hex(&p.name),
@@ -649,6 +683,9 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
     let mut scheds = s.schedules.clone();
     scheds.sort_by(|a, b| a.path.cmp(&b.path).then(a.start_min.cmp(&b.start_min)));
     for sc in &scheds {
+        if !path_ok(&sc.path) {
+            continue;
+        }
         out.push_str(&format!(
             "sched {} {} {} {} {} {}\n",
             hex(&sc.path),
@@ -727,8 +764,23 @@ struct ProfileIndex {
 /// (or a hand edit) meant. Files 0.3.2 wrote are already in
 /// the exact shape and parse identically.
 pub fn parse_full(text: &str) -> (State, Vec<String>) {
+    let (s, unknown, _dropped) = parse_full_counted(text);
+    (s, unknown)
+}
+
+/// parse_full, plus how many kept lines fell past
+/// MAX_UNKNOWN_LINES and were dropped. Those lines are
+/// erased by the next save, so the count must surface:
+/// the recovery contract (core::config::recover) should
+/// treat dropped > 0 like Corrupt — back the file up and
+/// say so — instead of Partial, which promises every
+/// unknown line survives. Until that call site reads this
+/// count, the drop is at least visible to any caller that
+/// asks, and counted here rather than silent.
+pub fn parse_full_counted(text: &str) -> (State, Vec<String>, usize) {
     let mut s = State::default();
     let mut unknown: Vec<String> = Vec::new();
+    let mut dropped_unknown: usize = 0;
     // Folded profile name -> position, and one side index per
     // profile: profile_mut used to case-fold every existing
     // name for every profile line.
@@ -1186,27 +1238,39 @@ pub fn parse_full(text: &str) -> (State, Vec<String>) {
             }
             _ => {}
         }
-        if keep && unknown.len() < MAX_UNKNOWN_LINES {
-            unknown.push(line.to_string());
+        if keep {
+            if unknown.len() < MAX_UNKNOWN_LINES {
+                unknown.push(line.to_string());
+            } else {
+                dropped_unknown += 1;
+            }
         }
     }
     // Exact duplicate schedule lines (a hand edit, a double
-    // save) collapse to one; distinct windows for one app stay.
+    // save) collapse to one; distinct windows for one app
+    // stay. Dedupe by full identity, not adjacency: the
+    // sort key (path, start, end) let a same-window rule
+    // with a different mode/days sit between two identical
+    // lines, and dedup_by only collapses neighbours.
     s.schedules.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
             .then(a.start_min.cmp(&b.start_min))
             .then(a.end_min.cmp(&b.end_min))
     });
-    s.schedules.dedup_by(|a, b| {
-        a.path == b.path
-            && a.mode == b.mode
-            && a.start_min == b.start_min
-            && a.end_min == b.end_min
-            && a.days == b.days
-            && a.enabled == b.enabled
+    let mut seen: std::collections::HashSet<(String, Mode, u16, u16, u8, bool)> =
+        std::collections::HashSet::new();
+    s.schedules.retain(|sc| {
+        seen.insert((
+            sc.path.clone(),
+            sc.mode,
+            sc.start_min,
+            sc.end_min,
+            sc.days,
+            sc.enabled,
+        ))
     });
-    (s, unknown)
+    (s, unknown, dropped_unknown)
 }
 
 /// Profile-name folding for comparison only; the stored name
@@ -1250,6 +1314,88 @@ mod tests {
         assert_eq!(back.modes["c:\\a b\\x.exe"], Mode::Boost);
         assert_eq!(back.modes["c:\\y.exe"], Mode::Limit);
         assert!(back.blocked.contains_key("c:\\z.exe"));
+    }
+
+    #[test]
+    fn duplicate_schedules_collapse_even_when_not_adjacent() {
+        // Same path/start/end, a different-mode rule between
+        // the two identical lines: adjacency dedupe kept both.
+        let path = hex("c:\\a.exe");
+        let text = format!(
+            "airo 2\nsched {path} limit 1080 1380 127 1\nsched {path} boost 1080 1380 31 1\nsched {path} limit 1080 1380 127 1\n"
+        );
+        let s = parse(&text);
+        assert_eq!(s.schedules.len(), 2, "{:?}", s.schedules);
+        assert_eq!(
+            s.schedules
+                .iter()
+                .filter(|sc| sc.mode == Mode::Limit)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn serialize_enforces_the_parse_caps() {
+        let long_path = format!("c:\\{}.exe", "a".repeat(MAX_PATH_LEN));
+        assert!(long_path.len() > MAX_PATH_LEN);
+        let long_name = "n".repeat(MAX_PROFILE_NAME_LEN + 1);
+        let mut s = State::default();
+        s.settings.profile = long_name.clone();
+        s.modes.insert(long_path.clone(), Mode::Boost);
+        s.modes.insert("c:\\ok.exe".into(), Mode::Limit);
+        s.blocked.insert(long_path.clone(), ());
+        s.limits.insert(long_path.clone(), 100);
+        s.schedules.push(Schedule {
+            path: long_path.clone(),
+            mode: Mode::Limit,
+            start_min: 60,
+            end_min: 120,
+            days: 0x7f,
+            enabled: true,
+        });
+        s.profiles.push(Profile {
+            name: long_name,
+            modes: vec![("c:\\ok.exe".into(), Mode::Boost)],
+            ..Profile::default()
+        });
+        s.profiles.push(Profile {
+            name: "Fine".into(),
+            modes: vec![(long_path, Mode::Boost), ("c:\\ok.exe".into(), Mode::Boost)],
+            ..Profile::default()
+        });
+        let text = serialize(&s);
+        // Nothing written that parse would refuse: the round
+        // trip keeps no unknown lines and loses no live rule.
+        let (back, unknown) = parse_full(&text);
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(back.modes.len(), 1);
+        assert!(back.blocked.is_empty() && back.limits.is_empty());
+        assert!(back.schedules.is_empty());
+        assert_eq!(back.profiles.len(), 1);
+        assert_eq!(back.profiles[0].name, "Fine");
+        assert_eq!(back.profiles[0].modes.len(), 1);
+        assert!(back.settings.profile.is_empty());
+        // At the cap exactly still saves; past it refuses.
+        let mut s = State::default();
+        assert!(s.save_profile(&"n".repeat(MAX_PROFILE_NAME_LEN)));
+        assert!(!s.save_profile(&"n".repeat(MAX_PROFILE_NAME_LEN + 1)));
+        assert_eq!(s.profiles.len(), 1);
+    }
+
+    #[test]
+    fn unknown_lines_past_the_cap_are_counted_not_silent() {
+        let mut text = String::from("airo 2\nset tray 1\n");
+        for i in 0..MAX_UNKNOWN_LINES + 5 {
+            text.push_str(&format!("future_key_{i} 1\n"));
+        }
+        let (_s, unknown, dropped) = parse_full_counted(&text);
+        assert_eq!(unknown.len(), MAX_UNKNOWN_LINES);
+        assert_eq!(dropped, 5);
+        // Under the cap nothing is dropped.
+        let (_s, unknown, dropped) = parse_full_counted("airo 2\nfuture 1\n");
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(dropped, 0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! painting, and dispatch. System work never happens here —
 //! clicks become commands for the control thread.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::GlobalFree;
@@ -254,7 +254,74 @@ fn invalidate(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
 }
 
+/// Set once a wndproc panic has been caught: every later
+/// message takes the minimal path below, so the destroy
+/// the panic handler starts cannot re-enter the code that
+/// just panicked.
+static WNDPROC_PANICKED: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if WNDPROC_PANICKED.load(Ordering::Relaxed) {
+            if msg == WM_DESTROY {
+                tray::remove(hwnd);
+                KillTimer(hwnd, TIMER_TICK);
+                PostQuitMessage(0);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        // A panic unwinding out of a wndproc aborts the
+        // process: the normal shutdown (save, restore
+        // tweaks, remove rules) never ran. Catch it, log,
+        // and close the window so the message loop ends
+        // and main shuts down the ordinary way.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wndproc_inner(hwnd, msg, wparam, lparam)
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                WNDPROC_PANICKED.store(true, Ordering::Relaxed);
+                if msg != WM_NCCREATE && msg != WM_DESTROY {
+                    // Best effort only, itself guarded: the
+                    // ctx may be mid-mutation, and a second
+                    // panic here would abort after all.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ctx;
+                        if !ctx_ptr.is_null() {
+                            let ctx = &*ctx_ptr;
+                            ctx.app.window_gone.store(true, Ordering::Relaxed);
+                            ctx.app.store.log_line(
+                                "window handler panicked; closing so rules save and restore",
+                            );
+                        }
+                    }));
+                }
+                if msg == WM_NCCREATE || msg == WM_DESTROY || IsWindow(hwnd) == 0 {
+                    // Creation/destruction already half-done:
+                    // destroying again would re-enter (and a
+                    // failed CreateWindow must not see its
+                    // create-params box dropped twice). Quit
+                    // the loop; main's shutdown destroys the
+                    // window through the minimal path above.
+                    PostQuitMessage(0);
+                } else {
+                    // Sends WM_DESTROY, which the panicked
+                    // branch answers with PostQuitMessage.
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE {
             let cs = &*(lparam as *const CREATESTRUCTW);
@@ -489,13 +556,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return 0;
                 }
                 let (x, y) = xy(lparam);
-                if let Some(i) = ctx.ui.hit(x, y) {
+                let hit = ctx.ui.hit(x, y);
+                // Focus follows the right-click like a left
+                // click, ring hidden: the menu acts on this
+                // row, so Enter afterwards must not re-fire
+                // whatever Tab last touched elsewhere. Empty
+                // space clears focus, as a left click does.
+                let row_act = hit
+                    .map(|i| ctx.ui.regions[i].act.clone())
+                    .unwrap_or(Act::None);
+                ctx.ui.focus_from_click(hit, &row_act);
+                if let Some(i) = hit {
                     if let Some(act) = ctx.ui.regions[i].ctx.clone() {
                         ctx.ui.menu_at = Some((x, y));
                         dispatch(ctx, hwnd, act);
-                        invalidate(hwnd);
                     }
                 }
+                invalidate(hwnd);
                 0
             }
             WM_MOUSEWHEEL => {
@@ -609,9 +686,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             "Game Boost tweak not restored at session end: {failure}"
                         ));
                     }
-                    ctx.app
-                        .store
-                        .log_line("Windows session ending; restored and saved");
+                    ctx.app.store.log_line(if failures.is_empty() {
+                        "Windows session ending; restored and saved"
+                    } else {
+                        "Windows session ending; saved, some tweaks not restored (above)"
+                    });
                 }
                 0
             }
@@ -704,6 +783,76 @@ fn scroll_by(ctx: &mut Ctx, hwnd: HWND, dy: i32) {
     invalidate(hwnd);
 }
 
+/// Drop keyboard focus identity when a layer closes, so a
+/// later Enter cannot resolve a dead layer's control.
+fn clear_focus(ctx: &mut Ctx) {
+    ctx.ui.focus = None;
+    ctx.ui.focus_act = None;
+    ctx.ui.focus_visible = false;
+}
+
+/// Seed keyboard focus on the topmost open layer's safe
+/// stop: the schedule editor's Save, the detail panel's
+/// Close. The ring keeps whatever visibility the input
+/// that opened the layer left — a keyboard open shows it,
+/// a click open hides it until Tab. Returns whether a
+/// layer was open to seed.
+fn seed_layer_focus(ctx: &mut Ctx) -> bool {
+    let act = if ctx.ui.sched_edit.is_some() {
+        Act::SchedSave
+    } else if ctx.ui.detail.is_some() {
+        Act::AppDetailClose
+    } else {
+        return false;
+    };
+    ctx.ui.focus = None;
+    ctx.ui.focus_act = Some(act);
+    true
+}
+
+/// A layer closed: focus lands on the layer underneath
+/// when there is one (a time prompt over the schedule
+/// editor, the editor over the detail panel), instead of
+/// dying with the closed layer and leaving the one below
+/// keyboard-dead until Tab. Nothing underneath clears it.
+fn close_layer_focus(ctx: &mut Ctx) {
+    if !seed_layer_focus(ctx) {
+        clear_focus(ctx);
+    }
+}
+
+/// Tab / Shift+Tab through the topmost layer's controls,
+/// resolved by identity like Enter: rows reorder under a
+/// bare index, and a focused control scrolled off screen
+/// is simply not in the list.
+fn tab_focus(ctx: &mut Ctx, hwnd: HWND, back: bool) {
+    ctx.ui.eat_char = true;
+    let focusable: Vec<usize> = ctx.ui.focusable();
+    let cur = ctx.ui.focus_act.as_ref().and_then(|act| {
+        focusable
+            .iter()
+            .position(|&i| ctx.ui.regions[i].act == *act)
+    });
+    if let Some(step) = layout::tab_step(focusable.len(), cur, back) {
+        let next = focusable[step];
+        ctx.ui.focus = Some(next);
+        ctx.ui.focus_act = Some(ctx.ui.regions[next].act.clone());
+        ctx.ui.focus_visible = true;
+        ctx.ui.focus_since = std::time::Instant::now();
+        // Wake when the focused control's tip has rested
+        // long enough to show, like hover.
+        unsafe {
+            SetTimer(
+                hwnd,
+                TIMER_TIP,
+                (super::state::TIP_DELAY.as_millis() + 50) as u32,
+                None,
+            );
+        }
+        invalidate(hwnd);
+    }
+}
+
 fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     // A modal prompt handles its own keys through WM_CHAR.
     // The update dialog is the exception: Tab / Enter / Space
@@ -768,9 +917,46 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             _ => return,
         }
     } else if ctx.ui.modal() {
-        if vk == 0x1B {
-            ctx.ui.prompt = None;
-            invalidate(hwnd);
+        // Confirm/text dialogs work like any dialog (the
+        // README promises it): Tab / Shift+Tab cycle field
+        // -> accept -> cancel, Enter accepts (or presses
+        // the focused button), Space presses a focused
+        // button and types a space in the field. Typing
+        // itself still arrives through WM_CHAR.
+        let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+        if ctrl {
+            return; // no view/search/zoom chords behind a dialog
+        }
+        match vk {
+            0x1B => {
+                ctx.ui.prompt = None;
+                ctx.ui.eat_char = true;
+                close_layer_focus(ctx);
+                invalidate(hwnd);
+            }
+            0x09 => {
+                let back = unsafe { GetKeyState(0x10) } < 0;
+                tab_focus(ctx, hwnd, back);
+            }
+            0x0D | 0x20 => {
+                let button = matches!(
+                    ctx.ui.focus_act,
+                    Some(Act::ConfirmAccept) | Some(Act::ConfirmCancel)
+                );
+                if vk == 0x20 && !button {
+                    return; // Space types in the field
+                }
+                ctx.ui.eat_char = true;
+                if layout::may_press(vk, repeat) {
+                    let act = match &ctx.ui.focus_act {
+                        Some(Act::ConfirmCancel) => Act::ConfirmCancel,
+                        _ => Act::ConfirmAccept,
+                    };
+                    dispatch(ctx, hwnd, act);
+                    invalidate(hwnd);
+                }
+            }
+            _ => {}
         }
         return;
     }
@@ -784,6 +970,8 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         if vk == 0x1B {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
+            ctx.ui.eat_char = true;
+            close_layer_focus(ctx);
             invalidate(hwnd);
             return;
         }
@@ -796,7 +984,12 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         match vk {
             0x46 => {
                 // Ctrl+F: focus the search, moving to Apps from a
-                // view without one.
+                // view without one. Not behind the detail
+                // panel: the search box it would focus is
+                // buried under it.
+                if ctx.ui.detail.is_some() {
+                    return;
+                }
                 if !ctx.ui.has_search() {
                     ctx.ui.set_tab(Tab::Apps);
                 }
@@ -863,11 +1056,15 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         if ctx.ui.sched_edit.is_some() {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
+            ctx.ui.eat_char = true;
+            close_layer_focus(ctx);
             invalidate(hwnd);
             return;
         }
         if ctx.ui.detail.is_some() {
             ctx.ui.detail = None;
+            ctx.ui.eat_char = true;
+            clear_focus(ctx);
             invalidate(hwnd);
             return;
         }
@@ -881,46 +1078,12 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     let page = (ctx.h - layout::row_height(ctx.ui.scale) * 4).max(rh);
     match vk {
         0x09 => {
-            // Tab / Shift+Tab move keyboard focus through the
-            // controls on screen (standard Windows behavior;
-            // Ctrl+Tab cycles views). Only real actions focus.
+            // Tab / Shift+Tab move keyboard focus through
+            // the controls on screen (standard Windows
+            // behavior; Ctrl+Tab cycles views). Only the
+            // topmost open layer's controls focus.
             let back = unsafe { GetKeyState(0x10) } < 0;
-            ctx.ui.eat_char = true;
-            // Only the topmost open layer's controls focus:
-            // the detail buttons are not reachable behind the
-            // schedule editor, nor the editor's behind the
-            // prompt. One Tab stop per control, at its last
-            // region (the name, not the full-width row).
-            let focusable: Vec<usize> = ctx.ui.focusable();
-            // Resolve the current stop by identity, like
-            // Enter does: rows reorder under a bare index,
-            // and a focused control scrolled off screen is
-            // simply not in the list — Tab then starts at an
-            // end while its identity stays kept for the
-            // scroll back.
-            let cur = ctx.ui.focus_act.as_ref().and_then(|act| {
-                focusable
-                    .iter()
-                    .position(|&i| ctx.ui.regions[i].act == *act)
-            });
-            if let Some(step) = layout::tab_step(focusable.len(), cur, back) {
-                let next = focusable[step];
-                ctx.ui.focus = Some(next);
-                ctx.ui.focus_act = Some(ctx.ui.regions[next].act.clone());
-                ctx.ui.focus_visible = true;
-                ctx.ui.focus_since = std::time::Instant::now();
-                // Wake when the focused control's tip has
-                // rested long enough to show, like hover.
-                unsafe {
-                    SetTimer(
-                        hwnd,
-                        TIMER_TIP,
-                        (super::state::TIP_DELAY.as_millis() + 50) as u32,
-                        None,
-                    );
-                }
-                invalidate(hwnd);
-            }
+            tab_focus(ctx, hwnd, back);
         }
         0x0D | 0x20 if layout::may_press(vk, repeat) => {
             // Enter / Space activates the focused control,
@@ -950,15 +1113,18 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             }
         }
         0x0D | 0x20 => ctx.ui.eat_char = true, // held: no re-press, no stray char
-        0x26 => scroll_by(ctx, hwnd, -rh),     // Up
-        0x28 => scroll_by(ctx, hwnd, rh),      // Down
-        0x21 => scroll_by(ctx, hwnd, -page),   // Page Up
-        0x22 => scroll_by(ctx, hwnd, page),    // Page Down
-        0x24 => {
+        // Scroll keys do not move the list behind the
+        // detail panel: the panel owns the keyboard while
+        // it is open, like it owns the clicks.
+        0x26 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, -rh), // Up
+        0x28 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, rh),  // Down
+        0x21 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, -page), // Page Up
+        0x22 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, page), // Page Down
+        0x24 if ctx.ui.detail.is_none() => {
             ctx.ui.scroll[ti] = 0; // Home
             invalidate(hwnd);
         }
-        0x23 => scroll_by(ctx, hwnd, i32::MAX / 4), // End
+        0x23 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, i32::MAX / 4), // End
         0x1B => {
             // Esc clears the search, then the app filter.
             if !ctx.ui.search().is_empty() {
@@ -1055,7 +1221,34 @@ fn apply_zoom(ctx: &mut Ctx, hwnd: HWND, zoom: f32) {
     invalidate(hwnd);
 }
 
+/// tray::add's result, whichever signature the tray batch
+/// lands: bool is the real success signal; the old ()
+/// cannot report failure, so it reads as success until
+/// then. Either way this file compiles.
+trait TrayAdded {
+    fn tray_added(self) -> bool;
+}
+impl TrayAdded for bool {
+    fn tray_added(self) -> bool {
+        self
+    }
+}
+impl TrayAdded for () {
+    fn tray_added(self) -> bool {
+        true
+    }
+}
+
 fn hide(ctx: &mut Ctx, hwnd: HWND) {
+    // Retry the tray icon before vanishing: hiding with no
+    // icon strands the app — no window, no tray, only a
+    // second launch brings it back. No icon, no hide.
+    if !tray::add(hwnd).tray_added() {
+        *crate::sys::lock(&ctx.app.notice) =
+            Some("The tray icon could not be added, so Airo stays open instead of hiding.".into());
+        invalidate(hwnd);
+        return;
+    }
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
         KillTimer(hwnd, TIMER_TICK);
@@ -1078,6 +1271,26 @@ fn show(ctx: &mut Ctx, hwnd: HWND) {
     }
     ctx.app.visible.store(true, Ordering::Relaxed);
     invalidate(hwnd);
+}
+
+/// The banner sentence for an unavailable engine. Some
+/// failures arrive as a finished sentence ("Rate controls
+/// are off: ... (error 5)."), others as a raw load error
+/// ("no local app data", "driver library would not load
+/// (5)") that used to reach the banner as a fragment.
+/// Wrap the raw ones; never wrap a sentence twice.
+fn engine_banner(e: &str) -> String {
+    let e = e.trim();
+    if e.is_empty() {
+        "Rate controls are off. Block, Kill and monitoring still work.".to_string()
+    } else if e.starts_with("Rate controls are off") {
+        format!("{e} Block, Kill and monitoring still work.")
+    } else {
+        format!(
+            "Rate controls are off: {}. Block, Kill and monitoring still work.",
+            e.trim_end_matches('.')
+        )
+    }
 }
 
 fn paint(ctx: &mut Ctx, hwnd: HWND) {
@@ -1187,10 +1400,7 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                 } else if !snap.folder_writable {
                     Some(("Airo's folder is read-only, so settings will not be saved. Move Airo.exe to a folder you can write to.".into(), theme::WARN))
                 } else if let EngineState::Unavailable(e) = &snap.engine {
-                    Some((
-                        format!("{e} Block, Kill and monitoring still work."),
-                        theme::WARN,
-                    ))
+                    Some((engine_banner(e), theme::WARN))
                 } else if let Some(m) = &update_banner {
                     Some((m.clone(), theme::ACCENT))
                 } else if let Some(n) = &notice {
@@ -1226,7 +1436,7 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                 let bh = chrome::banner_height(&p, &ctx.ui, body.w, &msg, right_pad);
                 chrome::banner(
                     &p,
-                    &ctx.ui,
+                    &mut ctx.ui,
                     Rect::new(body.x, body.y, body.w, bh),
                     &msg,
                     color,
@@ -1340,6 +1550,20 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
             }
             // A modal prompt is the only thing that takes clicks.
             if let Some(prompt) = ctx.ui.prompt.clone() {
+                // A confirm/text prompt opens with its field
+                // focused, whatever control opened it: Tab
+                // then walks field -> accept -> cancel.
+                if !matches!(prompt, Prompt::Update { .. })
+                    && !matches!(
+                        ctx.ui.focus_act,
+                        Some(Act::PromptField)
+                            | Some(Act::ConfirmAccept)
+                            | Some(Act::ConfirmCancel)
+                    )
+                {
+                    ctx.ui.focus_act = Some(Act::PromptField);
+                    ctx.ui.focus_visible = false;
+                }
                 let from = ctx.ui.regions.len();
                 match &prompt {
                     Prompt::Update { scroll } => {
@@ -1349,6 +1573,24 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                     _ => views::prompt::draw(&p, &mut ctx.ui, body, &prompt),
                 }
                 ctx.ui.prompt_range = Some((from, ctx.ui.regions.len()));
+                // The update dialog's buttons change with
+                // its phase (Cancel while downloading,
+                // Install / Later / Dismiss when the check
+                // lands): focus left naming a button that
+                // no longer exists made Enter dead. Re-seed
+                // the phase's default stop, ring visibility
+                // unchanged.
+                if matches!(prompt, Prompt::Update { .. }) {
+                    let focused_in_dialog = ctx
+                        .ui
+                        .focus_act
+                        .as_ref()
+                        .is_some_and(|a| ctx.ui.region_for_act(a).is_some());
+                    if !focused_in_dialog {
+                        ctx.ui.focus = None;
+                        ctx.ui.focus_act = update_default_focus(ctx);
+                    }
+                }
             }
             chrome::status(&p, &mut ctx.ui, &snap, f.status);
             // Keyboard focus ring on the exact control,
@@ -1651,6 +1893,9 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     ctx.ui.menu_at = Some((x, y));
     // A click dismisses the tooltip until the pointer rests again.
     ctx.ui.hover_since = std::time::Instant::now();
+    // The mouse is the input in use now: the focus ring
+    // hides until Tab, wherever the click lands.
+    ctx.ui.focus_visible = false;
     // Only the topmost open layer takes the click: a click
     // outside the prompt panel used to land on the schedule
     // editor's Save underneath and dispatch it.
@@ -1662,7 +1907,8 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     if ctx.ui.modal() {
         if matches!(
             act,
-            Act::ConfirmAccept
+            Act::PromptField
+                | Act::ConfirmAccept
                 | Act::ConfirmCancel
                 | Act::UpdateInstall
                 | Act::UpdateLater
@@ -1672,6 +1918,19 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
             ctx.ui.focus_from_click(hit, &act);
             dispatch(ctx, hwnd, act);
             invalidate(hwnd);
+        } else {
+            // Empty space or panel padding: no stale hidden
+            // focus for Enter to re-fire. A modal dialog
+            // always has a default stop, so seed it now
+            // (ring hidden) rather than clear and let a
+            // fast Enter fall through to accept.
+            ctx.ui.focus = None;
+            ctx.ui.focus_act = if matches!(ctx.ui.prompt, Some(Prompt::Update { .. })) {
+                update_default_focus(ctx)
+            } else {
+                Some(Act::PromptField)
+            };
+            invalidate(hwnd);
         }
         return;
     }
@@ -1680,8 +1939,9 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
     if ctx.ui.sched_edit.is_some() {
         let editor_act = matches!(
             act,
-            Act::ConfirmAccept
-                | Act::ConfirmCancel
+            Act::SchedSave
+                | Act::SchedCancel
+                | Act::SchedEnabled
                 | Act::SchedMode(_)
                 | Act::SchedDay(_)
                 | Act::SchedTime(_)
@@ -1696,6 +1956,11 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
         } else if !in_panel {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
+            close_layer_focus(ctx);
+        } else {
+            // Panel padding: clear focus rather than leave
+            // it hidden on a control Enter would re-fire.
+            ctx.ui.focus_from_click(hit, &act);
         }
         invalidate(hwnd);
         return;
@@ -1710,6 +1975,11 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
             dispatch(ctx, hwnd, act);
         } else if !in_panel {
             ctx.ui.detail = None;
+            clear_focus(ctx);
+        } else {
+            // Panel padding: clear focus rather than leave
+            // it hidden on a control Enter would re-fire.
+            ctx.ui.focus_from_click(hit, &act);
         }
         invalidate(hwnd);
         return;
@@ -1813,9 +2083,15 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::Github => open_url("https://github.com/iK4w4/Airo"),
         Act::AppDetail(path) => {
             ctx.ui.detail = Some(path);
+            // Open with a stop seeded (Close), ring shown
+            // only when the keyboard opened it: without
+            // this the panel was keyboard-dead until Tab,
+            // and focus still named the buried row.
+            seed_layer_focus(ctx);
         }
         Act::AppDetailClose => {
             ctx.ui.detail = None;
+            clear_focus(ctx);
         }
         Act::ProfileMenu => profile_menu(ctx, hwnd, &snap, menu_at),
         Act::ProfileSave => {
@@ -1835,14 +2111,21 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             )));
         }
         Act::ScheduleEdit(path) => {
-            let st = crate::sys::lock(&ctx.app.state);
-            ctx.ui.sched_draft = Some(views::sched::draft_for(&st.schedules, &path));
+            let draft = {
+                let st = crate::sys::lock(&ctx.app.state);
+                views::sched::draft_for(&st.schedules, &path)
+            };
+            ctx.ui.sched_draft = Some(draft);
             ctx.ui.sched_edit = Some(path);
+            // Seed Save, ring shown only when the keyboard
+            // opened the editor (see AppDetail).
+            seed_layer_focus(ctx);
         }
         Act::ScheduleClear(path) => {
             ctx.app.send(Cmd::ClearSchedule(path));
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
+            close_layer_focus(ctx);
         }
         Act::SchedMode(m) => {
             if let Some(d) = &mut ctx.ui.sched_draft {
@@ -1883,7 +2166,8 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::BudgetEdit => {
             ctx.ui.prompt = Some(Prompt::Text {
                 title: "Monthly budget".into(),
-                hint: "In MB, download and upload together. 0 turns the budget bar off.".into(),
+                hint: "In MB, download and upload together, up to 10,000,000. 0 turns the budget bar off."
+                    .into(),
                 value: snap.budget_mb.to_string(),
                 act: TextAct::Budget,
                 error: None,
@@ -1897,7 +2181,8 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 .unwrap_or(0);
             ctx.ui.prompt = Some(Prompt::Text {
                 title: "This app's Limit rate".into(),
-                hint: "In KB/s, each way. 0 uses the shared toolbar rate.".into(),
+                hint: "In KB/s, each way, 10\u{2013}100,000. 0 uses the shared toolbar rate."
+                    .into(),
                 value: cur.to_string(),
                 act: TextAct::AppLimit(path),
                 error: None,
@@ -1938,22 +2223,36 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::NoticeDismiss => {
             *crate::sys::lock(&ctx.app.notice) = None;
         }
+        Act::PromptField => {
+            // Clicking the field only focuses it (the click
+            // handler already moved focus); typing follows.
+            ctx.ui.focus_act = Some(Act::PromptField);
+        }
+        Act::SchedEnabled => {
+            if let Some(d) = &mut ctx.ui.sched_draft {
+                d.enabled = !d.enabled;
+            }
+        }
+        Act::SchedSave => {
+            if let Some(draft) = ctx.ui.sched_draft.clone() {
+                // Never save a schedule that cannot run or
+                // that config reload would reject.
+                if draft.days == 0 || draft.start_min == draft.end_min {
+                    return;
+                }
+                ctx.app.send(Cmd::SetSchedule(draft));
+                ctx.ui.sched_edit = None;
+                ctx.ui.sched_draft = None;
+                close_layer_focus(ctx);
+            }
+        }
+        Act::SchedCancel => {
+            ctx.ui.sched_edit = None;
+            ctx.ui.sched_draft = None;
+            close_layer_focus(ctx);
+        }
         Act::ConfirmAccept => {
             let Some(prompt) = ctx.ui.prompt.clone() else {
-                // Not a prompt: this is the schedule editor's Save.
-                if let (Some(path), Some(draft)) =
-                    (ctx.ui.sched_edit.clone(), ctx.ui.sched_draft.clone())
-                {
-                    // Never save a schedule that cannot run or
-                    // that config reload would reject.
-                    if draft.days == 0 || draft.start_min == draft.end_min {
-                        return;
-                    }
-                    ctx.app.send(Cmd::SetSchedule(draft));
-                    ctx.ui.sched_edit = None;
-                    ctx.ui.sched_draft = None;
-                    let _ = path;
-                }
                 return;
             };
             match prompt {
@@ -1984,6 +2283,13 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                         TextAct::SaveProfile => {
                             if value.trim().is_empty() {
                                 fail(ctx, "Give the profile a name first.");
+                            } else if value.trim().len()
+                                > crate::core::settings::MAX_PROFILE_NAME_LEN
+                            {
+                                // Visible refusal: past the cap
+                                // the name would save but never
+                                // read back.
+                                fail(ctx, "That name is too long to save.");
                             } else {
                                 ctx.app.send(Cmd::SaveProfile(value.trim().to_string()));
                                 ctx.ui.prompt = None;
@@ -2020,15 +2326,22 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                     }
                 }
             }
+            if ctx.ui.prompt.is_none() {
+                close_layer_focus(ctx);
+            } else {
+                // Refused (unarmed confirm, invalid value):
+                // focus returns to the field so typing fixes
+                // it, instead of staying on the button.
+                ctx.ui.focus_act = Some(Act::PromptField);
+            }
         }
         Act::ConfirmCancel => {
+            // A prompt over the schedule editor (a time field)
+            // cancels the prompt only, not the editor; the
+            // editor's own Cancel is Act::SchedCancel.
             if ctx.ui.prompt.is_some() {
-                // A prompt over the schedule editor (a time field)
-                // cancels the prompt only, not the editor.
                 ctx.ui.prompt = None;
-            } else {
-                ctx.ui.sched_edit = None;
-                ctx.ui.sched_draft = None;
+                close_layer_focus(ctx);
             }
         }
         Act::UpdateOpen => {
@@ -2141,9 +2454,20 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     // keydown just opened and instantly confirms it.
     if ctx.ui.eat_char {
         ctx.ui.eat_char = false;
-        if matches!(ch, 9 | 13 | 32) {
+        if matches!(ch, 9 | 13 | 27 | 32) {
             return;
         }
+    }
+    // A prompt button has focus: typing is not field input
+    // (Space/Enter press the button in key_down; letters
+    // and Backspace do nothing, like a Win32 dialog).
+    let prompt_button_focused = ctx.ui.prompt.is_some()
+        && matches!(
+            ctx.ui.focus_act,
+            Some(Act::ConfirmAccept) | Some(Act::ConfirmCancel)
+        );
+    if prompt_button_focused {
+        return;
     }
     // Ctrl+V pastes into the editor that has the keyboard,
     // like every Windows text box. The type-to-confirm
@@ -2159,7 +2483,15 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     // exempt, as with paste: its word is typed and erased
     // letter by letter.
     if ch == 127 {
-        if matches!(ctx.ui.prompt, Some(Prompt::Confirm(_))) || ctx.ui.sched_edit.is_some() {
+        // A text prompt over the schedule editor (its time
+        // field) is the editor that has the keyboard: check
+        // it before the layers under it, or Ctrl+Backspace
+        // was dead exactly there. The confirm prompt stays
+        // exempt, and the update dialog takes no text.
+        let text_prompt = matches!(ctx.ui.prompt, Some(Prompt::Text { .. }));
+        if !text_prompt
+            && (ctx.ui.prompt.is_some() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some())
+        {
             return;
         }
         if let Some(Prompt::Text { value, .. }) = &mut ctx.ui.prompt {
@@ -2182,6 +2514,7 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     }
     // A modal prompt owns the keyboard.
     if let Some(prompt) = &mut ctx.ui.prompt {
+        let mut closed = false;
         match prompt {
             Prompt::Update { .. } => {}
             Prompt::Confirm(cf) => match ch {
@@ -2192,6 +2525,7 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
                 }
                 27 => {
                     ctx.ui.prompt = None;
+                    closed = true;
                 }
                 8 => cf.pop(),
                 _ => {
@@ -2202,7 +2536,10 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
             },
             Prompt::Text { value, .. } => match ch {
                 13 => dispatch(ctx, hwnd, Act::ConfirmAccept),
-                27 => ctx.ui.prompt = None,
+                27 => {
+                    ctx.ui.prompt = None;
+                    closed = true;
+                }
                 8 => {
                     value.pop();
                 }
@@ -2215,10 +2552,18 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
                 }
             },
         }
+        if closed {
+            close_layer_focus(ctx);
+        }
         invalidate(hwnd);
         return;
     }
     if ctx.ui.sched_edit.is_some() {
+        return;
+    }
+    // The detail panel owns the keyboard: no type-to-search
+    // (or search/rate typing) into the buried list behind it.
+    if ctx.ui.detail.is_some() {
         return;
     }
     if ctx.ui.rate_edit.is_some() {
@@ -2460,14 +2805,11 @@ fn main_menu(ctx: &mut Ctx, hwnd: HWND, at: Option<(i32, i32)>) {
         (st.settings.tray, st.settings.update_check)
     };
     let zoom = format!("Reset zoom ({}%)", (ctx.ui.zoom * 100.0).round() as i32);
-    let budget = format!(
-        "Monthly budget ({} MB)\u{2026}",
-        if snap.budget_mb == 0 {
-            "off".to_string()
-        } else {
-            snap.budget_mb.to_string()
-        }
-    );
+    let budget = if snap.budget_mb == 0 {
+        "Monthly budget (off)\u{2026}".to_string()
+    } else {
+        format!("Monthly budget ({} MB)\u{2026}", snap.budget_mb)
+    };
     // The update entry names what clicking it does right now:
     // open the waiting update, or check by hand.
     let (update_label, update_enabled) = {
@@ -2614,7 +2956,7 @@ fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
         return;
     }
     ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
-        "Remove every Boost, Limit and Block rule, every schedule, and turn Focus and auto-boost off?",
+        "Remove every Boost, Limit and Block rule, every per-app rate, every schedule, and turn Focus and auto-boost off?",
         ConfirmAction::RemoveAll,
     )));
 }
@@ -2625,7 +2967,17 @@ fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
 /// for the pasted text, the paste twin of type-to-search.
 /// A confirm prompt never takes a paste.
 fn paste_input(ctx: &mut Ctx, hwnd: HWND) {
-    if matches!(ctx.ui.prompt, Some(Prompt::Confirm(_))) || ctx.ui.sched_edit.is_some() {
+    // A text prompt over the schedule editor (its time
+    // field) or the detail panel is the editor that has
+    // the keyboard: check it before the layers under it,
+    // or Ctrl+V was dead exactly there. The confirm
+    // prompt never takes a paste — its word is typed, so
+    // a paste cannot arm CONFIRM — and the update dialog
+    // takes no text at all.
+    let text_prompt = matches!(ctx.ui.prompt, Some(Prompt::Text { .. }));
+    if !text_prompt
+        && (ctx.ui.prompt.is_some() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some())
+    {
         return;
     }
     let Some(clip) = clipboard_text(hwnd) else {
@@ -2773,7 +3125,29 @@ fn open_url(url: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_paths, scroll_add};
+    use super::{engine_banner, redact_paths, scroll_add};
+
+    #[test]
+    fn raw_load_errors_reach_the_banner_as_a_sentence() {
+        assert_eq!(
+            engine_banner("no local app data"),
+            "Rate controls are off: no local app data. Block, Kill and monitoring still work."
+        );
+        assert_eq!(
+            engine_banner("driver library would not load (5)"),
+            "Rate controls are off: driver library would not load (5). Block, Kill and monitoring still work."
+        );
+        // A finished sentence is not wrapped twice, and a
+        // trailing period never doubles.
+        assert_eq!(
+            engine_banner("Rate controls are off: Windows refused to start the driver (error 5)."),
+            "Rate controls are off: Windows refused to start the driver (error 5). Block, Kill and monitoring still work."
+        );
+        assert_eq!(
+            engine_banner("The traffic engine hit a fault and restarted."),
+            "Rate controls are off: The traffic engine hit a fault and restarted. Block, Kill and monitoring still work."
+        );
+    }
 
     #[test]
     fn holding_end_never_wraps_the_scroll() {

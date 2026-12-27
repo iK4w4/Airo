@@ -1,4 +1,4 @@
-//! Usage: bytes per day and per app over the last 30 days, the
+//! Usage: bytes per day and per app over the last 31 days, the
 //! monthly budget bar, and a CSV export. One surface for the
 //! question "what has been using my connection".
 
@@ -97,7 +97,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         y += bh + card_gap;
     }
 
-    // 30-day chart: one bar per day, wire bytes, today lit.
+    // 31-day chart: one bar per day, wire bytes, today lit.
     // The shape of the month at a glance — a spike day should
     // not need a spreadsheet to notice.
     if usage.days.len() > 1 && chart_h > 0 {
@@ -166,12 +166,16 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     let (tv, tu) = fmt::bytes(snap.today_bytes);
     p.text(
         Rect::new(inner.x, y, sc(300), hh),
-        &format!("LAST 30 DAYS \u{b7} today {tv} {tu}"),
+        &format!("LAST 31 DAYS \u{b7} today {tv} {tu}"),
         p.fonts.small,
         theme::FAINT,
     );
+    // Header buttons center in the header band: top-aligned
+    // in a sc(30) band they sat high against the title,
+    // which centers in the full band height.
+    let header = Rect::new(inner.x, y, inner.w, hh);
     let bw = p.text_width("Export CSV", p.fonts.small) + sc(24);
-    let br = Rect::new(inner.right() - bw, y, bw, sc(26));
+    let br = Rect::new(inner.right() - bw, 0, bw, sc(26)).center_in(header, sc(26));
     chrome::button(
         p,
         ui,
@@ -190,7 +194,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     chrome::button(
         p,
         ui,
-        Rect::new(br.x - sc(8) - gw, y, gw, sc(26)),
+        Rect::new(br.x - sc(8) - gw, 0, gw, sc(26)).center_in(header, sc(26)),
         budget_label,
         Act::BudgetEdit,
         chrome::BtnStyle::Ghost,
@@ -226,7 +230,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
                 ui,
                 list,
                 "No usage recorded yet",
-                "Bytes are counted per app and per day while Airo runs, and kept for 30 days.",
+                "Bytes are counted per app and per day while Airo runs, and kept for 31 days.",
             );
         }
         ui.clip = None;
@@ -314,7 +318,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         };
         p.text(
             Rect::new(cols.app.x, rr.y, cols.app.w, rh),
-            &format!("{display}  \u{b7}  {share:.0}%"),
+            &format!("{display}  \u{b7}  {}", share_label(share)),
             p.fonts.text,
             theme::TEXT,
         );
@@ -359,10 +363,33 @@ struct UsageCols {
     total: Rect,
 }
 
+/// Share of the whole window, never rounded into a lie:
+/// a real share under 1% is not 0%, and 99.6% is not all
+/// of it. One decimal under 10, whole numbers above.
+fn share_label(share: f64) -> String {
+    if !share.is_finite() || share <= 0.0 {
+        "0%".to_string()
+    } else if share < 1.0 {
+        "<1%".to_string()
+    } else if share < 10.0 {
+        format!("{share:.1}%")
+    } else if share < 100.0 {
+        format!("{:.0}%", share.min(99.0))
+    } else {
+        "100%".to_string()
+    }
+}
+
 fn usage_cols(list: Rect, s: f32) -> UsageCols {
     let sc = |v: i32| (v as f32 * s).round() as i32;
     let gap = sc(14);
-    let col = sc(110);
+    // In a clamped window the fixed numeric columns left
+    // the app column 86 logical px and the share ellipsized
+    // away. Below the threshold the numbers take compact
+    // columns (a value and unit still fit) and the app
+    // column keeps the difference; right edges and gaps
+    // stay exact either way.
+    let col = if list.w < sc(520) { sc(72) } else { sc(110) };
     let total = Rect::new(list.right() - col, 0, col, 0);
     let up = Rect::new(total.x - gap - col, 0, col, 0);
     let down = Rect::new(up.x - gap - col, 0, col, 0);
@@ -372,5 +399,42 @@ fn usage_cols(list: Rect, s: f32) -> UsageCols {
         down,
         up,
         total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_never_rounds_to_zero_or_all() {
+        assert_eq!(share_label(0.0), "0%");
+        assert_eq!(share_label(0.4), "<1%");
+        assert_eq!(share_label(0.99), "<1%");
+        assert_eq!(share_label(1.0), "1.0%");
+        assert_eq!(share_label(4.26), "4.3%");
+        assert_eq!(share_label(42.4), "42%");
+        assert_eq!(share_label(99.6), "99%");
+        assert_eq!(share_label(100.0), "100%");
+    }
+
+    #[test]
+    fn numeric_cols_compact_before_the_app_col_starves() {
+        // Wide: the old columns exactly.
+        let wide = usage_cols(Rect::new(0, 0, 800, 0), 1.0);
+        assert_eq!(wide.down.w, 110);
+        assert_eq!(wide.app.w, 800 - 42 - 330);
+        assert_eq!(wide.total.right(), 800);
+        // Clamped (app was 86): compact numbers, app keeps
+        // the difference, gaps and right edge exact.
+        let narrow = usage_cols(Rect::new(0, 0, 458, 0), 1.0);
+        assert_eq!(narrow.down.w, 72);
+        assert_eq!(narrow.up.w, 72);
+        assert_eq!(narrow.total.w, 72);
+        assert_eq!(narrow.app.w, 200);
+        assert_eq!(narrow.down.x - narrow.app.right(), 14);
+        assert_eq!(narrow.up.x - narrow.down.right(), 14);
+        assert_eq!(narrow.total.x - narrow.up.right(), 14);
+        assert_eq!(narrow.total.right(), 458);
     }
 }

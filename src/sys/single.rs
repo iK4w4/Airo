@@ -34,7 +34,38 @@ const READ_CONTROL: u32 = 0x0002_0000;
 pub struct Instance {
     mutex: HANDLE,
     show: HANDLE,
+    /// Set once shutdown begins, so a second launch that
+    /// lands during it waits for the lock and becomes the
+    /// running copy instead of signalling a dying window
+    /// and exiting — the launch used to be swallowed whole.
+    /// Null when the name was squatted: that alone must not
+    /// block startup, it only disables this handoff.
+    shutting: HANDLE,
 }
+
+/// A copyable handle to the shutting-down event, for the
+/// watcher thread that marks shutdown the moment stop or
+/// window-gone flips (main is inside the message loop then).
+pub struct ShutdownMarker {
+    handle: usize,
+}
+
+impl ShutdownMarker {
+    pub fn mark(&self) {
+        if self.handle != 0 {
+            unsafe { SetEvent(self.handle as HANDLE) };
+        }
+    }
+}
+
+/// SYNCHRONIZE: waiting on an event needs it.
+const SYNCHRONIZE: u32 = 0x0010_0000;
+/// After signalling, a second launch re-checks for shutdown
+/// this long later. Quit marks shutdown within about 50 ms
+/// of stop/window-gone (the watcher in main), so a launch
+/// that signalled a window already on its way out still
+/// sees the mark and waits instead of exiting.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Why acquire() did not take the instance.
 pub enum AcquireError {
@@ -44,6 +75,43 @@ pub enum AcquireError {
     /// Airo, or could not be created at all. The caller
     /// fails loudly with this message.
     Blocked(String),
+}
+
+/// Whether a signal counts as answered: a verified instance
+/// was signalled and was not shutting down before or just
+/// after the signal. Shutting down either side means the
+/// caller must wait for the lock instead of exiting.
+fn signal_answered(trusted: bool, shutting_before: bool, shutting_after: bool) -> bool {
+    trusted && !shutting_before && !shutting_after
+}
+
+/// Whether the running copy has marked itself shutting down.
+/// Only a verified (elevated, this user) event counts, the
+/// same trust rule as the other named objects.
+pub fn shutting_down() -> bool {
+    unsafe {
+        let e = OpenEventW(
+            SYNCHRONIZE | READ_CONTROL,
+            0,
+            wide("Local\\Airo.ShuttingDown").as_ptr(),
+        );
+        if e.is_null() {
+            return false;
+        }
+        let down = object_trusted(e) && WaitForSingleObject(e, 0) == 0;
+        CloseHandle(e);
+        down
+    }
+}
+
+/// shutting_down, with the grace re-check: shutdown may be
+/// marked just after a second launch looked.
+pub fn shutting_down_or_soon() -> bool {
+    if shutting_down() {
+        return true;
+    }
+    std::thread::sleep(SHUTDOWN_GRACE);
+    shutting_down()
 }
 
 /// Ask a running Airo to show itself. True when a verified
@@ -61,7 +129,13 @@ pub enum AcquireError {
 /// answer: false sends the launch to relaunch elevated,
 /// where acquire() reports the squat loudly.
 pub fn signal_existing() -> bool {
-    unsafe {
+    if shutting_down() {
+        // The running copy is on its way out: do not signal
+        // its dying window. False sends this launch to
+        // relaunch elevated, where it waits for the lock.
+        return false;
+    }
+    let trusted = unsafe {
         let e = OpenEventW(
             EVENT_MODIFY_STATE | READ_CONTROL,
             0,
@@ -76,7 +150,15 @@ pub fn signal_existing() -> bool {
         }
         CloseHandle(e);
         trusted
+    };
+    if !trusted {
+        return false;
     }
+    // The signal may have landed on a window already closing
+    // (quit began before the mark): give the mark its grace
+    // window, and only then call the launch answered.
+    std::thread::sleep(SHUTDOWN_GRACE);
+    signal_answered(trusted, false, shutting_down())
 }
 
 pub fn acquire() -> Result<Instance, AcquireError> {
@@ -123,9 +205,37 @@ fn acquire_inner(signal: bool) -> Result<Instance, AcquireError> {
                 blocked("Local\\Airo.Show")
             });
         }
+        // The shutting-down event, manual-reset and unset.
+        // An existing verified one is stale — held open by a
+        // waiter from the previous copy's shutdown — so it is
+        // reset: this copy is not shutting down. A squatted
+        // one is dropped, never trusted, and never blocks
+        // startup on its own.
+        let shutting = CreateEventW(
+            std::ptr::null(),
+            1,
+            0,
+            wide("Local\\Airo.ShuttingDown").as_ptr(),
+        );
+        let shutting = if shutting.is_null() {
+            std::ptr::null_mut()
+        } else if GetLastError() == ERROR_ALREADY_EXISTS {
+            if object_trusted(shutting) {
+                ResetEvent(shutting);
+                shutting
+            } else {
+                CloseHandle(shutting);
+                std::ptr::null_mut()
+            }
+        } else {
+            shutting
+        };
         let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\Airo").as_ptr());
         if m.is_null() {
             CloseHandle(e);
+            if !shutting.is_null() {
+                CloseHandle(shutting);
+            }
             return Err(blocked("Local\\Airo"));
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -135,13 +245,20 @@ fn acquire_inner(signal: bool) -> Result<Instance, AcquireError> {
             }
             CloseHandle(e);
             CloseHandle(m);
+            if !shutting.is_null() {
+                CloseHandle(shutting);
+            }
             return Err(if trusted {
                 AcquireError::AlreadyRunning
             } else {
                 blocked("Local\\Airo")
             });
         }
-        Ok(Instance { mutex: m, show: e })
+        Ok(Instance {
+            mutex: m,
+            show: e,
+            shutting,
+        })
     }
 }
 
@@ -234,6 +351,16 @@ impl Instance {
     pub fn handle(&self) -> HANDLE {
         self.show
     }
+
+    pub fn shutdown_marker(&self) -> ShutdownMarker {
+        ShutdownMarker {
+            handle: self.shutting as usize,
+        }
+    }
+
+    pub fn mark_shutting_down(&self) {
+        self.shutdown_marker().mark();
+    }
 }
 
 impl Drop for Instance {
@@ -241,6 +368,27 @@ impl Drop for Instance {
         unsafe {
             CloseHandle(self.show);
             CloseHandle(self.mutex);
+            if !self.shutting.is_null() {
+                CloseHandle(self.shutting);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_into_shutdown_is_not_answered() {
+        // Running normally: answered.
+        assert!(signal_answered(true, false, false));
+        // Already shutting down, or marked just after the
+        // signal: the launch must wait for the lock instead
+        // of exiting into nothing.
+        assert!(!signal_answered(true, true, false));
+        assert!(!signal_answered(true, false, true));
+        // Unverified object: never an answer.
+        assert!(!signal_answered(false, false, false));
     }
 }

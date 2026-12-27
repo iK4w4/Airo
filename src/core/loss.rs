@@ -63,6 +63,12 @@ pub struct Reading {
     /// raised above the ask (it reserves at least two
     /// buffers per logical processor). 0 when unknown.
     pub ceiling: u32,
+    /// Which incarnation of the session this reading came
+    /// from, bumped by the session owner on every start.
+    /// Counters alone cannot tell a fresh session whose
+    /// loss already equals the dead session's total from
+    /// the dead session sitting flat. 0 = not reported.
+    pub generation: u64,
 }
 
 impl Reading {
@@ -74,6 +80,8 @@ impl Reading {
 pub struct LossWatch {
     /// Last (events lost, real-time buffers lost) seen.
     last: Option<(u32, u32)>,
+    /// Generation of the session `last` came from.
+    last_generation: Option<u64>,
     /// Monotonic second the warning expires.
     warn_until: f64,
     /// Pool ceiling currently asked of the session.
@@ -96,6 +104,7 @@ impl LossWatch {
     pub fn with_pool(start: u32, cap: u32) -> Self {
         Self {
             last: None,
+            last_generation: None,
             warn_until: 0.0,
             max_buffers: start,
             start,
@@ -115,15 +124,29 @@ impl LossWatch {
         let mut grow = None;
         if let Some(reading) = reading {
             let cur = reading.lost();
+            // A fresh session: a counter went backwards, or
+            // the owner reports a new generation. The
+            // generation matters when the fresh session's
+            // counters happen to equal the dead one's --
+            // counters alone read that as "flat, nothing
+            // new" and the new session's loss (and its
+            // small starting pool) went unwarned and
+            // ungrown.
+            let fresh = self
+                .last
+                .is_some_and(|prev| cur.0 < prev.0 || cur.1 < prev.1)
+                || (reading.generation != 0
+                    && self
+                        .last_generation
+                        .is_some_and(|g| g != reading.generation));
             let climbing = match self.last {
                 // First reading: loss already on the books
                 // happened since the session started, which
                 // is recent enough to name once.
                 None => cur != (0, 0),
-                // A counter going backwards means a fresh
-                // session: its own loss counts, the old
+                // Fresh session: its own loss counts, the old
                 // session's warning and pool do not carry over.
-                Some(prev) if cur.0 < prev.0 || cur.1 < prev.1 => {
+                Some(_) if fresh => {
                     self.max_buffers = self.start;
                     cur != (0, 0)
                 }
@@ -159,14 +182,14 @@ impl LossWatch {
                     self.max_buffers = (self.max_buffers * 2).min(self.cap);
                     grow = Some(self.max_buffers);
                 }
-            } else if self
-                .last
-                .is_some_and(|prev| cur.0 < prev.0 || cur.1 < prev.1)
-            {
+            } else if fresh {
                 // Fresh session, clean so far: clear at once.
                 self.warn_until = now;
             }
             self.last = Some(cur);
+            if reading.generation != 0 {
+                self.last_generation = Some(reading.generation);
+            }
         }
         // A failed query neither clears nor extends: the
         // warning simply runs out on schedule.
@@ -230,6 +253,7 @@ mod tests {
             allocated: 0,
             free: 0,
             ceiling: 0,
+            generation: 0,
         })
     }
 
@@ -299,6 +323,7 @@ mod tests {
                 allocated,
                 free,
                 ceiling: 0,
+                generation: 0,
             })
         };
         let mut w = LossWatch::default();
@@ -322,6 +347,7 @@ mod tests {
             allocated: 64,
             free: 0,
             ceiling: 0,
+            generation: 0,
         });
         assert_eq!(w2.observe(0.0, both), (true, Some(128)));
     }
@@ -337,6 +363,7 @@ mod tests {
                 allocated,
                 free,
                 ceiling,
+                generation: 0,
             })
         };
         let mut w = LossWatch::default();
@@ -356,6 +383,7 @@ mod tests {
             allocated: 512,
             free: 0,
             ceiling: 512,
+            generation: 0,
         });
         assert_eq!(w2.observe(0.0, lost), (true, None));
     }
@@ -373,6 +401,7 @@ mod tests {
                 allocated,
                 free,
                 ceiling,
+                generation: 0,
             })
         };
         let mut w = LossWatch::default();
@@ -463,5 +492,34 @@ mod tests {
         assert_eq!(consumer_step(false, 1223), ConsumerStep::Restart);
         assert_eq!(consumer_step(false, 5), ConsumerStep::Restart);
         assert_eq!(consumer_step(false, u32::MAX), ConsumerStep::Restart);
+    }
+    #[test]
+    fn a_fresh_session_with_equal_counters_still_warns_and_grows() {
+        let gen = |events_lost, generation| {
+            Some(Reading {
+                events_lost,
+                buffers_lost: 0,
+                allocated: 0,
+                free: 0,
+                ceiling: 0,
+                generation,
+            })
+        };
+        let mut w = LossWatch::default();
+        // Session 1 loses 5, warning runs out, pool grew.
+        assert_eq!(w.observe(0.0, gen(5, 1)), (true, Some(128)));
+        assert_eq!(w.observe(100.0, gen(5, 1)), (false, None));
+        // Session 2 starts and has already lost exactly 5:
+        // counters alone read "flat", the generation says
+        // fresh -- warn again and grow from the start pool.
+        assert_eq!(w.observe(110.0, gen(5, 2)), (true, Some(128)));
+        assert_eq!(w.observe(115.0, gen(5, 2)), (true, None));
+        // Session 3 fresh and clean at the same counters the
+        // old session died with (0 after a clean run would
+        // be ambiguous too): clears at once, pool reset.
+        assert_eq!(w.observe(120.0, gen(0, 3)), (false, None));
+        assert_eq!(w.observe(125.0, gen(1, 3)), (true, Some(128)));
+        // Generation 0 (not reported) never fakes a restart.
+        assert_eq!(w.observe(200.0, gen(1, 0)), (false, None));
     }
 }

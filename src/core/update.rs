@@ -15,10 +15,11 @@ use std::cmp::Ordering;
 
 use super::layout::Rect;
 
-pub const RELEASES_API: &str = "https://api.github.com/repos/iK4w4/Airo/releases/latest";
-/// The list form, used only by a prerelease copy: `latest`
-/// never names a prerelease, so a prerelease copy asking only
-/// there could never be offered the next prerelease.
+/// The list form, used by every copy: `latest` names only the
+/// most recently published stable release, so a later hotfix
+/// on an older line would hide a higher release published
+/// before it, and it never names a prerelease at all. The
+/// list is judged by version here instead.
 pub const RELEASES_LIST_API: &str = "https://api.github.com/repos/iK4w4/Airo/releases?per_page=30";
 pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/Airo/releases";
 /// Argument the freshly installed copy is spawned with. It is
@@ -116,9 +117,19 @@ pub fn canonical_version(version: &str) -> Option<String> {
     if let Some(ids) = pre {
         let ids: Vec<String> = ids
             .iter()
-            .map(|id| match id.parse::<u64>() {
-                Ok(n) => n.to_string(),
-                Err(_) => id.clone(),
+            .map(|id| {
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                    // Strip leading zeros textually: a numeric
+                    // identifier past u64 range is still numeric.
+                    let stripped = id.trim_start_matches('0');
+                    if stripped.is_empty() {
+                        "0".to_string()
+                    } else {
+                        stripped.to_string()
+                    }
+                } else {
+                    id.clone()
+                }
             })
             .collect();
         out.push('-');
@@ -460,12 +471,22 @@ pub fn version_cmp(a: &str, b: &str) -> Option<Ordering> {
 /// numbers and sort before text ones; a shorter list that is a
 /// prefix of the longer sorts first.
 fn cmp_prerelease(a: &[String], b: &[String]) -> Ordering {
+    // Numeric means all digits, however long: parsing to u64
+    // would demote a huge numeric identifier to text, where it
+    // sorts after smaller numbers and lexicographically.
+    // Compare stripped of leading zeros, by length, then
+    // lexicographically — exact at any length.
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     for (x, y) in a.iter().zip(b) {
-        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => x.cmp(y),
+        let ord = match (numeric(x), numeric(y)) {
+            (true, true) => {
+                let xs = x.trim_start_matches('0');
+                let ys = y.trim_start_matches('0');
+                xs.len().cmp(&ys.len()).then_with(|| xs.cmp(ys))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
         };
         if ord != Ordering::Equal {
             return ord;
@@ -920,7 +941,10 @@ fn release_from_json(v: &Json) -> Result<Release, String> {
                 exe_assets += 1;
             }
         }
-        for a in list.iter().take(64) {
+        // Every asset is scanned: the Airo.exe past the 64th
+        // asset is still the installable one. The response
+        // body cap bounds how many there can be.
+        for a in list.iter() {
             let (Some(name), Some(url)) = (
                 a.get("name").and_then(Json::as_str),
                 a.get("browser_download_url").and_then(Json::as_str),
@@ -973,17 +997,23 @@ fn release_from_json(v: &Json) -> Result<Release, String> {
     })
 }
 
+#[cfg(test)]
 pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let v = JsonParser::parse(text).ok_or("release data unreadable")?;
     release_from_json(&v)
 }
 
-/// The list form (prerelease copies): the highest version that
-/// may be offered over `current` and is neither dismissed nor
+/// The list form (every copy): the highest version that may
+/// be offered over `current` and is neither dismissed nor
 /// rolled back, or the highest non-draft release when none
 /// may, so a manual check still answers honestly. A dismissed
 /// or blocked highest release must not hide an older
-/// installable one below it.
+/// installable one below it, and a stable copy's list is
+/// judged on stable releases alone — prereleases are filtered
+/// out entirely, so neither the offer nor the manual answer
+/// names one. Publish order never decides: the highest
+/// version wins, so a hotfix published after a higher release
+/// cannot hide it.
 pub fn parse_release_list_json(
     text: &str,
     current: &str,
@@ -1012,6 +1042,9 @@ pub fn parse_release_list_json(
             }
         };
         if release.draft {
+            continue;
+        }
+        if !is_prerelease_version(current) && release_is_prerelease(&release) {
             continue;
         }
         let newer_than = |best: &Option<Release>| {
@@ -1963,6 +1996,12 @@ pub enum RecoveryAction {
     /// is not blocked — the swap was interrupted, the new
     /// copy never proved anything either way.
     RestoreOld,
+    /// Exe missing after the swap had landed and a rollback
+    /// had already moved the failed exe aside (the `.failed`
+    /// copy is the evidence): put the previous exe back and
+    /// block the failed version, exactly as the rollback
+    /// that was interrupted would have recorded.
+    RestoreOldBlocked,
     /// Exe present and matching the staged hash while the
     /// journal still says swapping: the swap landed before
     /// the crash; mark it landed.
@@ -1978,11 +2017,29 @@ pub fn recovery_action(
     exe_matches_staged: bool,
     staged_verified: bool,
     old_marked_ours: bool,
+    failed_exists: bool,
 ) -> RecoveryAction {
     let Some(journal) = journal else {
         return RecoveryAction::None;
     };
-    if !journal.pending || journal.swap != swap_phase::SWAPPING {
+    if !journal.pending {
+        return RecoveryAction::None;
+    }
+    // Rollback crash window: the journal still says landed,
+    // the failed exe was already renamed aside and the
+    // previous exe not yet renamed back, so no exe sits at
+    // the exe path and nothing would ever launch to finish
+    // the rollback. The `.failed` copy is required evidence:
+    // a landed journal with the exe simply missing (deleted,
+    // renamed away by hand) is not ours to undo.
+    if journal.swap == swap_phase::LANDED {
+        return if !exe_exists && failed_exists && old_marked_ours {
+            RecoveryAction::RestoreOldBlocked
+        } else {
+            RecoveryAction::None
+        };
+    }
+    if journal.swap != swap_phase::SWAPPING {
         return RecoveryAction::None;
     }
     if exe_exists {
@@ -1999,6 +2056,78 @@ pub fn recovery_action(
     } else {
         RecoveryAction::Stranded
     }
+}
+
+/// Blocked version salvaged from a journal too corrupt to
+/// parse whole: the one line that must survive quarantine,
+/// or a rolled-back version is offered again. Only an exact
+/// `blocked <version>` line with a parseable version counts;
+/// anything else salvages nothing.
+pub fn salvage_blocked_version(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let value = line.trim_end_matches('\r').strip_prefix("blocked ")?;
+        if value != "-" && !value.contains(' ') && parse_version(value).is_some() {
+            Some(value.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Blocked version salvaged from a corrupt attempt marker:
+/// its `version` line, only when a `blocked 1` line is also
+/// present. A marker that never blocked salvages nothing.
+pub fn salvage_attempt_blocked(text: &str) -> Option<String> {
+    let mut version = None;
+    let mut blocked = false;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(value) = line.strip_prefix("version ") {
+            if !value.contains(' ') && parse_version(value).is_some() {
+                version = Some(value.to_string());
+            }
+        } else if line == "blocked 1" {
+            blocked = true;
+        }
+    }
+    if blocked {
+        version
+    } else {
+        None
+    }
+}
+
+/// Seconds a lock may sit untouched before it counts as a
+/// crashed holder's. A live holder's heartbeat refreshes
+/// well inside this.
+pub const UPDATE_LOCK_STALE_SECS: u64 = 180;
+
+/// Is the update lock a crashed holder's, safe to break?
+/// Plain age past the stale window is. A modification time
+/// in the future never ages, so it used to strand every
+/// update after a clock step back: it counts as stale only
+/// when it is plainly future AND the token's own timestamp
+/// (pid-unix-counter) is plainly past, which a live holder
+/// that just heartbeated cannot show. A future stamp with a
+/// future or unreadable token is left alone — a live holder
+/// after a clock step looks exactly like that until its next
+/// heartbeat rewrites the stamp.
+pub fn update_lock_stale(now_secs: u64, mtime_secs: Option<u64>, token: &str) -> bool {
+    let Some(mtime) = mtime_secs else {
+        return false;
+    };
+    if mtime <= now_secs {
+        return now_secs - mtime > UPDATE_LOCK_STALE_SECS;
+    }
+    if mtime - now_secs <= UPDATE_LOCK_STALE_SECS {
+        return false;
+    }
+    let token_time = token
+        .trim()
+        .split('-')
+        .nth(1)
+        .and_then(|t| t.parse::<u64>().ok());
+    token_time.is_some_and(|t| t.saturating_add(UPDATE_LOCK_STALE_SECS) < now_secs)
 }
 
 // --- Attempt marker ---
@@ -2247,14 +2376,14 @@ pub fn parse_waiting_offer(text: &str) -> Option<WaitingOffer> {
     let asset = if asset_name.is_empty() && asset_url.is_empty() && asset_size == 0 {
         None
     } else {
-        // A saved asset faces the same rules as a parsed one:
-        // the exe name, an allowlisted URL, a plausible size
-        // and a real digest shape, or the whole offer is junk.
-        if !asset_name.eq_ignore_ascii_case("Airo.exe")
-            || !update_url_allowed(&asset_url)
-            || asset_size < MIN_EXE_BYTES as u64
-            || asset_size > MAX_EXE_BYTES as u64
-        {
+        // A saved asset faces the same rules as a freshly
+        // parsed one: the exe name, an allowlisted URL and a
+        // real digest shape, or the whole offer is junk. Size
+        // is deliberately not judged here, exactly as the
+        // fresh parse does not judge it: an implausible size
+        // still banners, and checksum_preflight refuses it at
+        // Install time with the reason named.
+        if !asset_name.eq_ignore_ascii_case("Airo.exe") || !update_url_allowed(&asset_url) {
             return None;
         }
         let sha256 = if asset_sha_raw == "-" {
@@ -2760,6 +2889,29 @@ mod tests {
             version_cmp("0.5.0-rc.1", "0.5.0-rc.1"),
             Some(Ordering::Equal)
         );
+        // Numeric identifiers past u64 range still compare as
+        // numbers (by stripped length, then lexicographically),
+        // never as text: 23 nines is below 1 followed by 23
+        // zeros, and any number sorts before a text identifier.
+        assert_eq!(
+            version_cmp(
+                "0.5.0-beta.99999999999999999999999",
+                "0.5.0-beta.100000000000000000000000"
+            ),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            version_cmp("0.5.0-beta.99999999999999999999999", "0.5.0-beta.alpha"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            version_cmp("0.5.0-beta.00000000000000000000001", "0.5.0-beta.1"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            canonical_version("0.5.0-beta.00000000000000000000001").as_deref(),
+            Some("0.5.0-beta.1")
+        );
     }
 
     #[test]
@@ -2969,6 +3121,41 @@ mod tests {
         let r = parse_release_list_json(&list, "0.5.0-beta.1", "0.5.0-beta.10", "0.5.0-beta.2")
             .unwrap();
         assert_eq!(r.version, "0.5.0-beta.10");
+        // A stable copy judges the list by version, not publish
+        // order: a hotfix published after a higher release does
+        // not hide it, and prereleases are filtered out of both
+        // the offer and the manual answer.
+        let list = format!(
+            "[{},{},{}]",
+            item("0.4.1", false, false),
+            item("0.5.0", false, false),
+            item("0.6.0-beta.1", true, false)
+        );
+        let r = parse_release_list_json(&list, "0.4.0", "", "").unwrap();
+        assert_eq!(r.version, "0.5.0");
+        let list = format!(
+            "[{},{}]",
+            item("0.6.0-beta.1", true, false),
+            item("0.4.0", false, false)
+        );
+        let r = parse_release_list_json(&list, "0.4.0", "", "").unwrap();
+        assert_eq!(r.version, "0.4.0", "prerelease never answers a stable copy");
+    }
+
+    #[test]
+    fn exe_asset_past_64_assets_is_found() {
+        let mut assets = String::new();
+        for i in 0..70 {
+            assets.push_str(&format!(
+                "{{\"name\":\"extra-{i}.zip\",\"browser_download_url\":\"https://github.com/iK4w4/Airo/releases/download/0.4.1/extra-{i}.zip\",\"size\":10}},"
+            ));
+        }
+        assets.push_str(&format!(
+            "{{\"name\":\"Airo.exe\",\"browser_download_url\":\"https://github.com/iK4w4/Airo/releases/download/0.4.1/Airo.exe\",\"size\":1900000,\"digest\":\"sha256:{HEX64}\"}}"
+        ));
+        let json = format!("{{\"tag_name\":\"0.4.1\",\"assets\":[{assets}]}}");
+        let r = parse_release_json(&json).unwrap();
+        assert_eq!(r.asset.unwrap().sha256.as_deref(), Some(HEX64));
     }
 
     #[test]
@@ -3409,39 +3596,150 @@ mod tests {
         j.swap = swap_phase::SWAPPING;
         // Exe missing, staged verified: install it.
         assert_eq!(
-            recovery_action(Some(&j), false, false, true, true),
+            recovery_action(Some(&j), false, false, true, true, false),
             RecoveryAction::InstallStaged
         );
         // Exe missing, staged bad, old ours: restore old.
         assert_eq!(
-            recovery_action(Some(&j), false, false, false, true),
+            recovery_action(Some(&j), false, false, false, true, false),
             RecoveryAction::RestoreOld
         );
         // Exe missing, nothing verified: stranded, touch nothing.
         assert_eq!(
-            recovery_action(Some(&j), false, false, false, false),
+            recovery_action(Some(&j), false, false, false, false, false),
             RecoveryAction::Stranded
         );
         // Exe present matching staged hash: landed.
         assert_eq!(
-            recovery_action(Some(&j), true, true, false, true),
+            recovery_action(Some(&j), true, true, false, true, false),
             RecoveryAction::MarkLanded
         );
         // Exe present, not the staged one: leave it alone.
         assert_eq!(
-            recovery_action(Some(&j), true, false, true, true),
+            recovery_action(Some(&j), true, false, true, true, false),
             RecoveryAction::None
         );
         // Not swapping / not pending / no journal: nothing.
         j.swap = swap_phase::LANDED;
         assert_eq!(
-            recovery_action(Some(&j), false, false, true, true),
+            recovery_action(Some(&j), false, false, true, true, false),
             RecoveryAction::None
         );
         assert_eq!(
-            recovery_action(None, false, false, true, true),
+            recovery_action(None, false, false, true, true, false),
             RecoveryAction::None
         );
+    }
+
+    #[test]
+    fn recovery_rollback_crash_window_exact() {
+        // Landed, pending, exe gone, failed copy aside, old
+        // marked ours: finish the interrupted rollback and
+        // block the failed version.
+        let mut j = Journal::new(r"C:\Apps\Airo.exe".into(), "0.4.0".into(), "0.4.1".into());
+        j.swap = swap_phase::LANDED;
+        j.attempts = MAX_UPDATE_ATTEMPTS;
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, true),
+            RecoveryAction::RestoreOldBlocked
+        );
+        // No failed copy: the exe was deleted or renamed by
+        // hand, not rolled back. Leave the folder alone.
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, false),
+            RecoveryAction::None
+        );
+        // Exe present: the launch gate owns rollback.
+        assert_eq!(
+            recovery_action(Some(&j), true, false, false, true, true),
+            RecoveryAction::None
+        );
+        // Old copy unproven: never swap a stranger in.
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, false, true),
+            RecoveryAction::None
+        );
+        // Not pending: nothing to finish.
+        j.pending = false;
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, true),
+            RecoveryAction::None
+        );
+        // Prepared never moved the exe; missing is not ours.
+        j.pending = true;
+        j.swap = swap_phase::PREPARED;
+        assert_eq!(
+            recovery_action(Some(&j), false, false, false, true, true),
+            RecoveryAction::None
+        );
+    }
+
+    #[test]
+    fn salvage_blocked_exact() {
+        // A torn journal still gives up its blocked line.
+        assert_eq!(
+            salvage_blocked_version("airo update journal\nexe zz\nblocked 0.4.1\nswap 9\n")
+                .as_deref(),
+            Some("0.4.1")
+        );
+        assert_eq!(salvage_blocked_version("blocked -\n"), None);
+        assert_eq!(salvage_blocked_version("blocked banana\n"), None);
+        assert_eq!(salvage_blocked_version("blocked 0.4.1 extra\n"), None);
+        assert_eq!(salvage_blocked_version("nothing here\n"), None);
+        // Attempt marker: version only with blocked 1.
+        assert_eq!(
+            salvage_attempt_blocked("airo update attempts\nversion 0.4.1\nattempts 0\nblocked 1\n")
+                .as_deref(),
+            Some("0.4.1")
+        );
+        assert_eq!(
+            salvage_attempt_blocked("version 0.4.1\nattempts 2\nblocked 0\n"),
+            None
+        );
+        assert_eq!(salvage_attempt_blocked("blocked 1\n"), None);
+    }
+
+    #[test]
+    fn update_lock_stale_exact() {
+        let now = 1_000_000;
+        // Plain age.
+        assert!(!update_lock_stale(now, Some(now), "1-999999-0"));
+        assert!(!update_lock_stale(
+            now,
+            Some(now - UPDATE_LOCK_STALE_SECS),
+            "1-1-0"
+        ));
+        assert!(update_lock_stale(
+            now,
+            Some(now - UPDATE_LOCK_STALE_SECS - 1),
+            "junk"
+        ));
+        assert!(!update_lock_stale(now, None, "1-1-0"));
+        // Future mtime, plainly: stale only when the token's
+        // own time is plainly past.
+        assert!(update_lock_stale(
+            now,
+            Some(now + 86_400),
+            &format!("123-{}-0", now - 86_400)
+        ));
+        assert!(!update_lock_stale(
+            now,
+            Some(now + 86_400),
+            &format!("123-{now}-0")
+        ));
+        assert!(!update_lock_stale(
+            now,
+            Some(now + 86_400),
+            &format!("123-{}-0", now + 86_400)
+        ));
+        assert!(!update_lock_stale(now, Some(now + 86_400), "junk"));
+        // Slightly future (clock stepped back under a live
+        // holder): never stale.
+        assert!(!update_lock_stale(
+            now,
+            Some(now + 60),
+            &format!("123-{}-0", now - 86_400)
+        ));
     }
 
     #[test]
@@ -3687,8 +3985,19 @@ mod tests {
         let mut bad = offer.clone();
         bad.release.asset.as_mut().unwrap().url = "https://evil.example/Airo.exe".into();
         assert_eq!(parse_waiting_offer(&serialize_waiting_offer(&bad)), None);
-        let mut bad = offer;
+        let mut bad = offer.clone();
         bad.release.asset.as_mut().unwrap().name = "Other.exe".into();
         assert_eq!(parse_waiting_offer(&serialize_waiting_offer(&bad)), None);
+        // Implausible sizes survive the saved-offer parse,
+        // exactly as they survive a fresh parse: preflight
+        // refuses them at Install time, the banner is not lost.
+        for size in [0, 1, MIN_EXE_BYTES as u64 - 1, MAX_EXE_BYTES as u64 + 1] {
+            let mut sized = offer.clone();
+            sized.release.asset.as_mut().unwrap().size = size;
+            let parsed = parse_waiting_offer(&serialize_waiting_offer(&sized))
+                .unwrap_or_else(|| panic!("size {size} offer dropped"));
+            assert_eq!(parsed.release.asset.as_ref().unwrap().size, size);
+            assert!(checksum_preflight(&parsed.release).is_err(), "size {size}");
+        }
     }
 }

@@ -54,6 +54,9 @@ pub fn bytes(total: u64) -> (String, &'static str) {
 /// Milliseconds with a stable width: one decimal below 10,
 /// whole numbers above.
 pub fn ms(v: f64) -> String {
+    // Same guard as rate(): NaN, infinity and negatives
+    // read as 0, never as text in a number slot.
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     if v < 9.95 {
         format!("{v:.1}")
     } else {
@@ -230,34 +233,57 @@ pub fn proto_matches(proto: &str, state: &str, needle: &str) -> bool {
 
 /// Does an Apps search needle (already lowercased) match this
 /// row's state line? The line reads "Blocked from the network",
-/// "Boosted", "Limited to …" or "Closed", but the search only
-/// ever compared name and path, so there was no way to list
-/// just the apps a rule holds. The state matches in the form
-/// shown and in the button's form ("block", "boost", "limit"),
-/// and a schedule-driven rule also answers to "schedule".
-/// Blocked wins over the mode, as it does on the row: a blocked
-/// app's line never claims its Boost or Limit.
+/// "Boosted", "Limited to \u{2026}", "Protected by Focus",
+/// "Focus share \u{2026}", "Boost paused \u{2026}",
+/// "Block saved \u{b7} not enforced yet" or "Closed", but the
+/// search only ever compared name and path, so there was no
+/// way to list just the apps a rule holds. The state matches
+/// in the form shown and in the button's form ("block",
+/// "boost", "limit"), and a schedule-driven rule also answers
+/// to "schedule". Precedence mirrors the row: blocked wins
+/// over the mode, a paused rule still answers to its mode,
+/// and Focus words only match where the line shows them
+/// (a free app), never behind a Boost/Limit line.
+#[allow(clippy::too_many_arguments)]
 pub fn app_state_matches(
     blocked: bool,
     mode: Mode,
     by_schedule: bool,
     running: bool,
+    protected: bool,
+    focus_share: bool,
+    paused: bool,
+    not_enforced: bool,
     needle: &str,
 ) -> bool {
-    let words: &[&str] = if blocked {
-        &["blocked", "block"]
+    let mut words: Vec<&str> = Vec::new();
+    if blocked {
+        words.extend(["blocked", "block"]);
+        if not_enforced {
+            words.extend(["not enforced yet", "enforced", "saved", "retrying"]);
+        }
     } else {
         match mode {
-            Mode::Boost => &["boosted", "boost"],
-            Mode::Limit => &["limited", "limit"],
-            Mode::Free if !running => &["closed"],
-            Mode::Free => &[],
+            Mode::Boost => words.extend(["boosted", "boost", "sent first"]),
+            Mode::Limit => words.extend(["limited", "limit"]),
+            Mode::Free => {
+                if protected {
+                    words.extend(["protected by focus", "protected", "focus"]);
+                } else if focus_share {
+                    words.extend(["focus share", "focus", "share"]);
+                } else if !running {
+                    words.push("closed");
+                }
+            }
         }
-    };
-    if words.iter().any(|w| contains_lower(w, needle)) {
-        return true;
+        if paused && mode != Mode::Free {
+            words.extend(["paused", "rate controls are off"]);
+        }
+        if by_schedule && mode != Mode::Free {
+            words.push("schedule");
+        }
     }
-    by_schedule && !blocked && mode != Mode::Free && contains_lower("schedule", needle)
+    words.iter().any(|w| contains_lower(w, needle))
 }
 
 /// Label for a Limit rate preset, in KB/s. The parenthetical
@@ -298,11 +324,11 @@ pub fn preset_label(kb: u32) -> String {
 pub const LATENCY_TILES: [(&str, &str); 5] = [
     (
         "IDLE",
-        "Your ping when the line is quiet: the best this connection normally does. The other numbers are compared with this one.",
+        "Your ping when the line is quiet: the best this connection normally does. The grade counts this too, so a high idle ping cannot grade A.",
     ),
     (
         "ADDED BY LOAD",
-        "How much slower than idle your ping is right now, because downloads and uploads are queueing up. This is the number the grade is based on.",
+        "How much slower than idle your ping is right now, because downloads and uploads are queueing up. The grade counts this and the idle ping itself.",
     ),
     (
         "JITTER",
@@ -409,29 +435,29 @@ pub const APP_HEADINGS: [(&str, &str); 5] = [
 ];
 
 /// The four Usage headings, label and plain-words meaning.
-/// DOWN and UP here are 30-day totals, not the speeds the same
+/// DOWN and UP here are 31-day totals, not the speeds the same
 /// words name on the Apps tab, and the percent beside a name
-/// is a share of the whole 30 days even while searching — none
+/// is a share of the whole 31 days even while searching — none
 /// of which a first-time user could guess, and these headings
 /// alone carried no explanation. Each now carries its meaning
 /// as a tooltip, worded from what the history records: bytes
-/// counted only while Airo runs, kept 30 days, biggest first.
+/// counted only while Airo runs, kept 31 days, biggest first.
 pub const USAGE_HEADINGS: [(&str, &str); 4] = [
     (
         "APP",
-        "The app that moved the data, biggest first. The percent beside the name is its share of everything recorded in the last 30 days, even while searching.",
+        "The app that moved the data, biggest first. The percent beside the name is its share of everything recorded in the last 31 days, even while searching.",
     ),
     (
         "DOWN",
-        "Everything this app downloaded in the last 30 days. This is a total, not a speed, and Airo only counts while it is running.",
+        "Everything this app downloaded in the last 31 days. This is a total, not a speed, and Airo only counts while it is running.",
     ),
     (
         "UP",
-        "Everything this app uploaded in the last 30 days. This is a total, not a speed, and Airo only counts while it is running.",
+        "Everything this app uploaded in the last 31 days. This is a total, not a speed, and Airo only counts while it is running.",
     ),
     (
         "TOTAL",
-        "Download plus upload for this app over the last 30 days. The list is ordered by this number, biggest first.",
+        "Download plus upload for this app over the last 31 days. The list is ordered by this number, biggest first.",
     ),
 ];
 
@@ -463,6 +489,17 @@ mod tests {
         assert_eq!(rate(1234.0), ("1.23".into(), "KB/s"));
         assert_eq!(rate(99_960.0), ("100".into(), "KB/s"));
         assert_eq!(rate(-5.0).0, "0.00");
+    }
+
+    #[test]
+    fn ms_guards_bad_values_like_rate() {
+        assert_eq!(ms(0.0), "0.0");
+        assert_eq!(ms(9.94), "9.9");
+        assert_eq!(ms(12.4), "12");
+        assert_eq!(ms(-5.0), "0.0");
+        assert_eq!(ms(f64::NAN), "0.0");
+        assert_eq!(ms(f64::INFINITY), "0.0");
+        assert_eq!(ms(f64::NEG_INFINITY), "0.0");
     }
 
     #[test]
@@ -692,7 +729,7 @@ mod tests {
         for (label, tip) in USAGE_HEADINGS {
             assert!(tip.len() > 40, "{label} tip too short to explain");
             assert!(tip.ends_with('.'), "{label} tip is not a sentence");
-            assert!(tip.contains("30 days"), "{label} tip hides the window");
+            assert!(tip.contains("31 days"), "{label} tip hides the window");
             let lower = tip.to_lowercase();
             for word in ["throughput", "bandwidth", "bytes/sec", "bps"] {
                 assert!(!lower.contains(word), "{label} tip uses {word}");
@@ -826,58 +863,92 @@ mod tests {
 
     #[test]
     fn an_apps_search_finds_the_state_on_the_row() {
+        // (blocked, mode, by_schedule, running, protected,
+        // focus_share, paused, not_enforced, needle)
+        let m = |blocked, mode, sched, running, prot, share, paused, unenforced, q| {
+            app_state_matches(
+                blocked, mode, sched, running, prot, share, paused, unenforced, q,
+            )
+        };
+        let plain = |blocked, mode, sched, running, q| {
+            m(blocked, mode, sched, running, false, false, false, false, q)
+        };
         // Shown form and button form both find each rule state.
         for q in ["blocked", "block"] {
-            assert!(app_state_matches(true, Mode::Free, false, true, q), "{q}");
+            assert!(plain(true, Mode::Free, false, true, q), "{q}");
         }
         for q in ["boosted", "boost"] {
-            assert!(app_state_matches(false, Mode::Boost, false, true, q), "{q}");
+            assert!(plain(false, Mode::Boost, false, true, q), "{q}");
         }
         for q in ["limited", "limit"] {
-            assert!(app_state_matches(false, Mode::Limit, false, true, q), "{q}");
+            assert!(plain(false, Mode::Limit, false, true, q), "{q}");
         }
-        assert!(app_state_matches(false, Mode::Free, false, false, "closed"));
+        assert!(plain(false, Mode::Free, false, false, "closed"));
         // A schedule-driven rule answers to "schedule"; a manual
         // one does not, and neither does a blocked app whose
         // line hides the mode entirely.
-        assert!(app_state_matches(
-            false,
-            Mode::Limit,
-            true,
-            true,
-            "schedule"
-        ));
-        assert!(!app_state_matches(
-            false,
-            Mode::Limit,
-            false,
-            true,
-            "schedule"
-        ));
-        assert!(!app_state_matches(
-            true,
-            Mode::Limit,
-            true,
-            true,
-            "schedule"
-        ));
-        assert!(!app_state_matches(true, Mode::Boost, false, true, "boost"));
-        // A free running app has no state to find, and another
-        // state's word is no match.
-        assert!(!app_state_matches(false, Mode::Free, false, true, "closed"));
-        assert!(!app_state_matches(
+        assert!(plain(false, Mode::Limit, true, true, "schedule"));
+        assert!(!plain(false, Mode::Limit, false, true, "schedule"));
+        assert!(!plain(true, Mode::Limit, true, true, "schedule"));
+        assert!(!plain(true, Mode::Boost, false, true, "boost"));
+        // Focus states: protected and share answer to the
+        // words on the row; a Boosted app's line hides Focus,
+        // so it does not answer to it.
+        for q in ["protected", "focus", "protected by focus"] {
+            assert!(
+                m(false, Mode::Free, false, true, true, false, false, false, q),
+                "{q}"
+            );
+        }
+        for q in ["focus", "focus share", "share"] {
+            assert!(
+                m(false, Mode::Free, false, true, false, true, false, false, q),
+                "{q}"
+            );
+        }
+        assert!(!m(
             false,
             Mode::Boost,
             false,
             true,
-            "limited"
+            true,
+            true,
+            false,
+            false,
+            "focus"
         ));
-        assert!(!app_state_matches(
-            false,
-            Mode::Free,
-            false,
-            false,
-            "blocked"
-        ));
+        assert!(!plain(false, Mode::Free, false, true, "focus"));
+        // Paused: the word on the row, and the mode it pauses.
+        for q in ["paused", "boost", "rate controls are off"] {
+            assert!(
+                m(
+                    false,
+                    Mode::Boost,
+                    false,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    q
+                ),
+                "{q}"
+            );
+        }
+        assert!(!plain(false, Mode::Boost, false, true, "paused"));
+        // Not enforced: only a blocked app whose filter is
+        // not live answers; a live block does not.
+        for q in ["not enforced", "enforced", "saved", "retrying", "blocked"] {
+            assert!(
+                m(true, Mode::Free, false, true, false, false, false, true, q),
+                "{q}"
+            );
+        }
+        assert!(!plain(true, Mode::Free, false, true, "enforced"));
+        // A free running app has no state to find, and another
+        // state's word is no match.
+        assert!(!plain(false, Mode::Free, false, true, "closed"));
+        assert!(!plain(false, Mode::Boost, false, true, "limited"));
+        assert!(!plain(false, Mode::Free, false, false, "blocked"));
     }
 }

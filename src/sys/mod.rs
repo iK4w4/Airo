@@ -67,6 +67,15 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// A path as Windows holds it, NUL-terminated: encode_wide
+/// keeps every code unit, where to_string_lossy rewrites
+/// unpaired surrogates (legal in a Windows folder name) to
+/// U+FFFD and the call then opens a different path, or none.
+pub fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 pub fn from_wide(z: &[u16]) -> String {
     let end = z.iter().position(|&c| c == 0).unwrap_or(z.len());
     String::from_utf16_lossy(&z[..end])
@@ -90,10 +99,15 @@ pub fn on_disk(path: &Path) -> OnDisk {
             {
                 OnDisk::Link
             } else if m.is_file() {
-                if hard_link_count(path) > 1 {
-                    OnDisk::Link
-                } else {
-                    OnDisk::PlainFile
+                // Only a proven single name is a plain file.
+                // A count that cannot be had is treated as a
+                // link: trusting the file anyway was exactly
+                // the write-through this check exists to stop,
+                // and every caller already handles Link by
+                // refusing or replacing the entry itself.
+                match hard_link_count(path) {
+                    Some(1) => OnDisk::PlainFile,
+                    _ => OnDisk::Link,
                 }
             } else if m.is_dir() {
                 OnDisk::PlainDir
@@ -104,19 +118,19 @@ pub fn on_disk(path: &Path) -> OnDisk {
     }
 }
 
-/// How many names the file at `path` has. The handle opens
-/// the entry itself (reparse point included, though on_disk
-/// only asks about plain files) with attribute access only,
-/// so asking never reads or writes the file. An answer that
-/// cannot be had reads as one name: the read or append that
-/// follows then fails on its own terms (permission, lock)
-/// instead of this check inventing a link.
-fn hard_link_count(path: &Path) -> u32 {
+/// How many names the file at `path` has, or None when the
+/// answer cannot be had (the open or the query failed).
+/// The handle opens the entry itself (reparse point
+/// included, though on_disk only asks about plain files)
+/// with attribute access only, so asking never reads or
+/// writes the file. None is not one name: on_disk treats
+/// an unproven count as a link, fail-closed.
+fn hard_link_count(path: &Path) -> Option<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
     unsafe {
         let h = CreateFileW(
-            wide(&path.to_string_lossy()).as_ptr(),
+            wide_os(path.as_os_str()).as_ptr(),
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
@@ -125,15 +139,53 @@ fn hard_link_count(path: &Path) -> u32 {
             std::ptr::null_mut(),
         );
         if h == INVALID_HANDLE_VALUE {
-            return 1;
+            return None;
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
         let ok = GetFileInformationByHandle(h, &mut info);
         CloseHandle(h);
         if ok == 0 {
-            1
+            None
         } else {
-            info.nNumberOfLinks
+            Some(info.nNumberOfLinks)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn wide_os_keeps_unpaired_surrogates_exactly() {
+        // A folder name Windows allows but UTF-8 cannot
+        // hold: lossy conversion rewrote the surrogate and
+        // the open then named a different path.
+        let name = OsString::from_wide(&[0x0061, 0xD800, 0x0062]);
+        assert_eq!(wide_os(&name), vec![0x0061, 0xD800, 0x0062, 0]);
+    }
+
+    #[test]
+    fn unproven_link_count_is_not_one_name() {
+        // The open fails for a path that is not there, and
+        // that failure must not read as a plain file.
+        let missing = std::env::temp_dir().join("airo-no-such-file-for-link-count");
+        let _ = fs::remove_file(&missing);
+        assert_eq!(hard_link_count(&missing), None);
+        // A real single-name file counts one and is plain;
+        // a second name makes it a link.
+        let base = std::env::temp_dir().join(format!("airo-link-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let one = base.join("one.txt");
+        fs::write(&one, b"x").unwrap();
+        assert_eq!(hard_link_count(&one), Some(1));
+        assert_eq!(on_disk(&one), OnDisk::PlainFile);
+        fs::hard_link(&one, base.join("two.txt")).unwrap();
+        assert_eq!(hard_link_count(&one), Some(2));
+        assert_eq!(on_disk(&one), OnDisk::Link);
+        let _ = fs::remove_dir_all(&base);
     }
 }

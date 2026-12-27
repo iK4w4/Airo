@@ -199,29 +199,115 @@ pub struct Adapter {
     pub up: bool,
 }
 
+/// Short tunnel words match only as a word of their own:
+/// "tun" inside a longer word is a vendor name, not a
+/// tunnel, and misreading a physical adapter as tunnel
+/// traffic double-counts everything behind it.
+fn contains_word(d: &str, word: &str) -> bool {
+    d.match_indices(word).any(|(i, _)| {
+        let before_ok = d[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        // A trailing digit is the interface number (tun0,
+        // wg0); a trailing letter is a longer word.
+        let after_ok = d[i + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        before_ok && after_ok
+    })
+}
+
 fn virtual_adapter(desc: &str) -> bool {
     let d = desc.to_lowercase();
-    [
+    // PPPoE rides a WAN miniport but it IS the wire: its
+    // address is the public one and nothing rides under it.
+    if d.contains("pppoe") {
+        return false;
+    }
+    // Long, specific names are safe as substrings.
+    let named = [
         "virtual",
         "hyper-v",
-        "tap",
         "vpn",
         "loopback",
         "vmware",
         "virtualbox",
         "wan miniport",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "openvpn",
+        "nordlynx",
+        "zerotier",
+        "hamachi",
+        "tunnel",
+        "teredo",
+        "isatap",
+        "6to4",
+        "anyconnect",
+        "globalprotect",
+        "forticlient",
+        "sonicwall",
+        "citrix",
+        "pulse secure",
+        "cloudflare",
+        "pseudo-interface",
+        "docker",
+        "wsl",
     ]
     .iter()
-    .any(|k| d.contains(k))
+    .any(|k| d.contains(k));
+    named
+        || ["tun", "tap", "wg", "warp"]
+            .iter()
+            .any(|k| contains_word(&d, k))
+}
+
+/// Interface types that carry real wire traffic. Ethernet
+/// and Wi-Fi were the whole list, so a WWAN/cellular modem,
+/// a PPP dial-up or tether, USB tethering, DSL/cable and
+/// powerline adapters all read as tunnels: their bytes were
+/// counted as riding under some other adapter and the rows
+/// stopped summing to the header. Tunnel (131), loopback
+/// (24) and proprietary-virtual (53) types stay out however
+/// they are named; the name check then removes the virtual
+/// adapters that report a physical type (TAP, Wintun and
+/// friends all claim Ethernet).
+fn physical_type(if_type: u32) -> bool {
+    matches!(
+        if_type,
+        IF_TYPE_ETHERNET_CSMACD
+            | IF_TYPE_ETHERNET_3MBIT
+            | IF_TYPE_FASTETHER
+            | IF_TYPE_FASTETHER_FX
+            | IF_TYPE_GIGABITETHERNET
+            | IF_TYPE_IEEE8023AD_LAG
+            | IF_TYPE_IEEE80211
+            | IF_TYPE_WWANPP
+            | IF_TYPE_WWANPP2
+            | IF_TYPE_PPP
+            | IF_TYPE_PPPMULTILINKBUNDLE
+            | IF_TYPE_USB
+            | IF_TYPE_ADSL
+            | IF_TYPE_VDSL
+            | IF_TYPE_DOCSCABLE_MACLAYER
+            | IF_TYPE_DIGITALPOWERLINE
+            | IF_TYPE_MODEM
+            | IF_TYPE_ISDN
+    )
+}
+
+fn physical_adapter(a: &Adapter) -> bool {
+    physical_type(a.if_type) && !virtual_adapter(&a.name)
 }
 
 /// Physical-adapter address sets for the traffic classifier.
 pub fn ip_class(adapters: &[Adapter]) -> IpClass {
     let mut c = IpClass::default();
     for a in adapters {
-        let wire = a.up
-            && (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211)
-            && !virtual_adapter(&a.name);
+        let wire = a.up && physical_adapter(a);
         if wire {
             c.v4_wire.extend(a.v4.iter().copied());
             // Dual-stack sockets report v4 rides as mapped v6
@@ -358,10 +444,7 @@ unsafe fn wcslen(p: *const u16) -> usize {
 /// virtual tunnel, in which case the physical Ethernet/Wi-Fi
 /// adapter underneath is the real target.
 pub fn default_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
-    let physical = |a: &Adapter| {
-        (a.if_type == IF_TYPE_ETHERNET_CSMACD || a.if_type == IF_TYPE_IEEE80211)
-            && !virtual_adapter(&a.name)
-    };
+    let physical = physical_adapter;
     let dest = u32::from_le_bytes([8, 8, 8, 8]);
     let mut idx = 0u32;
     let rc = unsafe { GetBestInterface(dest, &mut idx) };
@@ -396,12 +479,18 @@ pub fn ip_str(v6: bool, bytes: &[u8; 16]) -> String {
 /// End the open IPv4 TCP connections of every process whose image
 /// path is `path` (lowercase). The firewall's block applies to new
 /// connections only; without this an app kept talking over the
-/// connections it already had. Returns how many were reset.
+/// connections it already had. Returns how many were reset, or a
+/// negative count when the reset could not be carried out: -1
+/// when the connection table itself would not read, -(rows
+/// refused) when Windows refused some resets. Failure used to
+/// return the same 0 as "nothing was open", so a blocked app
+/// kept its live connections and nothing anywhere said so.
 /// (Windows offers no such call for IPv6; those end on their own
 /// once the firewall stops their traffic from being re-authorized.)
-pub fn reset_tcp_of(path: &str) -> usize {
+pub fn reset_tcp_of(path: &str) -> i64 {
     let mut size = 0u32;
-    let mut reset = 0;
+    let mut reset = 0i64;
+    let mut refused = 0i64;
     unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -432,7 +521,7 @@ pub fn reset_tcp_of(path: &str) -> usize {
             buf.resize(cap as usize + 4096);
         }
         if rc != ERROR_SUCCESS {
-            return 0;
+            return -1;
         }
         let n = (*(buf.as_ptr() as *const u32) as usize).min(65_536);
         let rows = buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID;
@@ -458,10 +547,16 @@ pub fn reset_tcp_of(path: &str) -> usize {
             };
             if SetTcpEntry(&row) == 0 {
                 reset += 1;
+            } else {
+                refused += 1;
             }
         }
     }
-    reset
+    if refused > 0 {
+        -refused
+    } else {
+        reset
+    }
 }
 
 #[cfg(test)]
@@ -506,5 +601,99 @@ mod tests {
                 .len(),
             0
         );
+    }
+    fn adapter(if_type: u32, name: &str) -> Adapter {
+        Adapter {
+            if_index: 1,
+            if_type,
+            guid: String::new(),
+            name: name.into(),
+            v4: vec![0x0101_a8c0],
+            v6: Vec::new(),
+            up: true,
+        }
+    }
+
+    #[test]
+    fn wire_and_tunnel_classification_exactly() {
+        // Physical types beyond Ethernet/Wi-Fi are wire.
+        for (t, name) in [
+            (
+                IF_TYPE_ETHERNET_CSMACD,
+                "Realtek PCIe GbE Family Controller",
+            ),
+            (IF_TYPE_IEEE80211, "Intel(R) Wi-Fi 6E AX210 160MHz"),
+            (IF_TYPE_WWANPP, "Quectel Wireless Ethernet Adapter"),
+            (IF_TYPE_WWANPP2, "Fibocom L850-GL"),
+            (IF_TYPE_PPP, "Bluetooth Device (Personal Area Network)"),
+            (IF_TYPE_USB, "Remote NDIS based Internet Sharing Device"),
+            (IF_TYPE_ADSL, "ADSL Adapter"),
+            (IF_TYPE_DOCSCABLE_MACLAYER, "DOCSIS Cable Modem"),
+            (IF_TYPE_DIGITALPOWERLINE, "HomePlug AV Adapter"),
+            (IF_TYPE_IEEE8023AD_LAG, "Team Adapter"),
+        ] {
+            assert!(physical_adapter(&adapter(t, name)), "{t} {name}");
+        }
+        // PPPoE on a WAN miniport is the wire itself.
+        assert!(physical_adapter(&adapter(
+            IF_TYPE_PPP,
+            "WAN Miniport (PPPOE)"
+        )));
+        // Tunnels claiming Ethernet are removed by name.
+        for name in [
+            "Wintun Userspace Tunnel",
+            "WireGuard Tunnel",
+            "Tailscale Tunnel",
+            "TAP-Windows Adapter V9",
+            "OpenVPN Data Channel Offload",
+            "NordLynx Tunnel",
+            "ZeroTier One Virtual Port",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "WAN Miniport (IKEv2)",
+            "WAN Miniport (L2TP)",
+            "Microsoft Teredo Tunneling Adapter",
+            "Cloudflare WARP",
+            "tun0",
+            "wg0",
+            "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter",
+        ] {
+            assert!(
+                !physical_adapter(&adapter(IF_TYPE_ETHERNET_CSMACD, name)),
+                "{name}"
+            );
+        }
+        // Tunnel/loopback/virtual TYPES are never wire,
+        // however innocent the name.
+        for t in [
+            IF_TYPE_TUNNEL,
+            IF_TYPE_SOFTWARE_LOOPBACK,
+            IF_TYPE_PROP_VIRTUAL,
+        ] {
+            assert!(!physical_adapter(&adapter(t, "Ethernet Adapter")), "{t}");
+        }
+        // Short words inside vendor names are not tunnels.
+        for name in [
+            "Tundra Semiconductor Ethernet",
+            "TapeDrive Networks Adapter",
+            "Wavlink USB Ethernet",
+        ] {
+            assert!(
+                physical_adapter(&adapter(IF_TYPE_ETHERNET_CSMACD, name)),
+                "{name}"
+            );
+        }
+        // ip_class follows the same verdict: a WWAN address
+        // is wire, a Wintun address is not (same address on
+        // both rows, counted once, from the WWAN row).
+        let mut tunnel = adapter(IF_TYPE_ETHERNET_CSMACD, "Wintun Userspace Tunnel");
+        tunnel.v4 = vec![0x0202_a8c0];
+        let c = ip_class(&[
+            adapter(IF_TYPE_WWANPP, "Quectel Wireless Ethernet Adapter"),
+            tunnel,
+        ]);
+        assert_eq!(c.v4_wire.len(), 1);
+        assert!(c.v4_wire.contains(&0x0101_a8c0));
     }
 }

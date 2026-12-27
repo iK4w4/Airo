@@ -14,7 +14,7 @@
 //!   rest verbatim for the next save
 //! - text that is fully understood: use it, no backup
 
-use crate::core::settings::{parse_full, State};
+use crate::core::settings::{parse_full, parse_full_counted, State};
 use crate::model::TweakId;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +89,15 @@ pub fn recover(read: Read) -> Loaded {
             )
         }
     };
-    let (state, unknown) = parse_full(&text);
+    let (state, unknown, dropped) = parse_full_counted(&text);
+    if dropped > 0 {
+        // Lines past the kept cap would be erased by the next
+        // save; back the file up first like other corruption.
+        return Loaded::Corrupt(
+            state,
+            "airo.cfg held more unreadable lines than Airo can keep; a copy was kept as airo.cfg.bak",
+        );
+    }
     let has_content = text.lines().any(|l| !l.trim().is_empty());
     if !has_content {
         return Loaded::Ok(state);
@@ -293,7 +301,7 @@ pub const LOG_LIMIT: u64 = 1_000_000;
 
 /// Largest state file Airo will read into memory: airo.cfg,
 /// airo-usage.txt and the tweak restore points. Real ones are
-/// kilobytes (usage keeps 30 days; a rule line is a few hundred
+/// kilobytes (usage keeps 31 days; a rule line is a few hundred
 /// bytes), so 4 MB is thousands of rules of headroom. The files
 /// sit beside the exe where unelevated software can write them,
 /// and Airo reads them elevated at launch: without a cap, a
@@ -535,13 +543,147 @@ pub fn plan_record_ok(orig: Option<&[u8]>, dup: Option<&[u8]>) -> bool {
 /// Whether a recorded priority restore point is safe to
 /// heal: a real process (never Idle 0 or System 4) and a
 /// priority class Airo could have recorded — the classes a
-/// boosted app can have come from, never REALTIME, which
-/// Airo neither sets nor restores. A planted line naming
-/// REALTIME would otherwise raise a process to realtime at
-/// launch with Airo's rights.
+/// boosted app can have come from below the HIGH Airo sets,
+/// never HIGH itself and never REALTIME. Airo records the
+/// class before raising, and a process already at HIGH gets
+/// no record at all, so a line naming HIGH (or REALTIME)
+/// was not written by Airo: healing it would raise a process
+/// at launch with Airo's rights to a class Airo never took
+/// it from.
 pub fn prio_record_ok(pid: u32, class: u32) -> bool {
-    // IDLE, BELOW_NORMAL, NORMAL, ABOVE_NORMAL, HIGH.
-    pid > 4 && matches!(class, 0x40 | 0x4000 | 0x20 | 0x8000 | 0x80)
+    // IDLE, BELOW_NORMAL, NORMAL, ABOVE_NORMAL.
+    pid > 4 && matches!(class, 0x40 | 0x4000 | 0x20 | 0x8000)
+}
+
+/// Whether a priority record stays after a restore attempt:
+/// only a failed restore onto a process that is still there
+/// (same pid, same create time) keeps it, so the next sync
+/// or launch retries. A proven restore drops it, and so
+/// does a process that is gone or recycled — its record
+/// names nobody and must never land on the pid's new owner.
+pub fn prio_record_kept(set_ok: bool, process_present: bool) -> bool {
+    !set_ok && process_present
+}
+
+/// The friendly name Airo stamps on the High performance
+/// duplicate it creates, derived from the duplicate's own
+/// GUID so no other scheme carries it by accident. A
+/// duplicate used to inherit High performance's name, which
+/// the user's own copy of that plan carries too — a planted
+/// restore line naming the user's copy then passed the
+/// name check and heal deleted their plan. Deletion now
+/// requires this exact name; a duplicate with any other
+/// name (a legacy Airo duplicate included) is kept, never
+/// deleted.
+pub fn airo_plan_name(dup: &[u8]) -> Option<String> {
+    if dup.len() != 16 {
+        return None;
+    }
+    let tag: String = dup[..4].iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("Airo High performance ({tag})"))
+}
+
+/// Whether a scheme's friendly name proves it is the Airo
+/// duplicate `dup` claims to be: exact match, nothing less.
+pub fn plan_dup_name_ok(dup: &[u8], name: &str) -> bool {
+    airo_plan_name(dup).is_some_and(|want| want == name)
+}
+
+/// Whether a recorded adapter original's registry kind
+/// matches the type the driver declares for the property.
+/// The snapshot shape check alone allowed any small kind, so
+/// a planted line could write a DWORD where the driver
+/// declared an enum string (or a string where it declared a
+/// number) with Airo's rights. Where the declaration says
+/// nothing usable (empty or an unlisted type) there is no
+/// declared kind to tie to and the shape check stands
+/// alone; an absent original (restore deletes the value)
+/// matches every declaration.
+pub fn adapter_kind_ok(ptype: &str, orig: Option<(u32, usize)>) -> bool {
+    let Some((kind, len)) = orig else {
+        return true;
+    };
+    match ptype {
+        // Declared numeric: exactly a REG_DWORD.
+        "int" | "long" | "word" | "dword" => kind == 4 && len == 4,
+        // Declared enum: the option values are strings.
+        "enum" => kind == 1,
+        _ => true,
+    }
+}
+
+/// Whether unreadable restore-point lines past the kept cap
+/// block saving. They used to be logged and then erased by
+/// the next persist, which rewrote the file without them;
+/// a line this build cannot parse may be a future build's
+/// restore point, so while any were dropped the file is
+/// left exactly as found and no tweak applies on top of it.
+pub fn kept_overflow_blocks_save(dropped: usize) -> bool {
+    dropped > 0
+}
+
+/// Verify, rewrite, verify again — with the last rewrite
+/// verified too. The NIC apply loop rewrote on its second
+/// pass and then rolled back without checking whether that
+/// rewrite had landed, and the restore path never rewrote
+/// at all when the driver rewrote the originals at init.
+/// `check` proves the values, `rewrite` writes them again,
+/// `pause` lets the driver settle between a rewrite and
+/// the check that judges it. True only when a check passes.
+pub fn settle_verified(
+    mut check: impl FnMut() -> bool,
+    mut rewrite: impl FnMut(),
+    mut pause: impl FnMut(),
+) -> bool {
+    for attempt in 0..3 {
+        if check() {
+            return true;
+        }
+        if attempt < 2 {
+            rewrite();
+            pause();
+        }
+    }
+    false
+}
+
+/// The monotonic sequence stamped on a restore-point copy
+/// and the text under it. Two copies (exe folder, fallback)
+/// used to be ranked by mtime alone, so a stale exe-folder
+/// copy with a newer clock (touched, copied back, clock
+/// skew) beat the fallback copy that held the truth. Every
+/// save now stamps `seq N` with N past every copy seen;
+/// a file without the stamp is an old build's and ranks as
+/// sequence 0, so old files still heal and lose only to a
+/// stamped copy. Only the exact first line is the stamp —
+/// a `seq` line anywhere else is kept-line text.
+pub fn restore_seq(text: &str) -> (u64, &str) {
+    let (first, rest) = match text.split_once('\n') {
+        Some((f, r)) => (f, r),
+        None => (text, ""),
+    };
+    if let Some(n) = first.strip_prefix("seq ") {
+        if let Ok(seq) = n.parse::<u64>() {
+            return (seq, rest);
+        }
+    }
+    (0, text)
+}
+
+/// Whether the fallback restore-point copy is the newer
+/// one: higher sequence wins outright, equal sequences
+/// (two old files, or a stamp that could not advance) fall
+/// back to mtime, and a tie keeps the exe-folder copy.
+pub fn fallback_copy_newer(
+    here_seq: u64,
+    there_seq: u64,
+    here_mtime: Option<std::time::SystemTime>,
+    there_mtime: Option<std::time::SystemTime>,
+) -> bool {
+    if there_seq != here_seq {
+        return there_seq > here_seq;
+    }
+    matches!((here_mtime, there_mtime), (Some(h), Some(f)) if f > h)
 }
 
 /// Whether a path the OS reported for a known folder is a
@@ -1032,9 +1174,14 @@ mod tests {
 
     #[test]
     fn a_priority_restore_point_never_names_realtime() {
-        for class in [0x40, 0x4000, 0x20, 0x8000, 0x80] {
+        for class in [0x40, 0x4000, 0x20, 0x8000] {
             assert!(prio_record_ok(1234, class), "{class:#x}");
         }
+        // HIGH (0x80) is refused too: Airo records the class
+        // before raising and records nothing for a process
+        // already high, so a HIGH line is planted and healing
+        // it would raise a process Airo never lowered.
+        assert!(!prio_record_ok(1234, 0x80));
         // REALTIME (0x100) and every other value are refused.
         assert!(!prio_record_ok(1234, 0x100));
         assert!(!prio_record_ok(1234, 0));
@@ -1168,5 +1315,121 @@ mod tests {
         sd[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(descriptor_owner_and_label(&sd), None);
         assert_eq!(descriptor_owner_and_label(&[]), None);
+    }
+
+    #[test]
+    fn only_airos_own_duplicate_name_proves_the_duplicate() {
+        let dup = [0xabu8; 16];
+        let name = airo_plan_name(&dup).unwrap();
+        assert_eq!(name, "Airo High performance (abababab)");
+        assert!(plan_dup_name_ok(&dup, &name));
+        // The name a duplicate used to inherit — the same one
+        // the user's own High performance copy carries — and
+        // every near miss prove nothing and are never deleted.
+        assert!(!plan_dup_name_ok(&dup, "High performance"));
+        assert!(!plan_dup_name_ok(&dup, "Airo High performance"));
+        assert!(!plan_dup_name_ok(&dup, "Airo High performance (abababac)"));
+        assert!(!plan_dup_name_ok(&[0xacu8; 16], &name));
+        assert!(!plan_dup_name_ok(&dup, ""));
+        // Not a GUID, no name.
+        assert_eq!(airo_plan_name(&dup[..15]), None);
+        assert!(!plan_dup_name_ok(&dup[..15], &name));
+    }
+
+    #[test]
+    fn an_adapter_originals_kind_matches_the_declared_type() {
+        // Declared numeric takes exactly a DWORD original.
+        for ptype in ["int", "long", "word", "dword"] {
+            assert!(adapter_kind_ok(ptype, Some((4, 4))), "{ptype}");
+            assert!(!adapter_kind_ok(ptype, Some((1, 4))), "{ptype}");
+            assert!(!adapter_kind_ok(ptype, Some((11, 8))), "{ptype}");
+        }
+        // Declared enum takes a string original, not a number.
+        assert!(adapter_kind_ok("enum", Some((1, 4))));
+        assert!(!adapter_kind_ok("enum", Some((4, 4))));
+        assert!(!adapter_kind_ok("enum", Some((2, 4))));
+        // No usable declaration: the shape check stands alone.
+        assert!(adapter_kind_ok("", Some((4, 4))));
+        assert!(adapter_kind_ok("edit", Some((1, 4))));
+        // An absent original restores by deletion either way.
+        assert!(adapter_kind_ok("dword", None));
+        assert!(adapter_kind_ok("enum", None));
+    }
+
+    #[test]
+    fn kept_lines_past_the_cap_block_the_save_that_would_erase_them() {
+        assert!(!kept_overflow_blocks_save(0));
+        assert!(kept_overflow_blocks_save(1));
+        assert!(kept_overflow_blocks_save(usize::MAX));
+    }
+
+    #[test]
+    fn the_last_rewrite_is_verified_too() {
+        // Lands on the second rewrite: the check after it is
+        // the one that used to be skipped.
+        let rewrites = std::cell::Cell::new(0);
+        let mut pauses = 0;
+        let ok = settle_verified(
+            || rewrites.get() >= 2,
+            || rewrites.set(rewrites.get() + 1),
+            || pauses += 1,
+        );
+        assert!(ok);
+        assert_eq!(rewrites.get(), 2);
+        assert_eq!(pauses, 2);
+        // Already right: no rewrite at all.
+        let mut rewrites = 0;
+        assert!(settle_verified(|| true, || rewrites += 1, || {}));
+        assert_eq!(rewrites, 0);
+        // Never lands: two rewrites, three checks, then false.
+        let mut checks = 0;
+        let mut rewrites = 0;
+        let ok = settle_verified(
+            || {
+                checks += 1;
+                false
+            },
+            || rewrites += 1,
+            || {},
+        );
+        assert!(!ok);
+        assert_eq!(checks, 3);
+        assert_eq!(rewrites, 2);
+    }
+
+    #[test]
+    fn a_failed_priority_restore_keeps_its_record_only_while_the_process_lives() {
+        assert!(!prio_record_kept(true, true));
+        assert!(!prio_record_kept(true, false));
+        assert!(prio_record_kept(false, true));
+        assert!(!prio_record_kept(false, false));
+    }
+
+    #[test]
+    fn restore_point_freshness_is_a_sequence_not_a_clock() {
+        // Stamped copy: sequence out, text under it untouched.
+        assert_eq!(restore_seq("seq 7\nplan a b\n"), (7, "plan a b\n"));
+        assert_eq!(restore_seq("seq 7"), (7, ""));
+        // Old files and malformed stamps rank as sequence 0
+        // and lose nothing.
+        assert_eq!(restore_seq("plan a b\n"), (0, "plan a b\n"));
+        assert_eq!(restore_seq("seq x\nplan a b\n"), (0, "seq x\nplan a b\n"));
+        assert_eq!(restore_seq("seq -1\n"), (0, "seq -1\n"));
+        assert_eq!(restore_seq(""), (0, ""));
+        // A seq line that is not first is not the stamp.
+        assert_eq!(restore_seq("plan a b\nseq 7\n"), (0, "plan a b\nseq 7\n"));
+
+        let t = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        // Higher sequence wins however the clocks lie.
+        assert!(fallback_copy_newer(3, 4, t(9_999), t(1)));
+        assert!(!fallback_copy_newer(4, 3, t(1), t(9_999)));
+        // Equal sequences (old files): mtime decides, ties
+        // and missing mtimes keep the exe-folder copy.
+        assert!(fallback_copy_newer(0, 0, t(1), t(2)));
+        assert!(!fallback_copy_newer(0, 0, t(2), t(1)));
+        assert!(!fallback_copy_newer(0, 0, t(2), t(2)));
+        assert!(!fallback_copy_newer(0, 0, None, t(2)));
+        assert!(!fallback_copy_newer(0, 0, t(1), None));
+        assert!(!fallback_copy_newer(0, 0, None, None));
     }
 }

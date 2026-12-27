@@ -26,7 +26,12 @@ pub struct Names {
     /// when this app's own lookup was not seen (cached answers,
     /// lookups made before Airo started, shared resolvers).
     any: Mutex<HashMap<String, (String, Instant)>>,
-    session: Mutex<Option<CONTROLTRACE_HANDLE>>,
+    /// Live session handle with its generation (see
+    /// core::loss::Reading::generation), kept together so a
+    /// reading never pairs a new session with the old
+    /// session's generation.
+    session: Mutex<Option<(CONTROLTRACE_HANDLE, u64)>>,
+    next_generation: std::sync::atomic::AtomicU64,
     stopped: std::sync::atomic::AtomicBool,
     /// The consumer is draining events right now.
     running: std::sync::atomic::AtomicBool,
@@ -48,6 +53,7 @@ impl Names {
             map: Mutex::new(HashMap::new()),
             any: Mutex::new(HashMap::new()),
             session: Mutex::new(None),
+            next_generation: std::sync::atomic::AtomicU64::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
             running: std::sync::atomic::AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -86,7 +92,7 @@ impl Names {
     /// never mistaken for a clean one.
     pub fn reading(&self) -> Option<crate::core::loss::Reading> {
         let s = lock(&self.session);
-        let handle = (*s)?;
+        let (handle, generation) = (*s)?;
         let mut props = PropsBuf::new();
         let rc = unsafe {
             ControlTraceW(
@@ -106,6 +112,7 @@ impl Names {
             allocated: p.NumberOfBuffers,
             free: p.FreeBuffers,
             ceiling: p.MaximumBuffers,
+            generation,
         })
     }
 
@@ -116,7 +123,7 @@ impl Names {
     /// there is no session or the update is refused.
     pub fn grow_pool(&self, max_buffers: u32) -> bool {
         let s = lock(&self.session);
-        let Some(handle) = *s else { return false };
+        let Some((handle, _)) = *s else { return false };
         let mut props = PropsBuf::for_update(max_buffers);
         let rc = unsafe {
             ControlTraceW(
@@ -145,6 +152,17 @@ impl Names {
     }
 }
 
+/// This process's session name. The fixed name "AiroNames"
+/// meant a second tool (or a second Airo) using it got its
+/// session stopped out from under it on our start:
+/// ALREADY_EXISTS was answered by stopping whatever held
+/// the name. A per-process name can only collide with our
+/// own earlier session, which is the one case stopping is
+/// right.
+fn session_name() -> String {
+    format!("AiroNames-{}", std::process::id())
+}
+
 #[repr(align(8))]
 struct PropsBuf([u8; std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 128]);
 
@@ -152,7 +170,10 @@ impl PropsBuf {
     fn new() -> Self {
         let struct_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
         let mut buf = PropsBuf([0u8; std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 128]);
-        let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
+        let name: Vec<u16> = session_name()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             let p = buf.0.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
             (*p).Wnode.BufferSize = buf.0.len() as u32;
@@ -342,7 +363,10 @@ fn cached_path(shared: &Names, pid: u32) -> Option<String> {
 /// session handle is published only once the provider is
 /// live, so readings never query a half-started session.
 fn start_session(shared: &Names) -> Result<(), (&'static str, u32)> {
-    let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
+    let name: Vec<u16> = session_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut props = PropsBuf::new();
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
@@ -378,7 +402,11 @@ fn start_session(shared: &Names) -> Result<(), (&'static str, u32)> {
         unsafe { ControlTraceW(handle, std::ptr::null(), sp.ptr(), EVENT_TRACE_CONTROL_STOP) };
         return Err(("provider enable", rc2));
     }
-    *lock(&shared.session) = Some(handle);
+    let generation = shared
+        .next_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    *lock(&shared.session) = Some((handle, generation));
     Ok(())
 }
 
@@ -388,7 +416,7 @@ fn start_session(shared: &Names) -> Result<(), (&'static str, u32)> {
 /// restart would read as Airo's own shutdown. (Same shape
 /// as the traffic session in sys::etw.)
 fn stop_session(shared: &Names) {
-    if let Some(handle) = lock(&shared.session).take() {
+    if let Some((handle, _)) = lock(&shared.session).take() {
         let mut props = PropsBuf::new();
         unsafe {
             ControlTraceW(
@@ -405,7 +433,10 @@ fn stop_session(shared: &Names) {
 /// it ends. Returns the processing call's code, or the open
 /// failure's code when no consumer ever opened.
 fn consume(shared: &Names) -> u32 {
-    let name: Vec<u16> = "AiroNames\0".encode_utf16().collect();
+    let name: Vec<u16> = session_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = name.as_ptr() as *mut u16;
     logfile.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
@@ -450,11 +481,20 @@ pub fn start(shared: Arc<Names>) {
         // anywhere in the loop used to kill this thread
         // outright, leaving bare addresses (or a session
         // running undrained) until relaunch. Catch, stop
-        // the session, restart.
+        // the session, restart. The backoff lives here,
+        // across incarnations: rebuilt inside each loop
+        // with a flat 2 s supervisor wait, a loop that
+        // panicked at once restarted every 2 s forever.
+        // One shared backoff sizes both waits, from how
+        // long the incarnation actually ran.
+        let mut backoff = crate::core::policy::RestartBackoff::new();
         loop {
             let shared2 = shared.clone();
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || dns_loop(shared2)));
+            let started = Instant::now();
+            let backoff_ref = &mut backoff;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                dns_loop(shared2, backoff_ref)
+            }));
             if shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
@@ -463,7 +503,7 @@ pub fn start(shared: Arc<Names>) {
                 .running
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             stop_session(&shared);
-            let mut left = 20;
+            let mut left = backoff.wait_after(started.elapsed().as_secs()) * 10;
             while left > 0 && !shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 left -= 1;
@@ -475,8 +515,7 @@ pub fn start(shared: Arc<Names>) {
     });
 }
 
-fn dns_loop(shared: Arc<Names>) {
-    let mut backoff = crate::core::policy::RestartBackoff::new();
+fn dns_loop(shared: Arc<Names>, backoff: &mut crate::core::policy::RestartBackoff) {
     // Ok: a session is live, consume it. Err: nothing is
     // live; wait, then start one. `ran` is how long the
     // last consumer ran, which sizes the wait.

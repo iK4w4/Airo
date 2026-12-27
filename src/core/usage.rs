@@ -2,9 +2,12 @@
 //! small rolling history beside the exe. Pure arithmetic and
 //! text, so the rollover and the export are testable.
 
-/// Days of history kept. 30 days is a month of "what used my
-/// connection", which is what the question is always about.
-pub const KEEP_DAYS: usize = 30;
+/// Days of history kept: 31, a full calendar month. At 30
+/// the trim on the 31st of a 31-day month dropped the 1st
+/// (day + 30 is not past the 31st), so the monthly budget
+/// total silently lost its first day on exactly the day it
+/// mattered most.
+pub const KEEP_DAYS: usize = 31;
 /// Apps kept per day; the tail is folded into "Other" so one
 /// noisy day cannot grow the file without bound.
 pub const APPS_PER_DAY: usize = 40;
@@ -12,7 +15,7 @@ pub const APPS_PER_DAY: usize = 40;
 /// unelevated software can write it and Airo parses it
 /// elevated: a planted file must not make the per-row scan
 /// quadratic or grow days/rows without bound. A real history
-/// is 30 days of at most 41 rows. A line past a cap is kept
+/// is 31 days of at most 41 rows. A line past a cap is kept
 /// verbatim like an unknown line, not dropped or obeyed.
 pub const MAX_DAYS: usize = 128;
 pub const MAX_ROWS_PER_DAY: usize = 512;
@@ -641,6 +644,14 @@ pub fn recover(read: crate::core::config::Read) -> Loaded {
         Err(_) => return Loaded::Corrupt(Usage::default()),
     };
     let (u, recognised) = parse_full(&text);
+    if u.dropped_unknown > 0 {
+        // Lines past the keep cap could not be held, so the
+        // next save would erase them silently. Treat the
+        // file like a damaged one: copied aside first (and
+        // saving blocked if the copy fails), while the
+        // history that was understood still loads.
+        return Loaded::Corrupt(u);
+    }
     if recognised == 0 && text.lines().any(|l| !l.trim().is_empty()) {
         // Content with no readable history line at all — one
         // junk line included — is corrupt, not empty: keep a
@@ -692,7 +703,7 @@ mod tests {
     #[test]
     fn wire_bytes_reuse_the_day_hint_instead_of_rescanning() {
         let mut u = Usage::default();
-        // A full 30-day window, added newest-first so the
+        // A full 31-day window, added newest-first so the
         // sorted invariant is earned by insertion, not input.
         for day in (100..130).rev() {
             u.add(day, "c:\\a.exe", "a.exe", 10, 1);
@@ -738,8 +749,30 @@ mod tests {
         }
         u.trim(59);
         assert_eq!(u.days.len(), KEEP_DAYS);
-        assert_eq!(u.days.first().unwrap().day, 30);
+        assert_eq!(u.days.first().unwrap().day, 29);
         assert_eq!(u.days.last().unwrap().day, 59);
+    }
+
+    #[test]
+    fn month_total_keeps_the_first_on_a_31_day_month_end() {
+        // 2026-01-01 is day 20454; the 31st is 20484.
+        let jan1 = 20_454;
+        assert_eq!(day_label(jan1), "2026-01-01");
+        assert_eq!(day_label(jan1 + 30), "2026-01-31");
+        let mut u = Usage::default();
+        for d in 0..31u32 {
+            u.add_wire(jan1 + d, 100, 0);
+        }
+        u.trim(jan1 + 30);
+        assert_eq!(u.days.len(), 31);
+        assert_eq!(u.days.first().unwrap().day, jan1);
+        assert_eq!(u.month_total(jan1 + 30), 3_100);
+        // February starts a new month and the 1st of January
+        // may finally fall out of the window.
+        u.add_wire(jan1 + 31, 7, 0);
+        u.trim(jan1 + 31);
+        assert_eq!(u.month_total(jan1 + 31), 7);
+        assert_eq!(u.days.first().unwrap().day, jan1 + 1);
     }
 
     #[test]
@@ -1158,5 +1191,35 @@ mod tests {
         let u = parse(&text);
         assert_eq!(u.days[0].apps[0].down, u64::MAX);
         assert!(u.unknown.is_empty());
+    }
+    #[test]
+    fn lines_past_the_keep_cap_force_a_backup_not_silent_erasure() {
+        use crate::core::config::Read;
+        // One real history line plus more unknown lines than
+        // the cap keeps: the overflow must not vanish on the
+        // next save, so recovery demands a backup copy (and
+        // persist blocks saving if that copy fails) while
+        // the understood history still loads.
+        let mut text = String::from("usage 1\n20454 - 100 50 61\n");
+        for i in 0..=MAX_UNKNOWN_LINES {
+            text.push_str(&format!("future {i}\n"));
+        }
+        let loaded = recover(Read::Bytes(text.into_bytes()));
+        assert!(loaded.needs_backup(), "{loaded:?}");
+        assert!(!loaded.save_blocked());
+        let u = loaded.usage();
+        assert_eq!(u.unknown.len(), MAX_UNKNOWN_LINES);
+        assert_eq!(u.dropped_unknown, 1);
+        assert_eq!(u.days.len(), 1);
+        assert_eq!(u.days[0].total(), 150);
+        // Exactly at the cap nothing is dropped and the file
+        // is simply Ok.
+        let mut text = String::from("usage 1\n");
+        for i in 0..MAX_UNKNOWN_LINES {
+            text.push_str(&format!("future {i}\n"));
+        }
+        let loaded = recover(Read::Bytes(text.into_bytes()));
+        assert!(matches!(loaded, Loaded::Ok(_)), "{loaded:?}");
+        assert!(!loaded.needs_backup());
     }
 }

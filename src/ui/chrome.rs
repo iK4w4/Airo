@@ -148,6 +148,17 @@ pub fn header(
         }
     }
 
+    // The header's bottom border goes down before the tabs:
+    // drawn after them, it painted over the active tab's
+    // underline bottom pixel.
+    p.line(
+        r.x,
+        r.bottom() - 1,
+        r.right(),
+        r.bottom() - 1,
+        theme::BORDER,
+    );
+
     // Tabs: text with an accent underline on the active one.
     let mut x = tabs_x;
     for (((tab, label), label_w), tw) in TABS.iter().zip(label_ws.iter()).zip(tab_ws.iter()) {
@@ -198,18 +209,11 @@ pub fn header(
             Tab::Conns => "Who each app is talking to (Ctrl+2)",
             Tab::Latency => "Ping, jitter and loss right now (Ctrl+3)",
             Tab::Boost => "Reversible Windows tweaks for games (Ctrl+4)",
-            Tab::Usage => "Bytes per day and per app, last 30 days (Ctrl+5)",
+            Tab::Usage => "Bytes per day and per app, last 31 days (Ctrl+5)",
             Tab::Diag => "Self-check and a report you can copy (Ctrl+6)",
         });
         x += tw;
     }
-    p.line(
-        r.x,
-        r.bottom() - 1,
-        r.right(),
-        r.bottom() - 1,
-        theme::BORDER,
-    );
 }
 
 /// Toolbar: the search box at left; on Apps, the Focus switch
@@ -220,18 +224,25 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     let pad = sc(ui, 20);
     let bh = sc(ui, 32);
     let by = r.y + (r.h - bh) / 2;
-    let rate = ui.tab == Tab::Apps && engine_ok(snap);
+    // The Focus switch and Limit field stay on Apps even
+    // when the rate engine is unavailable: Focus is a
+    // setting the user must still see and be able to turn
+    // off, and the Limit value is kept for when the engine
+    // returns. Both draw dimmed then, in the same rects, so
+    // the toolbar geometry never shifts; the banner says
+    // why rate controls are off.
+    let dim = !engine_ok(snap);
 
     // Right cluster first (Apps): its width bounds the search box.
     let mut right = r.right() - pad;
-    if rate {
+    if ui.tab == Tab::Apps {
         // Limit: [ 100 KB/s ▾ ]
         let field_w = sc(ui, 112);
         let field = Rect::new(right - field_w, by, field_w, bh);
         right = field.x;
-        let editing = ui.rate_edit.is_some();
+        let editing = ui.rate_edit.is_some() && !dim;
         let idx = ui.next();
-        let hov = ui.hovered(idx);
+        let hov = ui.hovered(idx) && !dim;
         p.round(
             field,
             sc(ui, 7),
@@ -260,13 +271,13 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             ),
             &shown,
             p.fonts.num,
-            theme::TEXT,
+            if dim { theme::FAINT } else { theme::TEXT },
         );
         p.text(
             Rect::new(value_r.right() - unit_w, value_r.y, unit_w, value_r.h),
             "KB/s",
             p.fonts.small,
-            theme::MUTED,
+            if dim { theme::FAINT } else { theme::MUTED },
         );
         if editing {
             let cx = value_r.right() - unit_w - sc(ui, 4) + 1;
@@ -278,12 +289,20 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
                 theme::ACCENT_SOFT,
             );
         }
-        ui.push(value_r, Act::RateEdit);
-        ui.tip(format!(
-            "{} KB/s = {} Mbps \u{2014} the rate Limit uses per app, each way, and the budget Focus gives background apps. Click to type.",
-            snap.limit_kb,
-            fmt::mbps_str(snap.limit_kb)
-        ));
+        if dim {
+            // Inert while the engine is off: the value stays
+            // readable, the click does nothing, and the tip
+            // says why instead of inviting a type-in.
+            ui.push(value_r, Act::None);
+            ui.tip("Rate controls are off right now; the banner above says why. This rate is kept for when they return.");
+        } else {
+            ui.push(value_r, Act::RateEdit);
+            ui.tip(format!(
+                "{} KB/s = {} Mbps \u{2014} the rate Limit uses per app, each way, and the budget Focus gives background apps. Click to type.",
+                snap.limit_kb,
+                fmt::mbps_str(snap.limit_kb)
+            ));
+        }
         let ar = Rect::new(field.right() - arrow_w, field.y, arrow_w, field.h);
         let aidx = ui.next();
         p.line(
@@ -297,28 +316,37 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             ar,
             "\u{25be}",
             p.fonts.small,
-            if ui.hovered(aidx) {
+            if dim {
+                theme::FAINT
+            } else if ui.hovered(aidx) {
                 theme::TEXT
             } else {
                 theme::MUTED
             },
         );
-        ui.push(ar, Act::RatePresets);
-        ui.tip("Presets");
+        if dim {
+            ui.push(ar, Act::None);
+            ui.tip("Rate controls are off right now; the banner above says why.");
+        } else {
+            ui.push(ar, Act::RatePresets);
+            ui.tip("Presets");
+        }
         let lw = p.text_width("Limit", p.fonts.text);
         right -= sc(ui, 8) + lw;
         p.text(
             Rect::new(right, by, lw, bh),
             "Limit",
             p.fonts.text,
-            theme::MUTED,
+            if dim { theme::FAINT } else { theme::MUTED },
         );
 
-        // Focus switch.
+        // Focus switch: dimmed with the engine off, but
+        // still a live setting — the click toggles it either
+        // way, so it can be turned off while it cannot run.
         right -= sc(ui, 24);
         let fw = p.text_width("Focus", p.fonts.text) + sc(ui, 8) + sc(ui, 36);
         let fr = Rect::new(right - fw, by, fw, bh);
-        switch_labeled(p, ui, fr, "Focus", snap.focus, Act::Focus);
+        switch_labeled_dim(p, ui, fr, "Focus", snap.focus, Act::Focus, dim);
         ui.tip("Keep one app fast while every other app shares the Limit rate: Boosted apps are protected, and only when nothing is Boosted is the app in front protected.");
         right = fr.x;
     }
@@ -333,41 +361,43 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         };
         let pw = p.text_width(&label, p.fonts.small) + sc(ui, 34);
         // A long profile name ellipsizes in its chip: the
-        // chip yields before the search box starves.
+        // chip yields before the search box starves. When
+        // the cap cannot hold even a stub chip, the chip
+        // hides instead of forcing sc(48) past the cap and
+        // starving the search anyway.
         let cap = layout::profile_chip_cap(right, left, ui.scale);
-        let pr = Rect::new(
-            left,
-            by,
-            pw.min(cap.max(sc(ui, 48)))
-                .min((right - sc(ui, 24) - left).max(0)),
-            bh,
-        );
-        let pi = ui.next();
-        p.round(
-            pr,
-            sc(ui, 7),
-            theme::SURFACE,
-            Some(if ui.hovered(pi) {
-                theme::BORDER_HI
-            } else {
-                theme::BORDER
-            }),
-        );
-        p.text(
-            Rect::new(pr.x + sc(ui, 10), pr.y, pr.w - sc(ui, 26), pr.h),
-            &label,
-            p.fonts.small,
-            theme::TEXT,
-        );
-        p.text_center(
-            Rect::new(pr.right() - sc(ui, 22), pr.y, sc(ui, 18), pr.h),
-            "\u{25be}",
-            p.fonts.small,
-            theme::MUTED,
-        );
-        ui.push(pr, Act::ProfileMenu);
-        ui.tip("Apply a saved profile of rules, or save the current rules as one");
-        left = pr.right() + sc(ui, 10);
+        if cap >= sc(ui, 48) {
+            let pr = Rect::new(left, by, pw.min(cap), bh);
+            let pi = ui.next();
+            p.round(
+                pr,
+                sc(ui, 7),
+                theme::SURFACE,
+                Some(if ui.hovered(pi) {
+                    theme::BORDER_HI
+                } else {
+                    theme::BORDER
+                }),
+            );
+            // Label stops before the arrow: w - sc(26) ran
+            // under it, so a clamped name ellipsized into the
+            // arrow glyph.
+            p.text(
+                Rect::new(pr.x + sc(ui, 10), pr.y, (pr.w - sc(ui, 36)).max(0), pr.h),
+                &label,
+                p.fonts.small,
+                theme::TEXT,
+            );
+            p.text_center(
+                Rect::new(pr.right() - sc(ui, 22), pr.y, sc(ui, 18), pr.h),
+                "\u{25be}",
+                p.fonts.small,
+                theme::MUTED,
+            );
+            ui.push(pr, Act::ProfileMenu);
+            ui.tip("Apply a saved profile of rules, or save the current rules as one");
+            left = pr.right() + sc(ui, 10);
+        }
     }
 
     // Search box.
@@ -391,24 +421,30 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             theme::BORDER
         }),
     );
-    // Magnifier: a ring and a handle.
-    let mx = br.x + sc(ui, 15);
-    let my = br.y + br.h / 2;
-    p.dot(mx, my, sc(ui, 5), theme::FAINT);
-    p.dot(mx, my, sc(ui, 4), theme::SURFACE);
-    p.line(
-        mx + sc(ui, 3),
-        my + sc(ui, 3),
-        mx + sc(ui, 7),
-        my + sc(ui, 7),
-        theme::FAINT,
-    );
-    let text_r = Rect::new(
-        br.x + sc(ui, 30),
-        br.y,
-        br.w - sc(ui, 30) - sc(ui, 28),
-        br.h,
-    );
+    // A tiny box (long profile chip, narrow window) drops
+    // the magnifier and the clear \u{2715}: at bw < sc(58)
+    // they painted over each other and past the box edge,
+    // and the text rect went negative.
+    let roomy = bw >= sc(ui, 58);
+    if roomy {
+        // Magnifier: a ring and a handle.
+        let mx = br.x + sc(ui, 15);
+        let my = br.y + br.h / 2;
+        p.dot(mx, my, sc(ui, 5), theme::FAINT);
+        p.dot(mx, my, sc(ui, 4), theme::SURFACE);
+        p.line(
+            mx + sc(ui, 3),
+            my + sc(ui, 3),
+            mx + sc(ui, 7),
+            my + sc(ui, 7),
+            theme::FAINT,
+        );
+    }
+    let text_r = if roomy {
+        Rect::new(br.x + sc(ui, 30), br.y, br.w - sc(ui, 58), br.h)
+    } else {
+        Rect::new(br.x + sc(ui, 8), br.y, (br.w - sc(ui, 16)).max(0), br.h)
+    };
     let q = ui.search().to_string();
     let hint = if ui.tab == Tab::Conns {
         "Search app, name or address"
@@ -452,7 +488,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     }
     ui.push(br, Act::SearchFocus);
     ui.tip("Type anywhere to search (Ctrl+F). Esc clears.");
-    if !q.is_empty() {
+    if roomy && !q.is_empty() {
         let xr = Rect::new(br.right() - sc(ui, 28), br.y, sc(ui, 28), br.h);
         let xi = ui.next();
         p.text_center(
@@ -483,7 +519,9 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             let w = (p.text_width(&label, p.fonts.small) + sc(ui, 40)).min((right - after).max(0));
             if w > sc(ui, 60) {
                 let chip = Rect::new(after, r.y + (r.h - ch) / 2, w, ch);
-                p.round(chip, ch / 2, theme::ACCENT_BG, None);
+                // (ch + 1) / 2 so an odd-height chip at
+                // 125%/175% is a true pill, like the switch.
+                p.round(chip, (ch + 1) / 2, theme::ACCENT_BG, None);
                 p.text(
                     Rect::new(chip.x + sc(ui, 12), chip.y, chip.w - sc(ui, 34), chip.h),
                     &label,
@@ -656,20 +694,35 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
 }
 
 /// Banner (read-only folder, engine trouble, lost events): a
-/// tinted strip whose message wraps to two lines instead of
-/// ellipsizing into unreadability at narrow widths. The caller
-/// sizes the strip with banner_height and reserves dismiss
-/// space through right_pad.
+/// tinted strip whose message wraps instead of ellipsizing
+/// into unreadability at narrow widths. The caller sizes
+/// the strip with banner_height and reserves dismiss space
+/// through right_pad. The height follows the wrapped line
+/// count, capped at four lines; past the cap the strip
+/// ellipsizes and the full message rides as a tooltip, the
+/// same pattern the update dialog uses.
+fn banner_lines(p: &Paint, text_w: i32, msg: &str) -> (i32, i32) {
+    // One real line height, measured the way the wrap is;
+    // the probe width is wide enough never to wrap itself.
+    let line_h = p.text_wrap_height(4096, "Ag", p.fonts.small).max(1);
+    let measured = p.text_wrap_height(text_w.max(1), msg, p.fonts.small);
+    let lines = (measured + line_h - 1) / line_h;
+    (lines, line_h)
+}
+
 pub fn banner_height(p: &Paint, ui: &UiState, w: i32, msg: &str, right_pad: i32) -> i32 {
     let text_w = w - sc(ui, 40) - sc(ui, 36) - right_pad;
-    if p.text_width(msg, p.fonts.small) <= text_w {
-        p.fonts.s(44)
-    } else {
-        p.fonts.s(64)
+    let (lines, line_h) = banner_lines(p, text_w, msg);
+    // One and two lines keep their exact old heights; each
+    // further line adds one measured line height, to four.
+    match lines {
+        0 | 1 => p.fonts.s(44),
+        2 => p.fonts.s(64),
+        n => p.fonts.s(64) + (n.min(4) - 2) * line_h,
     }
 }
 
-pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF, right_pad: i32) {
+pub fn banner(p: &Paint, ui: &mut UiState, r: Rect, msg: &str, color: COLORREF, right_pad: i32) {
     let inner = Rect::new(
         r.x + sc(ui, 20),
         r.y + sc(ui, 6),
@@ -680,17 +733,22 @@ pub fn banner(p: &Paint, ui: &UiState, r: Rect, msg: &str, color: COLORREF, righ
     // Centered as a bounding rect, like the status dot: the
     // two-line banner's inner height is odd at 125%.
     p.dot_rect(centered_dot(inner, inner.x + sc(ui, 11), sc(ui, 6)), color);
-    p.text_wrap_mid(
-        Rect::new(
-            inner.x + sc(ui, 26),
-            inner.y,
-            inner.w - sc(ui, 36) - right_pad,
-            inner.h,
-        ),
-        msg,
-        p.fonts.small,
-        theme::TEXT,
+    let text_r = Rect::new(
+        inner.x + sc(ui, 26),
+        inner.y,
+        inner.w - sc(ui, 36) - right_pad,
+        inner.h,
     );
+    p.text_wrap_mid(text_r, msg, p.fonts.small, theme::TEXT);
+    // Past four lines the strip ellipsizes: the whole
+    // message is one hover away. The region takes no
+    // clicks and no Tab stop, and controls the caller
+    // pushes after (dismiss, open) still win their corners.
+    let (lines, _) = banner_lines(p, text_r.w, msg);
+    if lines > 4 {
+        ui.push(text_r, Act::None);
+        ui.tip(msg.to_string());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -705,6 +763,11 @@ pub enum BtnStyle {
     /// accent outline, no fill, so it never reads as a manual
     /// rule the click can simply stop.
     OnSched,
+    /// The click would do nothing yet (an invalid form, an
+    /// unarmed confirm): quiet text, no hover brighten, so
+    /// it never reads as live. The region still pushes, so
+    /// focus, Enter and the tooltip behave as before.
+    Disabled,
 }
 
 pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style: BtnStyle) {
@@ -741,6 +804,9 @@ pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style
                 (theme::SURFACE, theme::BORDER, theme::MUTED)
             }
         }
+        // FAINT on SURFACE is 5.17:1, still readable, and
+        // hover changes nothing: the button is inert.
+        BtnStyle::Disabled => (theme::SURFACE, theme::BORDER, theme::FAINT),
     };
     p.round(r, rad, fill, Some(border));
     p.text_center(r, label, p.fonts.small, text);
@@ -749,18 +815,40 @@ pub fn button(p: &Paint, ui: &mut UiState, r: Rect, label: &str, act: Act, style
 
 /// A switch with its label to the left; the whole rect clicks.
 pub fn switch_labeled(p: &Paint, ui: &mut UiState, r: Rect, label: &str, on: bool, act: Act) {
+    switch_labeled_dim(p, ui, r, label, on, act, false);
+}
+
+/// The same switch dimmed: the setting cannot run right
+/// now, but its state stays readable and the click still
+/// toggles it. The label and the off knob go quiet; an on
+/// track keeps its accent so on never reads as off.
+fn switch_labeled_dim(
+    p: &Paint,
+    ui: &mut UiState,
+    r: Rect,
+    label: &str,
+    on: bool,
+    act: Act,
+    dim: bool,
+) {
     let idx = ui.next();
     let hov = ui.hovered(idx);
     let sw = sc(ui, 36);
     let sh = sc(ui, 20);
     let sr = Rect::new(r.right() - sw, r.y + (r.h - sh) / 2, sw, sh);
-    draw_switch(p, ui, sr, on, hov);
+    draw_switch_dim(p, ui, sr, on, hov, dim);
     if !label.is_empty() {
         p.text(
             Rect::new(r.x, r.y, (r.w - sw - sc(ui, 8)).max(0), r.h),
             label,
             p.fonts.text,
-            if on || hov { theme::TEXT } else { theme::MUTED },
+            if dim {
+                theme::FAINT
+            } else if on || hov {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
         );
     }
     // The whole labeled rect clicks; the ring hugs the
@@ -769,14 +857,24 @@ pub fn switch_labeled(p: &Paint, ui: &mut UiState, r: Rect, label: &str, on: boo
 }
 
 pub fn draw_switch(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool) {
+    draw_switch_dim(p, ui, sr, on, hov, false);
+}
+
+fn draw_switch_dim(p: &Paint, ui: &UiState, sr: Rect, on: bool, hov: bool, dim: bool) {
     let (fill, knob) = if on {
         (theme::ACCENT, theme::TEXT)
     } else if hov {
         (theme::BORDER_HI, theme::TEXT)
+    } else if dim {
+        (theme::BORDER, theme::FAINT)
     } else {
         (theme::BORDER, theme::MUTED)
     };
-    p.round(sr, sr.h / 2, fill, None);
+    // (h + 1) / 2, not h / 2: at 125%/175% the track is
+    // odd-height, and halving dropped the odd pixel so the
+    // ends were not true semicircles. The round path clamps
+    // the radius to h / 2 exactly.
+    p.round(sr, (sr.h + 1) / 2, fill, None);
     p.dot_rect(layout::switch_knob(sr, sc(ui, 3), on), knob);
 }
 
@@ -795,21 +893,30 @@ pub fn scrollbar(p: &Paint, ui: &mut UiState, list: Rect, total_h: i32, scroll: 
         sc(ui, 6),
         list.h - sc(ui, 4),
     );
-    let thumb_h = ((track.h as f32 / total_h as f32) * track.h as f32)
-        .max(sc(ui, 36) as f32)
-        .min(track.h as f32) as i32;
+    // Proportional to the visible share of the content,
+    // like the update notes thumb: track.h * list.h /
+    // total_h. Squaring the track instead made the thumb
+    // too short whenever the track was shorter than the
+    // viewport. Rounded, not truncated, so the thumb and
+    // its travel land on the nearest pixel.
+    let thumb_h = ((track.h as f32 * list.h as f32 / total_h as f32).round() as i32)
+        .clamp(sc(ui, 36).min(track.h), track.h);
     let max_s = (total_h - list.h).max(1);
-    let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32) as i32;
+    let ty = track.y + ((scroll as f32 / max_s as f32) * (track.h - thumb_h) as f32).round() as i32;
     let thumb = Rect::new(track.x, ty, track.w, thumb_h);
     // The grab strip and the hot zone are the same rect,
     // clamped to the gutter: neither reaches into the rows.
     let grab = scrollbar_grab(track, list, ui.scale);
     let hot = ui.drag_scroll.is_some() || ui.mouse_in(grab);
-    p.round(track, track.w / 2, theme::SURFACE, None);
+    // (w + 1) / 2: the track is odd-width at 175%, and
+    // halving dropped the odd pixel off the pill ends.
+    p.round(track, (track.w + 1) / 2, theme::SURFACE, None);
     p.round(
         thumb,
-        track.w / 2,
-        if hot { theme::MUTED } else { theme::BORDER_HI },
+        (track.w + 1) / 2,
+        // FAINT idle, not BORDER_HI: that was 1.68:1 on the
+        // track and read as part of it.
+        if hot { theme::MUTED } else { theme::FAINT },
         None,
     );
     ui.scrollbar = Some((track, thumb, grab, total_h, list.h, ui.tab_index()));

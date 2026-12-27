@@ -3,7 +3,7 @@
 //! all interpretation happens on the sampler thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -46,7 +46,12 @@ pub type Counts = HashMap<u32, (u64, u64, u64, u64)>;
 
 pub struct Shared {
     agg: Mutex<(Counts, IpClass)>,
-    session: Mutex<Option<CONTROLTRACE_HANDLE>>,
+    /// Live session handle with its generation (see
+    /// core::loss::Reading::generation), kept together so a
+    /// reading never pairs a new session with the old
+    /// session's generation.
+    session: Mutex<Option<(CONTROLTRACE_HANDLE, u64)>>,
+    next_generation: AtomicU64,
     stopped: AtomicBool,
     /// Why measurement is not running; None while it is.
     error: Mutex<Option<String>>,
@@ -75,6 +80,7 @@ impl Shared {
         Arc::new(Self {
             agg: Mutex::new((Counts::new(), IpClass::default())),
             session: Mutex::new(None),
+            next_generation: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             error: Mutex::new(None),
         })
@@ -95,8 +101,8 @@ impl Shared {
     /// counters count different things and stay separate.
     pub fn loss(&self) -> Option<crate::core::loss::Reading> {
         let s = lock(&self.session);
-        let handle = (*s)?;
-        let mut props = PropsBuf::new("Airo");
+        let (handle, generation) = (*s)?;
+        let mut props = PropsBuf::new(&session_name());
         let rc = unsafe {
             ControlTraceW(
                 handle,
@@ -115,6 +121,7 @@ impl Shared {
             allocated: p.NumberOfBuffers,
             free: p.FreeBuffers,
             ceiling: p.MaximumBuffers,
+            generation,
         })
     }
 
@@ -126,8 +133,8 @@ impl Shared {
     /// no session or the update is refused.
     pub fn grow_pool(&self, max_buffers: u32) -> bool {
         let s = lock(&self.session);
-        let Some(handle) = *s else { return false };
-        let mut props = PropsBuf::for_update("Airo", max_buffers);
+        let Some((handle, _)) = *s else { return false };
+        let mut props = PropsBuf::for_update(&session_name(), max_buffers);
         let rc = unsafe {
             ControlTraceW(
                 handle,
@@ -140,8 +147,21 @@ impl Shared {
     }
 }
 
+/// This process's session name. The fixed name "Airo" meant
+/// a second tool (or a second Airo) using it got its session
+/// stopped out from under it on our start: ALREADY_EXISTS
+/// was answered by stopping whatever held the name. A
+/// per-process name can only collide with our own earlier
+/// session, which is the one case stopping is right.
+fn session_name() -> String {
+    format!("Airo-{}", std::process::id())
+}
+
 fn logger_name() -> Vec<u16> {
-    "Airo\0".encode_utf16().collect()
+    session_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// EVENT_TRACE_PROPERTIES plus the logger name, 8-byte aligned.
@@ -285,11 +305,11 @@ unsafe fn on_event_inner(record: *mut EVENT_RECORD) {
 /// Start one trace session and enable the provider on it.
 /// The handle lands in `shared.session`; nothing consumes yet.
 fn start_session(shared: &Shared, name: &[u16]) -> Result<(), u32> {
-    let mut props = PropsBuf::new("Airo");
+    let mut props = PropsBuf::new(&session_name());
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut rc = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
     if rc == ERROR_ALREADY_EXISTS {
-        let mut stop_props = PropsBuf::new("Airo");
+        let mut stop_props = PropsBuf::new(&session_name());
         unsafe {
             ControlTraceW(
                 CONTROLTRACE_HANDLE { Value: 0 },
@@ -317,7 +337,7 @@ fn start_session(shared: &Shared, name: &[u16]) -> Result<(), u32> {
         )
     };
     if rc2 != 0 {
-        let mut stop_props = PropsBuf::new("Airo");
+        let mut stop_props = PropsBuf::new(&session_name());
         unsafe {
             ControlTraceW(
                 handle,
@@ -328,7 +348,8 @@ fn start_session(shared: &Shared, name: &[u16]) -> Result<(), u32> {
         };
         return Err(rc2);
     }
-    *lock(&shared.session) = Some(handle);
+    let generation = shared.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    *lock(&shared.session) = Some((handle, generation));
     Ok(())
 }
 
@@ -337,8 +358,8 @@ fn start_session(shared: &Shared, name: &[u16]) -> Result<(), u32> {
 /// a death and its restart, where `stopped` must stay false
 /// or the restart would read as Airo's own shutdown.
 fn stop_session(shared: &Shared) {
-    if let Some(handle) = lock(&shared.session).take() {
-        let mut props = PropsBuf::new("Airo");
+    if let Some((handle, _)) = lock(&shared.session).take() {
+        let mut props = PropsBuf::new(&session_name());
         unsafe {
             ControlTraceW(
                 handle,
@@ -398,14 +419,24 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
         // Supervised: a panic anywhere in the loop used to
         // kill this thread outright, leaving measurement
         // dead (or a session running undrained) until
-        // relaunch. Catch, stop the session, restart.
+        // relaunch. Catch, stop the session, restart. The
+        // backoff lives here, across incarnations: it used
+        // to be rebuilt inside each loop and the supervisor
+        // waited a flat 2 s, so a loop that panicked at
+        // once restarted every 2 s forever, hammering
+        // StartTrace. One shared backoff sizes both the
+        // in-loop restart waits and the panic wait, from
+        // how long the incarnation actually ran.
         let mut pending = Some(first);
+        let mut backoff = crate::core::policy::RestartBackoff::new();
         loop {
             let shared3 = shared2.clone();
             let name2 = name.clone();
             let first_pending = pending.take();
+            let started = std::time::Instant::now();
+            let backoff_ref = &mut backoff;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                etw_loop(shared3, name2, first_pending)
+                etw_loop(shared3, name2, first_pending, backoff_ref)
             }));
             if shared2.stopped.load(Ordering::Relaxed) {
                 return;
@@ -414,7 +445,7 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
                 "Traffic measurement hit a fault and restarted.".into(),
             ));
             stop_session(&shared2);
-            let mut left = 20;
+            let mut left = backoff.wait_after(started.elapsed().as_secs()) * 10;
             while left > 0 && !shared2.stopped.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 left -= 1;
@@ -427,16 +458,22 @@ pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
     first
 }
 
-fn etw_loop(shared: Arc<Shared>, name: Vec<u16>, first: Option<Result<(), u32>>) {
-    let mut backoff = crate::core::policy::RestartBackoff::new();
-    // Ok: a session is live, consume it. Err: nothing is
-    // live; wait, then start one. `ran` is how long the
-    // last consumer ran, which sizes the wait.
-    let mut pending = first.unwrap_or(Err(0));
+fn etw_loop(
+    shared: Arc<Shared>,
+    name: Vec<u16>,
+    first: Option<Result<(), u32>>,
+    backoff: &mut crate::core::policy::RestartBackoff,
+) {
+    // Some(Ok): a session is live, consume it. Some(Err):
+    // nothing is live; wait the backoff, then start one.
+    // None: the supervisor already waited after a panic,
+    // so start at once. `ran` is how long the last
+    // consumer ran, which sizes the wait.
+    let mut pending = first;
     let mut ran = 0u64;
     loop {
-        match pending {
-            Ok(()) => {
+        match pending.take() {
+            Some(Ok(())) => {
                 let started = std::time::Instant::now();
                 let rc = consume(&name);
                 ran = started.elapsed().as_secs();
@@ -453,17 +490,19 @@ fn etw_loop(shared: Arc<Shared>, name: Vec<u16>, first: Option<Result<(), u32>>)
                     crate::core::loss::ConsumerStep::Restart => {
                         shared.set_error(Some(describe(rc)));
                         stop_session(&shared);
-                        pending = Err(rc);
+                        pending = Some(Err(rc));
                     }
                 }
             }
-            Err(_) => {
-                // Sleep the backoff in short slices so
-                // quitting never waits on a restart.
-                let mut left = backoff.wait_after(ran) * 10;
-                while left > 0 && !shared.stopped.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    left -= 1;
+            other => {
+                if other.is_some() {
+                    // Sleep the backoff in short slices so
+                    // quitting never waits on a restart.
+                    let mut left = backoff.wait_after(ran) * 10;
+                    while left > 0 && !shared.stopped.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        left -= 1;
+                    }
                 }
                 if shared.stopped.load(Ordering::Relaxed) {
                     return;
@@ -480,12 +519,12 @@ fn etw_loop(shared: Arc<Shared>, name: Vec<u16>, first: Option<Result<(), u32>>)
                         // Live again: only now does the
                         // error come down.
                         shared.set_error(None);
-                        pending = Ok(());
+                        pending = Some(Ok(()));
                     }
                     Err(rc) => {
                         shared.set_error(Some(describe(rc)));
                         ran = 0;
-                        pending = Err(rc);
+                        pending = Some(Err(rc));
                     }
                 }
             }

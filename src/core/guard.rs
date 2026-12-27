@@ -7,7 +7,6 @@ pub struct Guard {
     ring: [f32; 6],
     n: usize,
     last_cut_ms: u64,
-    cuts: u32,
 }
 
 /// One evaluation input.
@@ -31,7 +30,6 @@ impl Guard {
             ring: [0.0; 6],
             n: 0,
             last_cut_ms: 0,
-            cuts: 0,
         }
     }
 
@@ -40,12 +38,16 @@ impl Guard {
     }
 
     /// Serialization compensation: a tiny budget makes even one
-    /// MTU take a while, and that delay is not bloat.
+    /// MTU take a while, and that delay is not bloat. The budget
+    /// is bytes/sec, so one 1538-byte frame takes
+    /// 1538 * 1000 / budget ms -- the old numerator multiplied
+    /// by 8 as if the budget were bits/sec and over-compensated
+    /// eightfold at every budget above the cap.
     fn comp(budget_bps: u64) -> f32 {
         if budget_bps == 0 {
             return 20.0;
         }
-        (12_304_000.0 / budget_bps as f32).min(20.0)
+        (1_538_000.0 / budget_bps as f32).min(20.0)
     }
 
     pub fn eval(&mut self, s: &Sample) -> f32 {
@@ -71,20 +73,29 @@ impl Guard {
         let filled = self.n.min(6);
         let bloated = self.ring[..filled].iter().filter(|&&e| e > thr).count();
 
-        if filled >= 4 && bloated >= 3 && s.now_ms.saturating_sub(self.last_cut_ms) >= 1000 {
+        // Cut only when the background is actually using a
+        // meaningful share of its budget. `load` is background
+        // throughput over the current (already cut) budget, and
+        // the multiplier floors at 0.25: at load <= 0.25 even
+        // the floor budget still covers everything the
+        // background is sending, so a cut cannot bind and the
+        // delay is somebody else's -- the foreground app, the
+        // ISP, the Wi-Fi. Cutting anyway only shrank the
+        // budget the background would need when it did start.
+        if filled >= 4
+            && bloated >= 3
+            && s.load > 0.25
+            && s.now_ms.saturating_sub(self.last_cut_ms) >= 1000
+        {
             // Cut harder the further past the threshold we are.
             let worst = self.ring[..filled].iter().cloned().fold(0.0f32, f32::max);
             let sev = ((worst - thr) / 120.0).clamp(0.0, 1.0);
             let factor = 0.97 - 0.20 * sev;
             self.mult = (self.mult * factor).max(0.25);
             self.last_cut_ms = s.now_ms;
-            self.cuts += 1;
         } else if extra < 15.0 && s.load < 0.25 {
             // Quiet line: drift back toward full budget.
             self.mult = (self.mult * 1.02).min(1.0);
-            if self.mult > 0.99 {
-                self.cuts = 0;
-            }
         } else if s.load > 0.75 && extra < thr {
             // Working hard without bloat: earn budget back faster.
             self.mult = (self.mult * 1.04).min(1.0);
@@ -166,5 +177,50 @@ mod tests {
             g.eval(&x);
         }
         assert_eq!(g.multiplier(), 1.0);
+    }
+    #[test]
+    fn bloat_without_background_load_never_cuts() {
+        // Delay with an idle background is not the
+        // background's fault, and at load <= 0.25 even the
+        // 0.25 floor budget would not bind: no cut, exactly.
+        for load in [0.0, 0.1, 0.25] {
+            let mut g = Guard::new();
+            for i in 0..60 {
+                g.eval(&s(i * 1000, 200.0, load));
+            }
+            assert_eq!(g.multiplier(), 1.0, "load {load}");
+        }
+        // Just past the floor share the same delay cuts.
+        let mut g = Guard::new();
+        for i in 0..60 {
+            g.eval(&s(i * 1000, 200.0, 0.26));
+        }
+        assert_eq!(g.multiplier(), 0.25);
+    }
+
+    #[test]
+    fn serialization_comp_is_bytes_not_bits() {
+        // 100 KB/s budget: one 1538 B frame is 15.38 ms, so
+        // the threshold is 45.38 ms. 40 ms extra never cuts;
+        // 50 ms does. The old 8x numerator capped comp at
+        // 20 ms here (threshold 50 ms) and 50 ms never cut.
+        let mut g = Guard::new();
+        for i in 0..20 {
+            let mut x = s(i * 1000, 40.0, 0.9);
+            x.budget_bps = 100_000;
+            g.eval(&x);
+        }
+        assert_eq!(g.multiplier(), 1.0);
+        let mut g = Guard::new();
+        for i in 0..20 {
+            let mut x = s(i * 1000, 50.0, 0.9);
+            x.budget_bps = 100_000;
+            g.eval(&x);
+        }
+        assert!(g.multiplier() < 1.0, "{}", g.multiplier());
+        assert_eq!(Guard::comp(0), 20.0);
+        assert_eq!(Guard::comp(20_000), 20.0);
+        assert!((Guard::comp(100_000) - 15.38).abs() < 0.01);
+        assert!((Guard::comp(1_000_000) - 1.538).abs() < 0.001);
     }
 }

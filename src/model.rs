@@ -51,6 +51,12 @@ pub struct AppRow {
     /// A schedule is deciding this app's mode right now, and
     /// which one, so the row can say so.
     pub scheduled: Option<Mode>,
+    /// Auto-boost is holding this app at Boost: it laid the
+    /// Boost over the manual rule, or would keep holding it
+    /// if the manual Boost were clicked away. Either way a
+    /// click on Boost only toggles the manual rule, so the
+    /// row must not promise "click to stop".
+    pub autoboosted: bool,
 }
 
 impl AppRow {
@@ -66,6 +72,42 @@ impl AppRow {
     /// "System" pseudo app.
     pub fn is_file(&self) -> bool {
         self.path.contains('\\')
+    }
+
+    /// An overlay (schedule or auto-boost) is holding Boost,
+    /// so the Boost button gets the outline style, not the
+    /// filled manual one: the click toggles the manual rule
+    /// and the overlay keeps boosting either way.
+    pub fn boost_held(&self) -> bool {
+        !self.blocked && (self.scheduled == Some(Mode::Boost) || self.autoboosted)
+    }
+
+    /// The Boost button's tooltip, honest about who is
+    /// holding Boost. A click only ever toggles the manual
+    /// rule, so when a schedule or auto-boost holds Boost
+    /// the tip must never promise that clicking stops it —
+    /// with a manual Boost under the overlay it removes the
+    /// manual rule and the overlay carries on, and without
+    /// one it adds a manual rule beside the overlay.
+    pub fn boost_tip(&self) -> &'static str {
+        let manual = self.manual_mode == Mode::Boost;
+        if self.scheduled == Some(Mode::Boost) {
+            if manual {
+                "Boosted by a schedule and a manual rule. Click removes the manual rule; the schedule keeps boosting."
+            } else {
+                "Boosted by a schedule. Click to also set a manual Boost rule; edit the schedule to stop it."
+            }
+        } else if self.autoboosted {
+            if manual {
+                "Boosted by auto-boost and a manual rule. Click removes the manual rule; auto-boost keeps boosting while the game is in front."
+            } else {
+                "Boosted by auto-boost while the game is in front. Click to also set a manual Boost rule; turn auto-boost off in the menu to stop it."
+            }
+        } else if self.mode == Mode::Boost && !self.blocked {
+            "Boosted: its traffic goes first and is never slowed. Click to stop."
+        } else {
+            "Send this app's traffic first and keep Focus from slowing it"
+        }
     }
 
     /// Sort comparison for the Apps table. One pure place, so the
@@ -182,7 +224,8 @@ pub fn remember_order<T>(frozen: &mut Option<Vec<String>>, rows: &[T], key: impl
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Ordered best to worst, so `max` is the worse grade.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Grade {
     APlus,
     A,
@@ -218,6 +261,36 @@ impl Grade {
             Grade::F
         }
     }
+
+    /// Grade for the idle (absolute) ping alone. A quiet
+    /// line at 250 ms is not an A line for games, however
+    /// little load adds to it.
+    pub fn from_idle(idle_ms: f32) -> Self {
+        if idle_ms < 20.0 {
+            Grade::APlus
+        } else if idle_ms < 40.0 {
+            Grade::A
+        } else if idle_ms < 70.0 {
+            Grade::B
+        } else if idle_ms < 120.0 {
+            Grade::C
+        } else if idle_ms < 200.0 {
+            Grade::D
+        } else {
+            Grade::F
+        }
+    }
+
+    /// The grade the user sees: the worse of what load adds
+    /// and where the ping starts. An unknown idle (0, no
+    /// baseline yet) grades on the extra alone.
+    pub fn from_ping(extra_ms: f32, idle_ms: f32) -> Self {
+        if idle_ms > 0.0 {
+            Self::from_extra(extra_ms).max(Self::from_idle(idle_ms))
+        } else {
+            Self::from_extra(extra_ms)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +310,15 @@ pub struct LatencySnap {
     pub guard_on: bool,
     pub guard_mult: f32,
     pub probe_alive: bool,
+    /// A test server has answered at least once since
+    /// probing (re)started. Without it the view cannot
+    /// tell "just started, waiting" from "never answered".
+    pub ever_answered: bool,
+    /// Seconds since the last answer, or since probing
+    /// (re)started when nothing has answered yet. Past a
+    /// few seconds of this, "waiting for replies" stops
+    /// being true and the view says so.
+    pub since_reply_secs: f32,
 }
 
 impl Default for LatencySnap {
@@ -253,7 +335,17 @@ impl Default for LatencySnap {
             guard_on: false,
             guard_mult: 1.0,
             probe_alive: false,
+            ever_answered: false,
+            since_reply_secs: 0.0,
         }
+    }
+}
+
+impl LatencySnap {
+    /// Grade counting the absolute idle ping, not only the
+    /// load-added extra the sampler stored in `grade`.
+    pub fn effective_grade(&self) -> Grade {
+        Grade::from_ping(self.extra_ms, self.idle_ms)
     }
 }
 
@@ -286,8 +378,8 @@ impl TweakId {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            TweakId::NicPower => "Stops the network adapter from dozing mid-game.",
-            TweakId::IntMod => "The adapter reports packets at once instead of batching.",
+            TweakId::NicPower => "Stops the network adapter from dozing mid-game. Restarts the network adapter \u{2014} connection drops for a few seconds.",
+            TweakId::IntMod => "The adapter reports packets at once instead of batching. Restarts the network adapter \u{2014} connection drops for a few seconds.",
             TweakId::GameDvr => "Turns off background recording while you play.",
             TweakId::PowerPlan => "Switches to the high performance plan.",
             TweakId::AppPriority => "Boosted apps get high CPU priority too.",
@@ -457,7 +549,39 @@ mod tests {
             focus_share: None,
             long_hist: std::sync::Arc::default(),
             scheduled: None,
+            autoboosted: false,
         }
+    }
+
+    #[test]
+    fn boost_tip_never_promises_a_click_stops_an_overlay() {
+        let mut a = row("game.exe", 0.0, 0.0, 1);
+        a.mode = Mode::Boost;
+        // Plain manual Boost: click really does stop it.
+        a.manual_mode = Mode::Boost;
+        assert!(a.boost_tip().contains("Click to stop."));
+        assert!(!a.boost_held());
+        // Auto-boost alone: click adds a manual rule.
+        a.manual_mode = Mode::Free;
+        a.autoboosted = true;
+        assert!(a.boost_tip().contains("auto-boost"), "{}", a.boost_tip());
+        assert!(!a.boost_tip().contains("Click to stop."));
+        assert!(a.boost_held());
+        // Manual under auto-boost: click removes the manual
+        // rule and the overlay keeps boosting.
+        a.manual_mode = Mode::Boost;
+        assert!(a.boost_tip().contains("removes the manual rule"));
+        assert!(!a.boost_tip().contains("Click to stop."));
+        // Schedule plus manual, same shape.
+        a.autoboosted = false;
+        a.scheduled = Some(Mode::Boost);
+        assert!(a.boost_tip().contains("schedule keeps boosting"));
+        assert!(a.boost_held());
+        // Nothing holding it and not boosted: the plain offer.
+        a.scheduled = None;
+        a.manual_mode = Mode::Free;
+        a.mode = Mode::Free;
+        assert!(a.boost_tip().starts_with("Send this app's traffic first"));
     }
 
     #[test]
@@ -555,6 +679,27 @@ mod tests {
         assert_eq!(held.as_ref().unwrap()[1].as_ptr(), ptrs[1]);
         remember_order(&mut held, &["ccc"], |r| r);
         assert_eq!(held.as_deref(), Some(["ccc"].map(String::from).as_slice()));
+    }
+
+    #[test]
+    fn grade_counts_the_absolute_ping_not_only_the_extra() {
+        // Quiet but far away: no load-added extra, still
+        // not an A line.
+        assert_eq!(Grade::from_ping(0.0, 15.0), Grade::APlus);
+        assert_eq!(Grade::from_ping(0.0, 35.0), Grade::A);
+        assert_eq!(Grade::from_ping(0.0, 100.0), Grade::C);
+        assert_eq!(Grade::from_ping(0.0, 250.0), Grade::F);
+        // Busy but near: the extra still decides.
+        assert_eq!(Grade::from_ping(300.0, 15.0), Grade::D);
+        assert_eq!(Grade::from_ping(10.0, 15.0), Grade::A);
+        // No baseline yet: extra alone, as before.
+        assert_eq!(Grade::from_ping(0.0, 0.0), Grade::APlus);
+        let snap = LatencySnap {
+            extra_ms: 2.0,
+            idle_ms: 180.0,
+            ..LatencySnap::default()
+        };
+        assert_eq!(snap.effective_grade(), Grade::D);
     }
 
     #[test]

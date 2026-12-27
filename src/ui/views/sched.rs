@@ -80,6 +80,24 @@ pub fn draw(
         ui.tip("Choose this rule");
         bx += bw + sc(8);
     }
+    // Enabled switch, right-aligned on the Rule row and
+    // dead-center in it: a disabled schedule used to be
+    // impossible to re-enable here — Save kept it off and
+    // nothing on the panel said so. The label is part of
+    // the switch rect; the ring hugs the switch itself.
+    let ew = p.text_width("Enabled", p.fonts.text) + sc(8) + sc(36);
+    // A clamped-narrow panel squeezes the label before it
+    // hides the switch: the toggle must stay reachable.
+    let ex = (panel.right() - sc(20) - ew).max(bx + sc(8));
+    let er = Rect::new(ex, cy, (panel.right() - sc(20) - ex).max(0), lay.row_h);
+    if er.w >= sc(36) {
+        chrome::switch_labeled(p, ui, er, "Enabled", draft.enabled, Act::SchedEnabled);
+        ui.tip(if draft.enabled {
+            "This schedule runs in its window. Click to turn it off without deleting it"
+        } else {
+            "This schedule is off and never runs. Click to turn it on"
+        });
+    }
     cy = panel.y + lay.row_tops[1];
 
     // Start and end, typed HH:MM.
@@ -176,6 +194,13 @@ pub fn draw(
             p.fonts.small,
             theme::WARN,
         );
+    } else if !draft.enabled {
+        p.text(
+            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
+            "This schedule is off: it never runs until Enabled is on.",
+            p.fonts.small,
+            theme::WARN,
+        );
     } else {
         p.text(
             Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
@@ -194,9 +219,9 @@ pub fn draw(
         ui,
         sr,
         "Save schedule",
-        Act::ConfirmAccept,
+        Act::SchedSave,
         if invalid {
-            chrome::BtnStyle::Ghost
+            chrome::BtnStyle::Disabled
         } else {
             chrome::BtnStyle::On
         },
@@ -212,7 +237,7 @@ pub fn draw(
         ui,
         Rect::new(sr.x - sc(8) - cw, by, cw, lay.button_h),
         "Cancel",
-        Act::ConfirmCancel,
+        Act::SchedCancel,
         chrome::BtnStyle::Ghost,
     );
     ui.tip("Close without saving");
@@ -574,6 +599,27 @@ mod tests {
         assert_eq!(d.end_min, 1380);
         assert_eq!(d.days, 0x7f);
         assert!(d.enabled);
+    }
+
+    #[test]
+    fn draft_keeps_a_disabled_schedule_disabled_until_toggled() {
+        // The Enabled switch flips draft.enabled; opening
+        // the editor alone must not silently re-enable (or
+        // keep hiding) an off schedule.
+        let mut existing = Schedule {
+            path: "c:\\steam.exe".into(),
+            mode: Mode::Limit,
+            start_min: 600,
+            end_min: 700,
+            days: 0x1f,
+            enabled: false,
+        };
+        let mut d = draft_for(std::slice::from_ref(&existing), "c:\\steam.exe");
+        assert!(!d.enabled);
+        d.enabled = !d.enabled;
+        assert!(d.enabled);
+        existing.enabled = true;
+        assert_eq!(d, existing);
     }
 
     #[test]

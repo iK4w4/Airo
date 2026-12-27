@@ -2,7 +2,7 @@
 //! left-click
 //! toggle, right-click menu, TaskbarCreated re-add.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -111,20 +111,121 @@ pub fn raw_icon() -> HICON {
     }
 }
 
-pub fn add(hwnd: HWND) {
+/// Whether the icon is in the tray after an add attempt:
+/// the add landed, or a stale icon from an Explorer restart
+/// was already there and the modify landed on it.
+fn tray_add_ok(add_rc: i32, modify_rc: Option<i32>) -> bool {
+    add_rc != 0 || modify_rc.is_some_and(|rc| rc != 0)
+}
+
+/// Put the icon in the tray; true only when it is provably
+/// there. The result used to be recorded as success either
+/// way, so a refused add left no icon, no retry, and a
+/// window that could hide to a tray that held nothing.
+/// Callers that hide the window must check this (and retry
+/// the add) instead of hiding on a false.
+fn try_add(hwnd: HWND) -> bool {
     let mut nid = icon_data(hwnd);
-    unsafe {
+    let ok = unsafe {
         // A stale icon from an Explorer restart may still exist.
-        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let add_rc = Shell_NotifyIconW(NIM_ADD, &nid);
+        let modify_rc = if add_rc == 0 {
+            Some(Shell_NotifyIconW(NIM_MODIFY, &nid))
+        } else {
+            None
+        };
+        let ok = tray_add_ok(add_rc, modify_rc);
+        if ok {
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &nid);
         }
-        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        ok
+    };
+    if ok {
+        ICON_ADDED.store(true, Ordering::Relaxed);
     }
-    ICON_ADDED.store(true, Ordering::Relaxed);
+    ok
+}
+
+/// Retry state for a refused add: the window that wants the
+/// icon, and a generation bumped by every new request and by
+/// remove(), so a stale retry never re-adds after quit.
+static RETRY_HWND: AtomicUsize = AtomicUsize::new(0);
+static RETRY_GEN: AtomicU64 = AtomicU64::new(0);
+static RETRYING: AtomicBool = AtomicBool::new(false);
+
+/// How many retry attempts, and how far apart: about fifteen
+/// seconds of Explorer coming back, then give up until the
+/// next add (hide, or the next TaskbarCreated).
+fn retry_attempts() -> u32 {
+    30
+}
+
+pub fn add(hwnd: HWND) -> bool {
+    if try_add(hwnd) {
+        return true;
+    }
+    ICON_ADDED.store(false, Ordering::Relaxed);
+    // One attempt used to be all there was: TaskbarCreated
+    // fires while Explorer is still coming back, a refused
+    // re-add then lost the icon for the whole session — and
+    // a hidden window with no icon is stranded. Retry on a
+    // side thread, bounded, so the UI never blocks on it.
+    // The caller still sees this attempt's false (hide()
+    // stays open), and the icon lands when Explorer accepts
+    // it.
+    RETRY_HWND.store(hwnd as usize, Ordering::Relaxed);
+    RETRY_GEN.fetch_add(1, Ordering::Relaxed);
+    if RETRYING.swap(true, Ordering::Relaxed) {
+        return false; // The running retry picks the new request up.
+    }
+    std::thread::spawn(move || {
+        let mut seen_gen = RETRY_GEN.load(Ordering::Relaxed);
+        'retry: loop {
+            let mut attempts = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let gen = RETRY_GEN.load(Ordering::Relaxed);
+                if gen != seen_gen {
+                    // A newer request (or a remove) superseded
+                    // this one: restart the budget for it.
+                    seen_gen = gen;
+                    attempts = 0;
+                }
+                let hwnd = RETRY_HWND.load(Ordering::Relaxed);
+                if hwnd == 0 || attempts >= retry_attempts() {
+                    break;
+                }
+                if unsafe { IsWindow(hwnd as HWND) } == 0 {
+                    break;
+                }
+                attempts += 1;
+                if try_add(hwnd as HWND) {
+                    break;
+                }
+            }
+            // A request that landed while this thread was on
+            // its way out saw RETRYING still set and spawned
+            // nothing: pick it up instead of dropping it.
+            if RETRY_HWND.load(Ordering::Relaxed) != 0
+                && !ICON_ADDED.load(Ordering::Relaxed)
+                && RETRY_GEN.load(Ordering::Relaxed) != seen_gen
+            {
+                seen_gen = RETRY_GEN.load(Ordering::Relaxed);
+                continue 'retry;
+            }
+            break;
+        }
+        RETRYING.store(false, Ordering::Relaxed);
+    });
+    false
 }
 
 pub fn remove(hwnd: HWND) {
+    // Cancel any retry first: it must never re-add the icon
+    // behind a quit.
+    RETRY_HWND.store(0, Ordering::Relaxed);
+    RETRY_GEN.fetch_add(1, Ordering::Relaxed);
     if ICON_ADDED.swap(false, Ordering::Relaxed) {
         let nid = icon_data(hwnd);
         unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
@@ -162,7 +263,7 @@ pub fn menu(hwnd: HWND, tray_on: bool) -> Option<u32> {
             m,
             MF_STRING | if tray_on { MF_CHECKED } else { MF_UNCHECKED },
             ID_TRAY,
-            wide("Minimize to tray").as_ptr(),
+            wide("Keep running in the tray when closed").as_ptr(),
         );
         AppendMenuW(m, MF_STRING, ID_REMOVE, wide("Remove all rules").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
@@ -189,5 +290,29 @@ pub fn menu(hwnd: HWND, tray_on: bool) -> Option<u32> {
             ID_REMOVE => Some(4),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_add_is_not_recorded_as_success() {
+        // Add landed: no modify needed.
+        assert!(tray_add_ok(1, None));
+        // Add refused, modify landed on the stale icon.
+        assert!(tray_add_ok(0, Some(1)));
+        // Both refused: no icon, whatever the caller hoped.
+        assert!(!tray_add_ok(0, Some(0)));
+        assert!(!tray_add_ok(0, None));
+    }
+
+    #[test]
+    fn a_refused_add_retries_bounded_not_forever() {
+        // About fifteen seconds of 500 ms retries: long
+        // enough for Explorer to come back after a restart,
+        // never an unbounded thread.
+        assert_eq!(retry_attempts(), 30);
     }
 }

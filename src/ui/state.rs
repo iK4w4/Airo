@@ -94,9 +94,19 @@ pub enum Act {
     UpdateCancel,
     /// Banner ✕: dismiss this version for good.
     UpdateBannerDismiss,
-    /// Confirm-dialog buttons.
+    /// Confirm/text prompt: its field and buttons. The
+    /// schedule editor's Save/Cancel are their own acts
+    /// below — sharing ConfirmAccept/ConfirmCancel made
+    /// keyboard focus identity collide across the layers,
+    /// so a prompt's focused Save could resolve to the
+    /// editor's Save once the prompt closed.
+    PromptField,
     ConfirmAccept,
     ConfirmCancel,
+    /// Schedule editor: save / close / enabled switch.
+    SchedSave,
+    SchedCancel,
+    SchedEnabled,
     None,
 }
 
@@ -112,6 +122,14 @@ pub struct Region {
     /// focus ring stays inside it: a half-scrolled row's ring
     /// must not paint over the headings or the status bar.
     pub clip: Option<Rect>,
+    /// The list clip cut this region (or its ring) to less
+    /// than its full height: a half-scrolled row. It still
+    /// clicks where it shows, but it is no Tab stop and
+    /// takes no focus ring — the ring around a sliced
+    /// button read as a broken control. Recorded at push
+    /// time, because the clipped rect alone cannot tell a
+    /// sliced row from one that ends exactly at the clip.
+    pub sliced: bool,
     /// The exact control the focus ring hugs, when it is
     /// smaller than the clickable rect: a switch inside its
     /// labeled row, the name inside a list row, a banner's
@@ -349,12 +367,18 @@ impl UiState {
     /// the ring until Tab is used again. Without this, focus
     /// stayed on whatever Tab last touched, so Enter/Space
     /// after clicking elsewhere re-fired that stale control.
-    /// Clicking empty space moves nothing, only hides the ring.
+    /// Clicking empty space (no region, or a region with no
+    /// act) clears focus outright: keeping it hidden left
+    /// Enter re-firing a control the user had clicked away
+    /// from, with no ring to warn them.
     pub fn focus_from_click(&mut self, hit: Option<usize>, act: &Act) {
         self.focus_visible = false;
         if *act != Act::None {
             self.focus = hit;
             self.focus_act = Some(act.clone());
+        } else {
+            self.focus = None;
+            self.focus_act = None;
         }
     }
 
@@ -403,15 +427,17 @@ impl UiState {
     }
 
     /// The Tab stops on screen: real actions in the topmost
-    /// open layer, one per control. When two regions share
-    /// an act (an Apps row and its name), the LAST one is
-    /// the stop — the name, not the full-width row whose
-    /// ring ran off both window edges.
+    /// open layer, one per control, in reading order. When
+    /// two regions share an act (an Apps row and its name),
+    /// the LAST one is the stop — the name, not the
+    /// full-width row whose ring ran off both window edges.
+    /// A region the list clip sliced to less than its full
+    /// height is no stop at all: Tab used to land on a
+    /// half-scrolled row and ring the visible slice.
     pub fn focusable(&self) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
-        // (filled below; update dialog order applied after)
         for (i, r) in self.regions.iter().enumerate() {
-            if !self.in_top(i) || r.act == Act::None || r.rect.w <= 0 || r.rect.h <= 0 {
+            if !self.in_top(i) || r.act == Act::None || r.rect.w <= 0 || r.rect.h <= 0 || r.sliced {
                 continue;
             }
             if let Some(prev) = out.iter().position(|&j| self.regions[j].act == r.act) {
@@ -431,18 +457,52 @@ impl UiState {
                 _ => 4,
             };
             out.sort_by_key(|&i| rank(&self.regions[i].act));
+            return out;
         }
-        out
+        // Reading order, not paint order: paint order put
+        // the header menu first, walked the toolbar right
+        // to left, and reached the status bar's Github
+        // before its Telegram. Controls whose centers sit
+        // on one row (within a scaled tolerance of the
+        // row's first center) order left to right; rows
+        // order top to bottom, so a heading stop comes
+        // before the rows under it.
+        let center2 = |i: usize| {
+            let r = self.regions[i].rect;
+            2 * r.y + r.h
+        };
+        let tol2 = 2 * sc(12, self.scale).max(1);
+        out.sort_by_key(|&i| (center2(i), self.regions[i].rect.x, i));
+        let mut ordered: Vec<usize> = Vec::with_capacity(out.len());
+        let mut row: Vec<usize> = Vec::new();
+        let mut row_center = 0;
+        for i in out {
+            if !row.is_empty() && center2(i) - row_center > tol2 {
+                row.sort_by_key(|&j| (self.regions[j].rect.x, center2(j), j));
+                ordered.append(&mut row);
+            }
+            if row.is_empty() {
+                row_center = center2(i);
+            }
+            row.push(i);
+        }
+        row.sort_by_key(|&j| (self.regions[j].rect.x, center2(j), j));
+        ordered.append(&mut row);
+        ordered
     }
 
     /// The region a focused act rings, anchors its menu at
     /// and answers Enter from: the last region carrying it
     /// in the topmost open layer (the name, not the row).
+    /// A sliced region answers none of those: while the
+    /// clip cuts it, the ring stays off and Enter does not
+    /// fire it blind, exactly like a row scrolled fully
+    /// away. The focus identity itself is kept, so both
+    /// return once it scrolls back into full view.
     pub fn region_for_act(&self, act: &Act) -> Option<usize> {
-        self.regions
-            .iter()
-            .enumerate()
-            .rposition(|(i, r)| self.in_top(i) && &r.act == act && r.rect.w > 0 && r.rect.h > 0)
+        self.regions.iter().enumerate().rposition(|(i, r)| {
+            self.in_top(i) && &r.act == act && r.rect.w > 0 && r.rect.h > 0 && !r.sliced
+        })
     }
 
     pub fn begin_paint(&mut self) {
@@ -472,9 +532,10 @@ impl UiState {
     }
 
     pub fn push(&mut self, rect: Rect, act: Act) {
-        let rect = self.clipped(rect);
+        let clipped = self.clipped(rect);
         self.regions.push(Region {
-            rect,
+            sliced: clipped.h < rect.h,
+            rect: clipped,
             act,
             ctx: None,
             tip: None,
@@ -487,22 +548,28 @@ impl UiState {
     /// (the exact control inside it) instead of the whole
     /// rect. See the field.
     pub fn push_ring(&mut self, rect: Rect, act: Act, ring: Rect) {
-        let rect = self.clipped(rect);
-        let ring = self.clipped(ring);
+        let clipped = self.clipped(rect);
+        let ring_clipped = self.clipped(ring);
         self.regions.push(Region {
-            rect,
+            // Either box losing height to the clip slices
+            // the control: some views hand over a rect they
+            // already intersected with the list, and only
+            // the ring still shows the cut.
+            sliced: clipped.h < rect.h || ring_clipped.h < ring.h,
+            rect: clipped,
             act,
             ctx: None,
             tip: None,
             clip: self.clip,
-            ring: Some(ring),
+            ring: Some(ring_clipped),
         });
     }
 
     pub fn push_ctx(&mut self, rect: Rect, act: Act, ctx: Act) {
-        let rect = self.clipped(rect);
+        let clipped = self.clipped(rect);
         self.regions.push(Region {
-            rect,
+            sliced: clipped.h < rect.h,
+            rect: clipped,
             act,
             ctx: Some(ctx),
             tip: None,
@@ -687,8 +754,79 @@ mod tests {
             ctx: None,
             tip: None,
             clip: None,
+            sliced: false,
             ring: None,
         }
+    }
+
+    #[test]
+    fn tab_stops_skip_rows_the_clip_sliced() {
+        let mut ui = UiState::new();
+        ui.clip = Some(Rect::new(0, 100, 900, 200));
+        // Half above the list: only its lower half shows.
+        ui.push(Rect::new(52, 76, 200, 48), Act::AppDetail("a".into()));
+        // Ends exactly at the clip top edge from inside:
+        // fully visible, stays a stop.
+        ui.push(Rect::new(52, 100, 200, 48), Act::AppDetail("b".into()));
+        // Half below the list bottom (300).
+        ui.push(Rect::new(52, 276, 200, 48), Act::AppDetail("c".into()));
+        // No clip: a short region is a whole region.
+        ui.clip = None;
+        ui.push(Rect::new(52, 320, 200, 24), Act::AppDetail("d".into()));
+        assert!(ui.regions[0].sliced && ui.regions[2].sliced);
+        assert!(!ui.regions[1].sliced && !ui.regions[3].sliced);
+        assert_eq!(ui.focusable(), vec![1, 3]);
+        // A focused row that scrolls into the slice keeps
+        // its identity but rings and fires nothing.
+        assert_eq!(ui.region_for_act(&Act::AppDetail("a".into())), None);
+        assert_eq!(ui.region_for_act(&Act::AppDetail("b".into())), Some(1));
+    }
+
+    #[test]
+    fn tab_order_reads_top_to_bottom_left_to_right() {
+        // Paint order as the views push it: the header menu
+        // first, the toolbar right to left, the heading
+        // after the row buttons, Github before Telegram.
+        let mut ui = UiState::new();
+        ui.regions = vec![
+            region(Act::AppMenuMain, Rect::new(850, 14, 32, 28)),
+            region(Act::Tab(Tab::Apps), Rect::new(20, 14, 60, 28)),
+            region(Act::Tab(Tab::Conns), Rect::new(90, 14, 60, 28)),
+            region(Act::Focus, Rect::new(700, 70, 120, 28)),
+            region(Act::SearchFocus, Rect::new(20, 70, 200, 28)),
+            region(Act::Block("a".into()), Rect::new(800, 150, 58, 28)),
+            region(Act::Sort(SortKey::Name), Rect::new(52, 118, 60, 20)),
+            region(Act::AppDetail("a".into()), Rect::new(52, 140, 200, 48)),
+            region(Act::Github, Rect::new(820, 560, 24, 24)),
+            region(Act::Telegram, Rect::new(780, 560, 24, 24)),
+        ];
+        assert_eq!(
+            ui.focusable(),
+            vec![1, 2, 0, 4, 3, 6, 7, 5, 9, 8],
+            "tabs then menu, search then Focus, heading, row, Telegram then Github"
+        );
+    }
+
+    #[test]
+    fn clicking_empty_space_clears_focus() {
+        let mut ui = UiState::new();
+        ui.focus = Some(3);
+        ui.focus_act = Some(Act::Guard);
+        ui.focus_visible = true;
+        ui.focus_from_click(None, &Act::None);
+        assert_eq!(ui.focus, None);
+        assert_eq!(ui.focus_act, None);
+        assert!(!ui.focus_visible);
+        // A region with no act clears it too; a real act
+        // takes focus with the ring hidden.
+        ui.focus_act = Some(Act::Guard);
+        ui.focus_from_click(Some(1), &Act::None);
+        assert_eq!(ui.focus_act, None);
+        ui.focus_visible = true;
+        ui.focus_from_click(Some(2), &Act::Guard);
+        assert_eq!(ui.focus, Some(2));
+        assert_eq!(ui.focus_act, Some(Act::Guard));
+        assert!(!ui.focus_visible);
     }
 
     #[test]
@@ -738,7 +876,7 @@ mod tests {
             region(Act::Mode("a".into(), Mode::Boost), Rect::new(0, 0, 50, 30)),
             region(Act::ScheduleEdit("a".into()), Rect::new(60, 0, 50, 30)),
             region(Act::SchedDay(1), Rect::new(0, 40, 30, 30)),
-            region(Act::ConfirmAccept, Rect::new(40, 40, 50, 30)),
+            region(Act::SchedSave, Rect::new(40, 40, 50, 30)),
             region(Act::ConfirmAccept, Rect::new(0, 80, 50, 30)),
             region(Act::ConfirmCancel, Rect::new(60, 80, 50, 30)),
             region(Act::Github, Rect::new(0, 120, 20, 20)),
@@ -754,8 +892,9 @@ mod tests {
         assert_eq!(ui.region_for_act(&Act::Mode("a".into(), Mode::Boost)), None);
         assert_eq!(ui.hit_top(10, 10), None);
         assert_eq!(ui.hit_top(50, 50), Some(3));
-        // Prompt over both: only its buttons, and its
-        // ConfirmAccept is the prompt's, not the editor's.
+        // Prompt over both: only its buttons. The editor's
+        // Save is its own act, so a focused prompt Save can
+        // never resolve to it once the prompt closes.
         ui.prompt = Some(Prompt::Text {
             title: "t".into(),
             hint: "h".into(),
@@ -766,6 +905,7 @@ mod tests {
         ui.prompt_range = Some((4, 6));
         assert_eq!(ui.focusable(), vec![4, 5]);
         assert_eq!(ui.region_for_act(&Act::ConfirmAccept), Some(4));
+        assert_eq!(ui.region_for_act(&Act::SchedSave), None);
         assert_eq!(ui.hit_top(50, 50), None);
         // Prompt closed, editor still up; then detail alone;
         // then nothing: every region answers again.
@@ -774,9 +914,9 @@ mod tests {
         ui.sched_edit = None;
         assert_eq!(ui.focusable(), vec![0, 1]);
         ui.detail = None;
-        // No overlay: everything, one stop per act (the two
-        // ConfirmAccepts dedupe to the last).
-        assert_eq!(ui.focusable(), vec![0, 1, 2, 4, 5, 6]);
+        // No overlay: everything, one stop per act; the
+        // editor Save and the prompt Save are two stops.
+        assert_eq!(ui.focusable(), vec![0, 1, 2, 3, 4, 5, 6]);
         // A layer that just opened, before its first paint,
         // answers with nothing rather than everything.
         ui.sched_edit = Some("a".into());

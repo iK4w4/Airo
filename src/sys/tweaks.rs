@@ -22,6 +22,16 @@ const HIGH_PERF: GUID = GUID {
     data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c],
 };
 
+/// Balanced: where restore lands when the recorded original
+/// scheme no longer exists, instead of stranding the PC on
+/// High performance with the record kept forever.
+const BALANCED: GUID = GUID {
+    data1: 0x381b4222,
+    data2: 0xf694,
+    data3: 0x41f0,
+    data4: [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e],
+};
+
 // Named in core::config, beside the restore-point reader that
 // only honours lines in the shape these tweaks record.
 use crate::core::config::{DVR_KEY, DVR_KEY2};
@@ -44,6 +54,11 @@ pub struct Tweaks {
     /// A restore-point copy existed but could not be read:
     /// persist must not replace or delete it this run.
     restore_blocked: bool,
+    /// Unreadable restore-point lines past the kept cap were
+    /// dropped at load: persist must not rewrite the file
+    /// without them, so saves (and therefore applies) block
+    /// this run and the file stays exactly as found.
+    kept_overflow: bool,
 }
 
 fn guid_bytes(g: &GUID) -> Vec<u8> {
@@ -66,11 +81,11 @@ fn guid_from(b: &[u8]) -> Option<GUID> {
     })
 }
 
-/// A scheme's friendly name bytes, or None when the scheme
-/// does not exist (or its name cannot be read). Compared
-/// byte for byte: a duplicate inherits High performance's
-/// name in whatever language Windows reports it.
-fn scheme_friendly_name(g: &GUID) -> Option<Vec<u8>> {
+/// A scheme's friendly name, or None when the scheme does
+/// not exist (or its name cannot be read). Compared exact:
+/// Airo's duplicate carries its own stamped name (see
+/// core::config::airo_plan_name), never High performance's.
+fn scheme_friendly_name(g: &GUID) -> Option<String> {
     unsafe {
         let mut buf = vec![0u8; 1_024];
         let mut len = buf.len() as u32;
@@ -98,7 +113,110 @@ fn scheme_friendly_name(g: &GUID) -> Option<Vec<u8>> {
             return None;
         }
         buf.truncate(len as usize);
-        Some(buf)
+        let units: Vec<u16> = buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Some(super::from_wide(&units))
+    }
+}
+
+/// Stamp `name` on a scheme Airo just created, proven by
+/// read-back. A duplicate that cannot be stamped is not
+/// used: restore could never prove it Airo's, so it would
+/// leak undeletable.
+fn stamp_scheme_name(g: &GUID, name: &str) -> bool {
+    let wide_name = super::wide(name);
+    let bytes: Vec<u8> = wide_name.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let rc = unsafe {
+        PowerWriteFriendlyName(
+            std::ptr::null_mut(),
+            g,
+            std::ptr::null(),
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    rc == 0 && scheme_friendly_name(g).as_deref() == Some(name)
+}
+
+/// Whether a scheme exists, by enumeration: Some(false) is
+/// proven gone (the recorded original was deleted), None
+/// is "could not tell" and must not be treated as gone.
+fn scheme_exists(g: &GUID) -> Option<bool> {
+    let want = guid_bytes(g);
+    let mut index = 0u32;
+    loop {
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            PowerEnumerate(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                ACCESS_SCHEME,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        match rc {
+            0 => {
+                if len == 16 && buf[..] == want[..] {
+                    return Some(true);
+                }
+                index += 1;
+                // Schemes are a handful; a runaway index is
+                // an enumeration that never ends, not proof.
+                if index > 4_096 {
+                    return None;
+                }
+            }
+            // ERROR_NO_MORE_ITEMS: the list is complete.
+            259 => return Some(false),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a duplicate's record may be dropped after a
+/// delete attempt: the delete succeeded, or enumeration
+/// proves the scheme gone anyway. A refused delete with
+/// the scheme still there (or unprovable) keeps the
+/// record, so heal retries and apply reuses instead of
+/// the scheme leaking with no record at all.
+fn dup_record_cleared(delete_rc: u32, exists_after: Option<bool>) -> bool {
+    delete_rc == 0 || exists_after == Some(false)
+}
+
+/// Delete a scheme Airo created, proven: (record may be
+/// dropped, raw result). The fresh-duplicate failure
+/// paths used to delete unchecked and drop the record
+/// either way, leaking the scheme undeletable-by-record
+/// whenever the delete was refused.
+fn delete_dup(g: &GUID) -> (bool, u32) {
+    let rc = unsafe { PowerDeleteScheme(std::ptr::null_mut(), g) };
+    let exists_after = if rc == 0 { None } else { scheme_exists(g) };
+    (dup_record_cleared(rc, exists_after), rc)
+}
+
+/// The active scheme's GUID bytes, or None when Windows
+/// will not say.
+fn active_scheme() -> Option<Vec<u8>> {
+    unsafe {
+        let mut now: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(std::ptr::null_mut(), &mut now) != 0 || now.is_null() {
+            if !now.is_null() {
+                windows_sys::Win32::Foundation::LocalFree(now as *mut _);
+            }
+            return None;
+        }
+        let bytes = guid_bytes(&*now);
+        windows_sys::Win32::Foundation::LocalFree(now as *mut _);
+        Some(bytes)
     }
 }
 
@@ -156,6 +274,7 @@ impl Tweaks {
             priority_orig: HashMap::new(),
             kept_lines: Vec::new(),
             restore_blocked: false,
+            kept_overflow: false,
             rows,
         };
         t.load_and_heal();
@@ -200,9 +319,18 @@ impl Tweaks {
         // Driver-property classification per adapter key,
         // read once: asking the registry again for every
         // snapshot line multiplied the work by the line count.
-        let mut param_cache: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
+        let mut param_cache: HashMap<String, Vec<(String, bool, bool, String)>> = HashMap::new();
         for line in text.lines() {
             let mut recognised = false;
+            if line
+                .strip_prefix("seq ")
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+            {
+                // Persist's freshness stamp (normally stripped
+                // before this text is handed over): recognised
+                // and dropped, the next save stamps a fresh one.
+                continue;
+            }
             if let Some(mut s) = Snapshot::parse(line) {
                 if let Some(id) = id_for_snap(&s, &mut param_cache) {
                     // Heal under the canonical predefined root,
@@ -295,9 +423,16 @@ impl Tweaks {
                 }
             }
         }
-        if dropped_kept > 0 {
+        if crate::core::config::kept_overflow_blocks_save(dropped_kept) {
+            // The dropped lines would be erased by the next
+            // persist rewriting the file without them. Block
+            // saves this run instead: recognised points still
+            // heal below, the file stays exactly as found,
+            // and no tweak applies on top of a record Airo
+            // cannot fully preserve.
+            self.kept_overflow = true;
             self.store.log_line(&format!(
-                "{dropped_kept} unreadable tweak restore-point lines past the cap could not be kept"
+                "{dropped_kept} unreadable tweak restore-point lines past the cap; the file was left untouched and tweaks are blocked this run"
             ));
         }
         if !self.kept_lines.is_empty() {
@@ -359,6 +494,12 @@ impl Tweaks {
         if self.restore_blocked {
             self.store
                 .log_line("tweak restore points not saved: the existing file could not be read");
+            return false;
+        }
+        if self.kept_overflow {
+            self.store.log_line(
+                "tweak restore points not saved: unreadable lines past the cap would be erased",
+            );
             return false;
         }
         let mut out = String::new();
@@ -528,8 +669,17 @@ impl Tweaks {
                 };
                 if hit {
                     if let Some(off) = off_value(&p) {
-                        snaps.push(reg::snapshot(HKEY_LOCAL_MACHINE, key, &p.name)?);
-                        writes.push((key.clone(), p.name.clone(), off));
+                        let snap = reg::snapshot(HKEY_LOCAL_MACHINE, key, &p.name)?;
+                        // An original whose kind contradicts
+                        // the driver's declared type would be
+                        // refused at heal, so the property is
+                        // left exactly as it is instead of
+                        // written with no way back.
+                        let orig = snap.orig.as_ref().map(|v| (v.kind, v.bytes.len()));
+                        if crate::core::config::adapter_kind_ok(&p.ptype, orig) {
+                            snaps.push(snap);
+                            writes.push((key.clone(), p.name.clone(), off));
+                        }
                     }
                 }
             }
@@ -585,26 +735,36 @@ impl Tweaks {
             return Err(fail(self, e));
         }
         // Drivers can rewrite properties at init: settle, verify,
-        // rewrite once if needed, verify again.
+        // rewrite if needed, and verify after the last rewrite
+        // too — rolling back on a rewrite that had actually
+        // landed tore down a working tweak.
         std::thread::sleep(std::time::Duration::from_millis(500));
-        for _ in 0..2 {
-            let mut bad = Vec::new();
-            for (k, n, v) in &writes {
-                if super::nic::read(k, n).as_ref() != Some(v) {
-                    bad.push((k.clone(), n.clone(), v.clone()));
+        let bad: std::cell::RefCell<Vec<(String, String, Val)>> =
+            std::cell::RefCell::new(Vec::new());
+        let settled = crate::core::config::settle_verified(
+            || {
+                let mut bad = bad.borrow_mut();
+                bad.clear();
+                for (k, n, v) in &writes {
+                    if super::nic::read(k, n).as_ref() != Some(v) {
+                        bad.push((k.clone(), n.clone(), v.clone()));
+                    }
                 }
-            }
-            if bad.is_empty() {
-                return Ok(if id == TweakId::NicPower {
-                    "Adapter never sleeps".into()
-                } else {
-                    "Interrupts reported at once".into()
-                });
-            }
-            for (k, n, v) in &bad {
-                let _ = super::nic::write(k, n, v);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(400));
+                bad.is_empty()
+            },
+            || {
+                for (k, n, v) in bad.borrow().iter() {
+                    let _ = super::nic::write(k, n, v);
+                }
+            },
+            || std::thread::sleep(std::time::Duration::from_millis(400)),
+        );
+        if settled {
+            return Ok(if id == TweakId::NicPower {
+                "Adapter never sleeps".into()
+            } else {
+                "Interrupts reported at once".into()
+            });
         }
         let clean = rollback(&snaps);
         let _ = super::nic::restart(guid);
@@ -617,10 +777,7 @@ impl Tweaks {
 
     fn apply_plan(&mut self) -> Result<String, String> {
         unsafe {
-            let mut cur: *mut GUID = std::ptr::null_mut();
-            if PowerGetActiveScheme(std::ptr::null_mut(), &mut cur) != 0 || cur.is_null() {
-                return Err("cannot read the active power plan".into());
-            }
+            let cur_bytes = active_scheme().ok_or("cannot read the active power plan")?;
             // First capture wins: a re-apply while the tweak
             // is already on must not overwrite the true
             // original with the plan Airo itself set — the
@@ -631,18 +788,15 @@ impl Tweaks {
             // active plan is already ours; switching to the
             // stock scheme and verifying against the duplicate
             // used to tear the working tweak down.
-            let cur_bytes = guid_bytes(&*cur);
             if !captured_now
                 && (Some(&cur_bytes) == self.plan_dup.as_ref()
                     || cur_bytes == guid_bytes(&HIGH_PERF))
             {
-                windows_sys::Win32::Foundation::LocalFree(cur as *mut _);
                 return Ok("High performance plan".into());
             }
             if captured_now {
                 self.plan_orig = Some(cur_bytes);
             }
-            windows_sys::Win32::Foundation::LocalFree(cur as *mut _);
             // The restore point is on disk before the switch, so
             // a crash mid-apply still heals next launch. If it
             // cannot be saved, the plan is not switched.
@@ -654,61 +808,155 @@ impl Tweaks {
                     "could not save the restore point, so the tweak was not applied".into(),
                 );
             }
-            let mut rc = PowerSetActiveScheme(std::ptr::null_mut(), &HIGH_PERF);
-            if rc != 0 {
-                let mut dup: *mut GUID = std::ptr::null_mut();
-                rc = PowerDuplicateScheme(std::ptr::null_mut(), &HIGH_PERF, &mut dup);
-                if rc != 0 || dup.is_null() {
-                    if captured_now {
-                        self.plan_orig = None;
-                        self.persist();
-                    }
-                    return Err(format!("high performance plan unavailable ({rc})"));
+            // A failed apply that never switched plans drops
+            // only an original captured by this call; a true
+            // original from an earlier apply stays.
+            let abandon = |t: &mut Self| {
+                if captured_now {
+                    t.plan_orig = None;
+                    t.persist();
                 }
-                self.plan_dup = Some(guid_bytes(&*dup));
-                if !self.persist() {
-                    // The duplicate exists but its record does
-                    // not: delete the scheme just made rather
-                    // than switch to one heal cannot clean up.
-                    PowerDeleteScheme(std::ptr::null_mut(), dup);
+            };
+            let want: Vec<u8>;
+            if PowerSetActiveScheme(std::ptr::null_mut(), &HIGH_PERF) == 0 {
+                want = guid_bytes(&HIGH_PERF);
+            } else if let Some(d) = self.plan_dup.clone() {
+                // Stock scheme unavailable and a duplicate is
+                // already on record (retained because its
+                // delete failed or it could not be proven
+                // Airo's): reuse it, never overwrite its
+                // record with a second duplicate and leak the
+                // first. Reuse needs the scheme to still be a
+                // High performance copy — Airo's stamped name,
+                // or the inherited name a legacy duplicate
+                // carries (switching to that is safe; deleting
+                // it still is not, see restore_plan). Anything
+                // else is not switched to and not overwritten.
+                let Some(g) = guid_from(&d) else {
                     self.plan_dup = None;
-                    if captured_now {
-                        self.plan_orig = None;
-                        self.persist();
-                    }
-                    windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
+                    return self.apply_plan_fresh_dup(captured_now);
+                };
+                if scheme_exists(&g) == Some(false) {
+                    // Proven gone: the record is spent, a fresh
+                    // duplicate may take its place.
+                    self.plan_dup = None;
+                    return self.apply_plan_fresh_dup(captured_now);
+                }
+                let name = scheme_friendly_name(&g);
+                let reusable = name.as_deref().is_some_and(|n| {
+                    crate::core::config::plan_dup_name_ok(&d, n)
+                        || scheme_friendly_name(&HIGH_PERF).as_deref() == Some(n)
+                });
+                if !reusable {
+                    abandon(self);
                     return Err(
-                        "could not save the restore point, so the tweak was not applied".into(),
+                        "the recorded duplicate power plan could not be proven Airo's, so the tweak was not applied"
+                            .into(),
                     );
                 }
-                rc = PowerSetActiveScheme(std::ptr::null_mut(), dup);
+                let rc = PowerSetActiveScheme(std::ptr::null_mut(), &g);
                 if rc != 0 {
-                    // Delete the duplicate we just made; never
-                    // leak a scheme into Windows, and never drop
-                    // a true original captured by an earlier apply.
-                    PowerDeleteScheme(std::ptr::null_mut(), dup);
-                    self.plan_dup = None;
-                    if captured_now {
-                        self.plan_orig = None;
-                    }
-                    self.persist();
-                    windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
+                    abandon(self);
                     return Err(format!("cannot switch plan ({rc})"));
                 }
+                want = d;
+            } else {
+                return self.apply_plan_fresh_dup(captured_now);
+            }
+            // Verify what Windows actually has, against the
+            // scheme this call switched to — a retained
+            // duplicate on record is not the target when the
+            // stock scheme took the switch.
+            if active_scheme().as_ref() != Some(&want) {
+                let _ = self.restore_plan();
+                return Err("plan read-back differs".into());
+            }
+            Ok("High performance plan".into())
+        }
+    }
+
+    /// Duplicate High performance, stamp it with Airo's own
+    /// name, record it, switch to it, verify. Only reached
+    /// with no usable duplicate already on record.
+    fn apply_plan_fresh_dup(&mut self, captured_now: bool) -> Result<String, String> {
+        unsafe {
+            let mut dup: *mut GUID = std::ptr::null_mut();
+            let rc = PowerDuplicateScheme(std::ptr::null_mut(), &HIGH_PERF, &mut dup);
+            if rc != 0 || dup.is_null() {
+                if captured_now {
+                    self.plan_orig = None;
+                    self.persist();
+                }
+                return Err(format!("high performance plan unavailable ({rc})"));
+            }
+            let dup_bytes = guid_bytes(&*dup);
+            self.plan_dup = Some(dup_bytes.clone());
+            if !self.persist() {
+                // The duplicate exists but its record does
+                // not: delete the scheme just made rather
+                // than switch to one heal cannot clean up.
+                // Only a proven delete drops the record; a
+                // refused one keeps it in memory (and the
+                // persist below retries the save), so the
+                // scheme is never leaked recordless.
+                if delete_dup(&*dup).0 {
+                    self.plan_dup = None;
+                }
+                if captured_now {
+                    self.plan_orig = None;
+                }
+                self.persist();
                 windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
+                return Err(
+                    "could not save the restore point, so the tweak was not applied".into(),
+                );
             }
-            // Verify what Windows actually has.
-            let mut now: *mut GUID = std::ptr::null_mut();
-            let ok = PowerGetActiveScheme(std::ptr::null_mut(), &mut now) == 0 && !now.is_null();
-            let active = if ok { guid_bytes(&*now) } else { Vec::new() };
-            if ok {
-                windows_sys::Win32::Foundation::LocalFree(now as *mut _);
+            // Stamp Airo's unique name before switching: a
+            // duplicate carrying only the inherited High
+            // performance name can never be proven Airo's at
+            // restore (the user's own copy carries it too),
+            // so one that cannot be stamped is deleted again
+            // instead of leaked undeletable.
+            let stamped = crate::core::config::airo_plan_name(&dup_bytes)
+                .is_some_and(|name| stamp_scheme_name(&*dup, &name));
+            if !stamped {
+                // Proven delete only: a refused delete keeps
+                // the record (persist below), so heal can
+                // retry instead of the unstamped scheme
+                // leaking with no record. It stays
+                // unproven at restore, so it is kept, never
+                // deleted blind — but at least it is known.
+                if delete_dup(&*dup).0 {
+                    self.plan_dup = None;
+                }
+                if captured_now {
+                    self.plan_orig = None;
+                }
+                self.persist();
+                windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
+                return Err("could not name the duplicate power plan".into());
             }
-            let want = self
-                .plan_dup
-                .clone()
-                .unwrap_or_else(|| guid_bytes(&HIGH_PERF));
-            if active != want {
+            let rc = PowerSetActiveScheme(std::ptr::null_mut(), dup);
+            windows_sys::Win32::Foundation::LocalFree(dup as *mut _);
+            if rc != 0 {
+                // Delete the duplicate we just made; never
+                // leak a scheme into Windows, and never drop
+                // a true original captured by an earlier apply.
+                // A refused delete keeps the record: apply
+                // reuses the scheme next time instead of
+                // making (and leaking) another.
+                if let Some(g) = guid_from(&dup_bytes) {
+                    if delete_dup(&g).0 {
+                        self.plan_dup = None;
+                    }
+                }
+                if captured_now {
+                    self.plan_orig = None;
+                }
+                self.persist();
+                return Err(format!("cannot switch plan ({rc})"));
+            }
+            if active_scheme().as_ref() != Some(&dup_bytes) {
                 let _ = self.restore_plan();
                 return Err("plan read-back differs".into());
             }
@@ -720,71 +968,108 @@ impl Tweaks {
     /// only dropped after Windows confirms the switch — an
     /// unchecked failure used to strand the PC on High
     /// Performance while the row read Off and the restore point
-    /// was erased.
+    /// was erased. An original that no longer exists lands on
+    /// Balanced instead of stranding on High performance with
+    /// a record that can never heal.
     fn restore_plan(&mut self) -> Result<(), String> {
         unsafe {
             if let Some(o) = self.plan_orig.clone() {
                 let g = guid_from(&o).ok_or("saved power plan is unreadable")?;
-                let rc = PowerSetActiveScheme(std::ptr::null_mut(), &g);
-                if rc != 0 {
-                    return Err(format!("cannot restore the original power plan ({rc})"));
-                }
-                let mut now: *mut GUID = std::ptr::null_mut();
-                let ok =
-                    PowerGetActiveScheme(std::ptr::null_mut(), &mut now) == 0 && !now.is_null();
-                let active = if ok { guid_bytes(&*now) } else { Vec::new() };
-                if ok {
-                    windows_sys::Win32::Foundation::LocalFree(now as *mut _);
-                }
-                if active != o {
-                    return Err("original power plan did not read back".into());
-                }
-                self.plan_orig = None;
-            }
-            if let Some(d) = self.plan_dup.clone() {
-                if let Some(g) = guid_from(&d) {
-                    // Delete only a provable Airo duplicate:
-                    // validated at load (never a built-in,
-                    // never the original), not the active
-                    // scheme, and still carrying High
-                    // performance's own friendly name, which a
-                    // duplicate inherits. Anything else stays
-                    // on record and is never deleted.
-                    let mut now: *mut GUID = std::ptr::null_mut();
-                    let ok =
-                        PowerGetActiveScheme(std::ptr::null_mut(), &mut now) == 0 && !now.is_null();
-                    let active = if ok { guid_bytes(&*now) } else { Vec::new() };
-                    if ok {
-                        windows_sys::Win32::Foundation::LocalFree(now as *mut _);
+                if scheme_exists(&g) == Some(false) {
+                    let rc = PowerSetActiveScheme(std::ptr::null_mut(), &BALANCED);
+                    if rc != 0 {
+                        return Err(format!(
+                            "the original power plan is gone and Balanced could not be set ({rc})"
+                        ));
                     }
-                    match scheme_friendly_name(&g) {
-                        None => {
-                            // Already gone: nothing to delete.
-                            self.plan_dup = None;
-                        }
-                        Some(name)
-                            if active != d
-                                && scheme_friendly_name(&HIGH_PERF).as_ref() == Some(&name) =>
-                        {
-                            if PowerDeleteScheme(std::ptr::null_mut(), &g) == 0 {
-                                self.plan_dup = None;
-                            }
-                            // A duplicate that will not delete
-                            // stays on record; heal retries it
-                            // next launch.
-                        }
-                        Some(_) => {
-                            self.store.log_line(
-                                "recorded duplicate power plan could not be proven Airo's; left in place",
-                            );
-                        }
+                    if active_scheme().as_ref() != Some(&guid_bytes(&BALANCED)) {
+                        return Err("Balanced power plan did not read back".into());
                     }
+                    self.store
+                        .log_line("the original power plan no longer exists; switched to Balanced");
+                    self.plan_orig = None;
                 } else {
-                    self.plan_dup = None;
+                    let rc = PowerSetActiveScheme(std::ptr::null_mut(), &g);
+                    if rc != 0 {
+                        return Err(format!("cannot restore the original power plan ({rc})"));
+                    }
+                    if active_scheme().as_ref() != Some(&o) {
+                        return Err("original power plan did not read back".into());
+                    }
+                    self.plan_orig = None;
+                }
+            }
+            // A duplicate still on record after this restore
+            // (delete refused, or never proven Airo's) is not
+            // a clean restore, however well the original
+            // switch went: claiming Ok left the row Off and
+            // shutdown reporting clean over a scheme Airo
+            // created and still tracks. The record stays and
+            // persists below either way; the error is what
+            // keeps the claim honest.
+            let mut dup_err: Option<String> = None;
+            if let Some(d) = self.plan_dup.clone() {
+                match guid_from(&d) {
+                    None => self.plan_dup = None,
+                    Some(g) => {
+                        // Delete only a provable Airo duplicate:
+                        // validated at load (never a built-in,
+                        // never the original), not the active
+                        // scheme, and carrying the exact unique
+                        // name Airo stamped at creation. The
+                        // inherited High performance name proves
+                        // nothing — the user's own copy carries
+                        // it — so a legacy duplicate (or any
+                        // other name) is kept, never deleted,
+                        // and stays on record.
+                        if scheme_exists(&g) == Some(false) {
+                            self.plan_dup = None;
+                        } else {
+                            let name = scheme_friendly_name(&g);
+                            let proven = name
+                                .as_deref()
+                                .is_some_and(|n| crate::core::config::plan_dup_name_ok(&d, n));
+                            if proven && active_scheme().as_ref() != Some(&d) {
+                                let (cleared, rc) = delete_dup(&g);
+                                if cleared {
+                                    self.plan_dup = None;
+                                } else {
+                                    // A duplicate that will not delete
+                                    // stays on record; heal retries
+                                    // it next launch and apply reuses
+                                    // it instead of making another.
+                                    dup_err = Some(format!(
+                                        "the duplicate power plan could not be removed ({rc}); it stays on record"
+                                    ));
+                                }
+                            } else if proven {
+                                // Proven Airo's but still the
+                                // active plan (no original on
+                                // record to switch back to):
+                                // deleting the active scheme is
+                                // refused by Windows anyway.
+                                dup_err = Some(
+                                    "the duplicate power plan is still the active plan; left in place"
+                                        .into(),
+                                );
+                            } else {
+                                self.store.log_line(
+                                    "recorded duplicate power plan could not be proven Airo's; left in place",
+                                );
+                                dup_err = Some(
+                                    "the recorded duplicate power plan could not be proven Airo's; left in place"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             self.persist();
-            Ok(())
+            match dup_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
     }
 
@@ -795,8 +1080,11 @@ impl Tweaks {
                 Ok("Original plan".into())
             }
             TweakId::AppPriority => {
-                self.restore_all_priority();
-                Ok("Normal priority".into())
+                if self.restore_all_priority() {
+                    Ok("Normal priority".into())
+                } else {
+                    Err("priority could not be restored for every app".into())
+                }
             }
             TweakId::NicPower | TweakId::IntMod => {
                 let snaps = self.snaps.remove(&id).unwrap_or_default();
@@ -841,15 +1129,37 @@ impl Tweaks {
                 if !guids.is_empty() {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
-                // Verify the originals are back.
-                for s in &snaps {
-                    let got = reg::read(s.root as _, &s.key, &s.name).ok().flatten();
-                    if got != s.orig {
-                        self.snaps.insert(id, snaps);
-                        return Err("original value did not read back".into());
-                    }
+                // Verify the originals are back, rewriting
+                // them when the driver rewrote at init — the
+                // mirror of the apply settle. Restore used to
+                // verify once and fail on a driver rewrite it
+                // never tried to undo.
+                let mut rewrite_err: Option<String> = None;
+                let settled = crate::core::config::settle_verified(
+                    || {
+                        snaps.iter().all(|s| {
+                            reg::read(s.root as _, &s.key, &s.name).ok().flatten() == s.orig
+                        })
+                    },
+                    || {
+                        for s in &snaps {
+                            if let Err(e) = s.restore() {
+                                if rewrite_err.is_none() {
+                                    rewrite_err = Some(e);
+                                }
+                            }
+                        }
+                    },
+                    || std::thread::sleep(std::time::Duration::from_millis(400)),
+                );
+                if !settled {
+                    self.snaps.insert(id, snaps);
+                    return Err("original value did not read back".into());
                 }
-                match first_err {
+                // A first write that failed but a rewrite that
+                // landed and verified is a restore; only an
+                // error nothing later overcame is reported.
+                match first_err.filter(|_| rewrite_err.is_some()) {
                     Some(e) => {
                         self.snaps.insert(id, snaps);
                         Err(e)
@@ -886,11 +1196,17 @@ impl Tweaks {
     /// Keep boosted processes at high priority while the tweak
     /// is on; restore exactly when they unboost or it turns off.
     pub fn sync_priority(&mut self, on: bool, boosted: &[(u32, u64)]) {
+        const HIGH: u32 = windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS;
+        const REALTIME: u32 = windows_sys::Win32::System::Threading::REALTIME_PRIORITY_CLASS;
         if !on {
             let changed = !self.priority_orig.is_empty();
             // Classes restored before the record is dropped
             // from disk: a crash between the two heals by
-            // restoring the same classes again.
+            // restoring the same classes again. A restore
+            // that does not read back keeps its record (and
+            // the persist below writes it back), so the next
+            // sync or launch retries instead of stranding
+            // the process high with no way back.
             self.restore_all_priority();
             if changed {
                 self.persist();
@@ -903,10 +1219,26 @@ impl Tweaks {
         // stranded a boosted process at HIGH across a crash,
         // with no record of what it came from.
         let mut added: Vec<u32> = Vec::new();
+        // Already-recorded boosted processes whose class is
+        // no longer HIGH (a refused raise, or lowered since):
+        // re-asserted below. Their records are already on
+        // disk, so raising again needs no new persist.
+        let mut reassert: Vec<u32> = Vec::new();
         let mut changed = false;
         for &(pid, created) in boosted {
             if let Some(&(c, _)) = self.priority_orig.get(&pid) {
                 if c == created {
+                    match priority_class(pid, created) {
+                        Some(HIGH) | Some(REALTIME) => {}
+                        Some(_) => reassert.push(pid),
+                        None => {
+                            // Gone or recycled despite the
+                            // boosted list: the record names
+                            // nobody now.
+                            self.priority_orig.remove(&pid);
+                            changed = true;
+                        }
+                    }
                     continue;
                 }
                 // The pid was recycled: the old record names a
@@ -923,16 +1255,16 @@ impl Tweaks {
                 // exactly as it is — Airo never lowers it to
                 // HIGH and never records a class heal would
                 // refuse to restore.
-                if old != windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS
-                    && crate::core::config::prio_record_ok(pid, old)
-                {
+                if old != HIGH && crate::core::config::prio_record_ok(pid, old) {
                     self.priority_orig.insert(pid, (created, old));
                     added.push(pid);
                 }
             }
         }
         // Processes no longer boosted get their class back
-        // before their record leaves the file.
+        // before their record leaves the file. A restore
+        // that does not read back on a process still there
+        // keeps its record and retries next sync.
         let keep: std::collections::HashSet<u32> = boosted.iter().map(|&(p, _)| p).collect();
         let stale: Vec<u32> = self
             .priority_orig
@@ -941,41 +1273,76 @@ impl Tweaks {
             .filter(|p| !keep.contains(p))
             .collect();
         for pid in stale {
-            if let Some((created, class)) = self.priority_orig.remove(&pid) {
-                changed = true;
-                super::proc::set_priority_class(pid, created, class);
+            if let Some(&(created, class)) = self.priority_orig.get(&pid) {
+                let ok = super::proc::set_priority_class(pid, created, class);
+                if !crate::core::config::prio_record_kept(
+                    ok,
+                    priority_class(pid, created).is_some(),
+                ) {
+                    self.priority_orig.remove(&pid);
+                    changed = true;
+                }
             }
         }
+        let raise = |t: &Self, pid: u32| -> bool {
+            match t.priority_orig.get(&pid) {
+                Some(&(created, _)) => super::proc::set_priority_class(pid, created, HIGH),
+                None => false,
+            }
+        };
         if added.is_empty() && !changed {
+            for pid in reassert {
+                raise(self, pid);
+            }
             return;
         }
         if self.persist() {
             for pid in added {
-                if let Some(&(created, _)) = self.priority_orig.get(&pid) {
-                    super::proc::set_priority_class(
-                        pid,
-                        created,
-                        windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS,
-                    );
+                if !raise(self, pid) {
+                    // Record stays; the next sync re-asserts.
+                    self.store
+                        .log_line("a boosted app could not be raised to high priority");
                 }
             }
+            for pid in reassert {
+                raise(self, pid);
+            }
         } else {
-            // Intent not on disk: set nothing, and drop the
-            // records so a later sync retries from the true
-            // current classes.
+            // Intent not on disk: raise nothing new, and drop
+            // the new records so a later sync retries from
+            // the true current classes. Re-asserting an
+            // already-recorded process is still safe: its
+            // record reached disk on an earlier sync.
             for pid in added {
                 self.priority_orig.remove(&pid);
             }
             self.store.log_line(
                 "priority restore points could not be saved; boosted apps were not raised",
             );
+            for pid in reassert {
+                raise(self, pid);
+            }
         }
     }
 
-    fn restore_all_priority(&mut self) {
-        for (pid, (created, class)) in self.priority_orig.drain() {
-            super::proc::set_priority_class(pid, created, class);
+    /// Restore every recorded class, proven by read-back.
+    /// True when no record remains: a failed restore on a
+    /// process still there keeps its record for the next
+    /// attempt instead of draining it into the void.
+    fn restore_all_priority(&mut self) -> bool {
+        let pids: Vec<u32> = self.priority_orig.keys().copied().collect();
+        for pid in pids {
+            if let Some(&(created, class)) = self.priority_orig.get(&pid) {
+                let ok = super::proc::set_priority_class(pid, created, class);
+                if !crate::core::config::prio_record_kept(
+                    ok,
+                    priority_class(pid, created).is_some(),
+                ) {
+                    self.priority_orig.remove(&pid);
+                }
+            }
         }
+        self.priority_orig.is_empty()
     }
 
     /// Restore every tweak; returns one plain failure line
@@ -992,7 +1359,8 @@ impl Tweaks {
             let pending = self.snaps.contains_key(&id)
                 || self.phase(id) == TweakPhase::On
                 || (id == TweakId::PowerPlan
-                    && (self.plan_orig.is_some() || self.plan_dup.is_some()));
+                    && (self.plan_orig.is_some() || self.plan_dup.is_some()))
+                || (id == TweakId::AppPriority && !self.priority_orig.is_empty());
             if pending {
                 if let Err(e) = self.restore(id, adapter_guid) {
                     self.store
@@ -1001,7 +1369,17 @@ impl Tweaks {
                 }
             }
         }
-        self.restore_all_priority();
+        if !self.priority_orig.is_empty()
+            && !failures
+                .iter()
+                .any(|f| f.starts_with(TweakId::AppPriority.label()))
+            && !self.restore_all_priority()
+        {
+            failures.push(format!(
+                "{} (priority could not be restored for every app)",
+                TweakId::AppPriority.label()
+            ));
+        }
         for r in &mut self.rows {
             // A tweak whose restore failed is still applied:
             // its row must not read Off.
@@ -1041,14 +1419,15 @@ fn rollback(snaps: &[Snapshot]) -> bool {
 /// judged in core::config (right root, right key, plain value
 /// name); an adapter line must also name PnPCapabilities or a
 /// property this driver declares for power saving or interrupt
-/// moderation — the only values the tweak snapshots. A line
+/// moderation — the only values the tweak snapshots, with
+/// the recorded kind tied to the driver's declared type. A line
 /// naming anything else (the adapter's identity, its speed
 /// setting) is kept verbatim by the caller and heals nothing:
 /// the file sits where unelevated software can write it, and
 /// the restore runs elevated.
 fn id_for_snap(
     s: &Snapshot,
-    param_cache: &mut HashMap<String, Vec<(String, bool, bool)>>,
+    param_cache: &mut HashMap<String, Vec<(String, bool, bool, String)>>,
 ) -> Option<TweakId> {
     let orig = s.orig.as_ref().map(|v| (v.kind, v.bytes.len()));
     let id = crate::core::config::restore_snap_tweak(s.root, &s.key, &s.name, orig)?;
@@ -1060,10 +1439,25 @@ fn id_for_snap(
     let declared = param_cache.entry(s.key.clone()).or_insert_with(|| {
         super::nic::params(&s.key)
             .iter()
-            .map(|p| (p.name.clone(), is_moderation(p), is_power_saving(p)))
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    is_moderation(p),
+                    is_power_saving(p),
+                    p.ptype.clone(),
+                )
+            })
             .collect()
     });
-    let (_, moderation, power_saving) = declared.iter().find(|(n, _, _)| n == &s.name)?;
+    let (_, moderation, power_saving, ptype) = declared.iter().find(|(n, _, _, _)| n == &s.name)?;
+    // The recorded original's kind must match the type the
+    // driver declares for this property, where it declares
+    // one: the shape check alone let a planted line write a
+    // DWORD into a declared enum string (or the reverse)
+    // elevated. A mismatch is kept verbatim, never healed.
+    if !crate::core::config::adapter_kind_ok(ptype, orig) {
+        return None;
+    }
     if *moderation {
         Some(TweakId::IntMod)
     } else if *power_saving {
@@ -1123,5 +1517,26 @@ fn off_value(p: &super::nic::Param) -> Option<Val> {
         }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dup_record_dropped_only_on_proven_delete() {
+        // Delete succeeded: record goes, whatever a later
+        // enumeration would say.
+        assert!(dup_record_cleared(0, None));
+        assert!(dup_record_cleared(0, Some(true)));
+        // Delete refused but the scheme is proven gone:
+        // the record is spent.
+        assert!(dup_record_cleared(5, Some(false)));
+        // Delete refused and the scheme is still there, or
+        // its existence cannot be told: the record stays,
+        // so the scheme never leaks recordless.
+        assert!(!dup_record_cleared(5, Some(true)));
+        assert!(!dup_record_cleared(5, None));
     }
 }

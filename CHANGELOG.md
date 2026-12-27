@@ -1,5 +1,37 @@
 # Changelog
 
+## What's different since 0.5.0
+
+### Changed
+
+- **Tab order follows the screen**: Tab moves top to bottom, left to right through visible controls only, half-clipped rows are no longer Tab stops, and opening or closing a panel seeds focus on the layer underneath.
+- **Disabled and unavailable states read true**: disabled buttons look disabled, Focus and Latency Guard stay visible with their state when the engine is off, and Diagnostics says "Cannot verify" in amber instead of showing green when Block is not enforced.
+- **Usage covers the whole month**: the budget keeps 31 days so the 31st no longer loses the 1st, the heading says "LAST 31 DAYS", compact columns fit clamped windows, and share percentages never show a false 0 or 100.
+- **Labels say what they do**: the tray item is named for the setting it controls, the driver banner speaks plainly with no impossible admin hint, auto-boost tips and state lines never claim "Click to stop" under the overlay, and Latency shows "No replies" plus LOSS when probes stop answering.
+- **A duplicate Game Boost plan is never called clean**: if a duplicate power plan cannot be proven deleted, the restore record is kept and retried instead of reporting success, so the plan is never leaked without a record.
+- **A staged update link is never trusted**: if `Airo-new.exe` beside the exe is a link instead of a plain file, it is refused and left in place for you to move, never verified, reused or installed.
+
+### Fixed
+
+- **A crash mid-update can no longer strand you without Airo**: a missing exe after an interrupted swap or rollback is recovered from the staged or previous copy, the previous exe is deleted only after the update record lands, and recovery re-decides under the update lock before touching anything.
+- **Update records survive damage honestly**: a corrupt or oversize journal is quarantined without overwriting anything and its blocked version is salvaged, a healthy start is never confirmed from an unreadable journal, and the update lock heartbeat can no longer be stolen by a check-then-act race or a future timestamp.
+- **Installing and dismissing updates stopped losing state**: a copy-fallback partial exe is recognised, a failed install keeps the waiting offer, the dismiss race is closed, a stable hotfix is no longer hidden by a higher release, and the rollback copy is verified before it is trusted.
+- **Mapped IPv6 traffic obeys the rules**: IPv4-mapped IPv6 flows no longer leak past Limit and Block, shared ports cannot steal another app's rule, and flow claims no longer leak or vanish all at once under pressure.
+- **The engine always fails open**: a wedged reader or scheduler is caught by an independent watchdog that shuts capture down, joins are bounded so shutdown cannot hang on the engine, a stale Block still drops its held packets in the final flush, and intermittent send failures now trip the breaker instead of only consecutive ones.
+- **Planted restore data cannot aim Game Boost**: planted priority and plan lines can no longer raise an app to HIGH, delete your own power plan, or strand you on the high-performance plan, and a failed reset is logged and retried instead of claimed clean.
+- **Shutdown restore cannot be undone**: in-flight workers re-check the stop signal inside the tweaks lock, settings persist before anything that can wait, the tweaks lock wait is bounded, and pending unblocks get a final attempt on quit and on session end.
+- **Quitting no longer drops commands or hangs**: tray Quit drains queued commands in order, the control thread is joined with a bound, and a clean quit no longer restarts the control thread and re-asserts every Block for ten seconds.
+- **The tray icon comes back**: if Explorer refuses the icon after a restart, Airo retries for about 15 seconds instead of giving up after one attempt, and it still refuses to hide while no icon exists.
+- **Relaunching during shutdown works**: a second launch while Airo is closing waits and becomes the running copy instead of being swallowed, and update check/download threads survive a panic instead of dying silently.
+- **Firewall housekeeping cannot deadlock**: a drifted filter sublayer no longer blocks unblock or remove-all across restarts, partial-block cleanup failures are named in the error, and sweeps cover all layers.
+- **Focus shares and Guard load are exact**: Focus fair shares, the 2x weighting and Latency Guard load are computed from the real traffic, and wire versus tunnel bytes are classified correctly.
+- **Dialogs work from the keyboard**: dialogs answer Tab and Space, Ctrl+V pastes in the schedule time prompt while type-to-confirm still cannot be pasted, and the update dialog re-seeds focus when its phase changes.
+- **Geometry is exact at every size**: the compact scrollbar grab no longer eats the menu button edge, thumb size and contrast are exact, the tab underline is no longer painted over, the profile chip hides instead of starving search, and the update banner grows to four lines with a tooltip when capped.
+- **Text stays readable**: every text pair measures at least 4.67:1 contrast, Connections always shows the address, an `.exe` name is never blank, and the detail peak label and budget label say what they count.
+- **Data is never silently erased**: kept config lines that overflow are backed up instead of dropped, a UI panic no longer skips the shutdown save, over-cap rules dropped on save are logged and shown once, and a deleted restore point stays deleted across a power cut.
+- **Errors are honest**: a declined elevation prompt now shows a message instead of exiting silently, usage-save failures are logged, and the session-end log no longer claims a clean restore when parts failed.
+- **Measurement sessions heal themselves**: traffic and name-lookup sessions get unique names and restart after a panic with backoff instead of staying dead until relaunch.
+
 ## What's different since 0.4.0
 
 ### Added

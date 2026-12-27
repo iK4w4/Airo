@@ -286,9 +286,12 @@ pub fn apps_cols(body: Rect, s: f32, rate_controls: bool) -> AppsCols {
     // action buttons instead — the rate slots keep their
     // width, so numbers never ellipsize to save the name.
     let compact = fitted.is_none();
+    // The compact pad is sc(14), not sc(12): the scrollbar
+    // grab strip starts sc(14) from the right edge, and a
+    // narrower pad let it overlap the more button.
     let (pad, col_gap, more_w, block_w, limit_w, boost_w, icon_gap, act_gap) = if compact {
         (
-            sc(12, s),
+            sc(14, s),
             sc(8, s),
             sc(26, s),
             sc(46, s),
@@ -1253,6 +1256,14 @@ mod tests {
         assert!(c.name.w >= sc(100, 2.0), "name {}px", c.name.w);
         assert_eq!(c.down.w, sc(70, 2.0));
         assert_eq!(c.boost.w, sc(46, 2.0));
+        // The more button ends clear of the scrollbar grab
+        // strip, which starts sc(14) from the right edge:
+        // the compact pad used to be sc(12), so the strip
+        // overlapped the button by 3-4px at this size.
+        assert!(c.more.right() <= body.right() - sc(14, 2.0));
+        let c = apps_cols(body, 2.0, false);
+        assert_ordered(&c, body);
+        assert!(c.more.right() <= body.right() - sc(14, 2.0));
         // Normal sizes keep the full buttons.
         let c = apps_cols(frame(1400, 600, 1.0, true).body, 1.0, true);
         assert_eq!(c.boost.w, 58);

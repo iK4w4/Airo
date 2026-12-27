@@ -27,13 +27,14 @@ use std::time::{Duration, Instant};
 
 use crate::core::config::OnDisk;
 use crate::core::update::{
-    canonical_version, checksum_preflight, effective_attempts, install_guard, launch_action,
-    offer_fresh, parse_attempt_marker, parse_new_exe_marker, parse_release_json,
-    parse_release_list_json, parse_version, parse_waiting_offer, recovery_action,
-    sanitize_retry_after, serialize_attempt_marker, serialize_new_exe_marker,
-    serialize_waiting_offer, swap_phase, verify_download_parts, versions_equal, AttemptMarker,
-    Journal, LaunchAction, NewExeMarker, RecoveryAction, Release, WaitingOffer, MAX_EXE_BYTES,
-    RELEASES_API, RELEASES_LIST_API, STAGED_MAX_AGE_SECS, UPDATED_ARG,
+    canonical_version, checksum_preflight, effective_attempts, install_guard, is_pe_exe,
+    launch_action, offer_fresh, parse_attempt_marker, parse_new_exe_marker,
+    parse_release_list_json, parse_waiting_offer, recovery_action, salvage_attempt_blocked,
+    salvage_blocked_version, sanitize_retry_after, serialize_attempt_marker,
+    serialize_new_exe_marker, serialize_waiting_offer, swap_phase, update_lock_stale,
+    verify_download_parts, versions_equal, AttemptMarker, Journal, LaunchAction, NewExeMarker,
+    RecoveryAction, Release, WaitingOffer, MAX_EXE_BYTES, MIN_EXE_BYTES, RELEASES_LIST_API,
+    STAGED_MAX_AGE_SECS, UPDATED_ARG,
 };
 
 use super::persist::write_atomic;
@@ -128,24 +129,138 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Flush a directory entry change (rename/create) toward
-/// disk, best effort: Windows allows FlushFileBuffers on a
-/// directory handle opened with backup semantics.
-fn sync_dir(dir: &Path) {
+/// disk: Windows allows FlushFileBuffers on a directory
+/// handle opened with backup semantics. A filesystem that
+/// cannot flush a directory at all (invalid handle /
+/// function / not supported, as on FAT) reports Ok — nothing
+/// more can be done there, and failing every update on such
+/// a folder would be worse. Every other failure is returned:
+/// silently swallowing it once let journal renames report
+/// durable when a power cut could still revert them.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    if let Ok(f) = std::fs::OpenOptions::new()
-        .read(true)
+    let unsupported = |e: &std::io::Error| matches!(e.raw_os_error(), Some(1 | 6 | 50));
+    // FlushFileBuffers needs a write handle; the old
+    // read-only open failed with access denied every time,
+    // which the swallowed error hid completely.
+    match std::fs::OpenOptions::new()
+        .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)
     {
-        let _ = f.sync_all();
+        Ok(f) => match f.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e) if unsupported(&e) => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) if unsupported(&e) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
-fn sync_parent(path: &Path) {
-    if let Some(dir) = path.parent() {
-        sync_dir(dir);
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
     }
+}
+
+/// Sync after a change that has already landed and cannot be
+/// un-landed by reporting failure (a rename, a delete): the
+/// failure is logged beside the exe, never silently dropped.
+fn sync_parent_logged(path: &Path, what: &str) {
+    if let Err(e) = sync_parent(path) {
+        log_update(
+            path,
+            &format!("update {what} could not be flushed to disk: {e}"),
+        );
+    }
+}
+
+/// Open a state file beside the exe by handle and prove from
+/// that handle — not from a path check a swap can race —
+/// that it is one plain file: no reparse point (symlink,
+/// junction), no directory, exactly one name (no hard link).
+/// The returned file is the checked file, whatever the path
+/// names a moment later.
+fn open_plain_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    open_plain_file_access(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+fn open_plain_file_access(path: &Path, access: u32, share: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let wide = super::wide_os(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    if ok == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1
+    {
+        unsafe { CloseHandle(handle) };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "state file is a link, not a plain file",
+        ));
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+}
+
+/// Read a whole state file, never more than `limit` bytes:
+/// one byte past the limit is InvalidData, not a truncated
+/// read. The link proof rides the open handle (see
+/// open_plain_file), so a plain file swapped for a link
+/// between a path check and the open is never read through.
+fn read_state_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    open_plain_file(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is larger than Airo will read",
+        ))
+    } else {
+        Ok(buf)
+    }
+}
+
+/// First bytes of a state file, for salvaging a blocked
+/// version out of one too large or corrupt to read whole.
+/// Same handle proof as a full read.
+fn read_state_head(path: &Path, limit: u64) -> Option<String> {
+    let mut buf = Vec::new();
+    open_plain_file(path)
+        .ok()?
+        .take(limit)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// One line in airo.log beside the exe, same shape and
@@ -153,13 +268,7 @@ fn sync_parent(path: &Path) {
 /// vanish (a journal write, an attempt count) land here.
 fn log_update(exe: &Path, msg: &str) {
     let path = beside(exe, "airo.log");
-    if on_disk(&path) == OnDisk::PlainFile
-        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.len() > crate::core::config::LOG_LIMIT)
-    {
-        persist::rotate_log(&path, &beside(exe, "airo.log.1"));
-    }
-    let stamp = crate::core::fmt::utc_stamp(unix_now_secs());
-    let _ = persist::append_plain(&path, format!("{stamp}Z {msg}\n").as_bytes());
+    persist::append_log_line(&path, msg);
 }
 
 // --- Journal IO (beside the exe, like every Airo file) ---
@@ -180,7 +289,7 @@ enum JournalRead {
 
 fn read_journal_state(exe: &Path) -> JournalRead {
     let path = journal_path(exe);
-    let bytes = match persist::read_capped(&path, 64 * 1024) {
+    let bytes = match read_state_file(&path, 64 * 1024) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return JournalRead::Missing,
         // Oversize is corrupt, not transient: a journal past
@@ -188,7 +297,15 @@ fn read_journal_state(exe: &Path) -> JournalRead {
         // as transient stranded every update decision forever.
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             if on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                // The blocked line sits near the top; salvage
+                // it before the file moves aside, or a
+                // rolled-back version is offered again.
+                if let Some(version) =
+                    read_state_head(&path, 8192).and_then(|t| salvage_blocked_version(&t))
+                {
+                    salvage_blocked(exe, &version);
+                }
+                quarantine(&path, None, 64 * 1024);
                 log_update(exe, "update journal was oversize; quarantined");
             }
             return JournalRead::Corrupt;
@@ -198,11 +315,17 @@ fn read_journal_state(exe: &Path) -> JournalRead {
     match std::str::from_utf8(&bytes).ok().and_then(Journal::parse) {
         Some(j) => JournalRead::Ok(j),
         None => {
+            if let Some(version) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(salvage_blocked_version)
+            {
+                salvage_blocked(exe, &version);
+            }
             // Only parse-corrupt plain files are quarantined,
             // stepping over blocked names (a dangling symlink
             // or directory at .corrupt must not strand it).
             if on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                quarantine(&path, Some(&bytes), 64 * 1024);
             }
             JournalRead::Corrupt
         }
@@ -216,7 +339,68 @@ fn read_journal_at(exe: &Path) -> Option<Journal> {
     }
 }
 
-fn quarantine(path: &Path) {
+/// Keep a salvaged blocked version in the fallback marker
+/// before its journal is quarantined away. An existing
+/// blocked marker wins (one block record; never trade one
+/// blocked version for another silently — the loss is
+/// logged). A plain attempt count is overwritten: with the
+/// journal corrupt its pending record is gone either way,
+/// and the block is the record that stops a re-offer loop.
+fn salvage_blocked(exe: &Path, version: &str) {
+    // A corrupt marker is restored by its reader and reads
+    // as None that once; read again so a block it salvaged
+    // is seen before this one overwrites it.
+    match read_attempt_marker(exe).or_else(|| read_attempt_marker(exe)) {
+        Some(m) if m.blocked && versions_equal(&m.version, version) => {}
+        Some(m) if m.blocked => {
+            log_update(
+                exe,
+                &format!(
+                    "update blocked version {version} salvaged from a corrupt record could not be kept: {} is already recorded blocked",
+                    m.version
+                ),
+            );
+        }
+        _ => {
+            let marker = AttemptMarker {
+                version: version.to_string(),
+                attempts: 0,
+                blocked: true,
+            };
+            match write_attempt_marker(exe, &marker) {
+                Ok(()) => log_update(
+                    exe,
+                    &format!("update blocked version {version} salvaged from a corrupt record"),
+                ),
+                Err(e) => log_update(
+                    exe,
+                    &format!("update blocked version {version} could not be salvaged: {e}"),
+                ),
+            }
+        }
+    }
+}
+
+/// Move a corrupt state file aside, stepping over blocked
+/// `.corrupt` names. The content is rechecked first: a fresh
+/// valid record another copy wrote after our corrupt read is
+/// never the file moved. The destination is claimed with a
+/// hard link, which fails rather than replacing an existing
+/// file the way a rename on Windows would, so two copies
+/// quarantining at once cannot overwrite each other's (or a
+/// user's) `.corrupt` file; where hard links do not exist
+/// (FAT), a rename onto a name just seen free is the
+/// fallback. `expected` is the corrupt bytes read, or None
+/// for an oversize file, which must still be oversize.
+fn quarantine(path: &Path, expected: Option<&[u8]>, limit: u64) -> bool {
+    let still_corrupt = |path: &Path| match (expected, read_state_file(path, limit)) {
+        (Some(want), Ok(bytes)) => bytes == want,
+        (None, Err(e)) => e.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    };
+    if !still_corrupt(path) {
+        return false;
+    }
     for n in 0..100u32 {
         let mut dest = path.as_os_str().to_os_string();
         if n == 0 {
@@ -225,11 +409,48 @@ fn quarantine(path: &Path) {
             dest.push(format!(".corrupt{n}"));
         }
         let dest = PathBuf::from(dest);
-        if !lexists(&dest) && std::fs::rename(path, &dest).is_ok() {
-            sync_parent(path);
-            return;
+        match std::fs::hard_link(path, &dest) {
+            Ok(()) => {
+                // The source now has two names, so the plain
+                // read above would refuse it; compare raw
+                // bytes instead before removing the source
+                // name. A source swapped since the link is
+                // left in place and our link dropped.
+                let unchanged = match expected {
+                    Some(want) => std::fs::File::open(path)
+                        .and_then(|f| {
+                            let mut buf = Vec::new();
+                            f.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+                            Ok(buf)
+                        })
+                        .is_ok_and(|bytes| bytes == want),
+                    None => std::fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.len() > limit),
+                };
+                if unchanged && std::fs::remove_file(path).is_ok() {
+                    sync_parent_logged(path, "quarantine");
+                    return true;
+                }
+                let _ = std::fs::remove_file(&dest);
+                return false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // No hard links here. Rename only onto a name
+                // seen free, and only while the content is
+                // still the corrupt record.
+                if !lexists(&dest) && still_corrupt(path) && std::fs::rename(path, &dest).is_ok() {
+                    sync_parent_logged(path, "quarantine");
+                    return true;
+                }
+                if lexists(&dest) {
+                    continue;
+                }
+                return false;
+            }
         }
     }
+    false
 }
 
 fn write_journal_at(exe: &Path, journal: &Journal) -> Result<(), String> {
@@ -245,8 +466,10 @@ fn write_journal_at(exe: &Path, journal: &Journal) -> Result<(), String> {
     );
     write_atomic(&tmp, &path, journal.serialize().as_bytes())
         .map_err(|e| format!("could not write the update record: {e}"))?;
-    sync_parent(&path);
-    Ok(())
+    // The rename landed; a folder that will not flush means
+    // a power cut can still revert it, so the write does not
+    // count as recorded and the caller's retry decides.
+    sync_parent(&path).map_err(|e| format!("could not flush the update record to disk: {e}"))
 }
 
 /// Journal write with retries: an antivirus scan holding the
@@ -271,10 +494,11 @@ fn write_journal_retry(exe: &Path, journal: &Journal) -> Result<(), String> {
 fn clear_journal_at(exe: &Path) -> bool {
     let path = journal_path(exe);
     let gone = std::fs::remove_file(&path).is_ok() || !lexists(&path);
-    if gone {
-        sync_parent(&path);
-    }
-    gone
+    // Gone counts only once the deletion is flushed: an
+    // unflushed delete can resurrect a pending journal after
+    // a power cut and recount a healthy copy. Already gone
+    // still syncs, so a retry can finish the flush.
+    gone && sync_parent(&path).is_ok()
 }
 
 /// Version rolled back from, if the journal (or the fallback
@@ -307,13 +531,16 @@ fn attempt_marker_path(exe: &Path) -> PathBuf {
 
 fn read_attempt_marker(exe: &Path) -> Option<AttemptMarker> {
     let path = attempt_marker_path(exe);
-    let bytes = match persist::read_capped(&path, 1024) {
+    let bytes = match read_state_file(&path, 1024) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             log_update(exe, &format!("update attempt marker unreadable: {e}"));
             if e.kind() == std::io::ErrorKind::InvalidData && on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                let salvaged =
+                    read_state_head(&path, 8192).and_then(|t| salvage_attempt_blocked(&t));
+                quarantine(&path, None, 1024);
+                restore_salvaged_marker(exe, salvaged);
             }
             return None;
         }
@@ -325,11 +552,39 @@ fn read_attempt_marker(exe: &Path) -> Option<AttemptMarker> {
         Some(m) => Some(m),
         None => {
             if on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                let salvaged = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(salvage_attempt_blocked);
+                quarantine(&path, Some(&bytes), 1024);
                 log_update(exe, "update attempt marker was corrupt; quarantined");
+                restore_salvaged_marker(exe, salvaged);
             }
             None
         }
+    }
+}
+
+/// A blocked version salvaged from a corrupt attempt marker
+/// goes back as a fresh, parseable marker: quarantining the
+/// corrupt file without this lost the only block record.
+fn restore_salvaged_marker(exe: &Path, salvaged: Option<String>) {
+    let Some(version) = salvaged else {
+        return;
+    };
+    let marker = AttemptMarker {
+        version: version.clone(),
+        attempts: 0,
+        blocked: true,
+    };
+    match write_attempt_marker(exe, &marker) {
+        Ok(()) => log_update(
+            exe,
+            &format!("update blocked version {version} salvaged from a corrupt marker"),
+        ),
+        Err(e) => log_update(
+            exe,
+            &format!("update blocked version {version} could not be salvaged: {e}"),
+        ),
     }
 }
 
@@ -346,17 +601,14 @@ fn write_attempt_marker(exe: &Path, marker: &AttemptMarker) -> Result<(), String
     );
     write_atomic(&tmp, &path, serialize_attempt_marker(marker).as_bytes())
         .map_err(|e| format!("could not write the update attempt marker: {e}"))?;
-    sync_parent(&path);
-    Ok(())
+    sync_parent(&path)
+        .map_err(|e| format!("could not flush the update attempt marker to disk: {e}"))
 }
 
 fn clear_attempt_marker(exe: &Path) -> bool {
     let path = attempt_marker_path(exe);
     let gone = std::fs::remove_file(&path).is_ok() || !lexists(&path);
-    if gone {
-        sync_parent(&path);
-    }
-    gone
+    gone && sync_parent(&path).is_ok()
 }
 
 /// Clear the attempt marker only when the journal now carries
@@ -379,7 +631,7 @@ fn new_marker_path(exe: &Path) -> PathBuf {
 
 fn read_new_marker(exe: &Path) -> Option<NewExeMarker> {
     let path = new_marker_path(exe);
-    let bytes = persist::read_capped(&path, 1024).ok()?;
+    let bytes = read_state_file(&path, 1024).ok()?;
     std::str::from_utf8(&bytes)
         .ok()
         .and_then(parse_new_exe_marker)
@@ -398,14 +650,14 @@ fn write_new_marker(exe: &Path, marker: &NewExeMarker) -> Result<(), String> {
     );
     write_atomic(&tmp, &path, serialize_new_exe_marker(marker).as_bytes())
         .map_err(|e| format!("could not write the update ownership marker: {e}"))?;
-    sync_parent(&path);
-    Ok(())
+    sync_parent(&path)
+        .map_err(|e| format!("could not flush the update ownership marker to disk: {e}"))
 }
 
 fn clear_new_marker(exe: &Path) {
     let path = new_marker_path(exe);
     if std::fs::remove_file(&path).is_ok() {
-        sync_parent(&path);
+        sync_parent_logged(&path, "ownership marker removal");
     }
 }
 
@@ -447,7 +699,7 @@ pub fn save_waiting_offer(release: &Release, checked_at: u64, manual: bool) {
     );
     let path = offer_path(&exe);
     match write_atomic(&tmp, &path, serialize_waiting_offer(&offer).as_bytes()) {
-        Ok(()) => sync_parent(&path),
+        Ok(()) => sync_parent_logged(&path, "saved offer"),
         Err(e) => log_update(
             &exe,
             &format!("could not save the waiting update offer: {e}"),
@@ -461,13 +713,13 @@ pub fn save_waiting_offer(release: &Release, checked_at: u64, manual: bool) {
 pub fn load_waiting_offer() -> Option<WaitingOffer> {
     let exe = exe_path()?;
     let path = offer_path(&exe);
-    let bytes = match persist::read_capped(&path, 256 * 1024) {
+    let bytes = match read_state_file(&path, 256 * 1024) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             log_update(&exe, &format!("saved update offer unreadable: {e}"));
             if e.kind() == std::io::ErrorKind::InvalidData && on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                quarantine(&path, None, 256 * 1024);
             }
             return None;
         }
@@ -483,7 +735,7 @@ pub fn load_waiting_offer() -> Option<WaitingOffer> {
         }
         None => {
             if on_disk(&path) == OnDisk::PlainFile {
-                quarantine(&path);
+                quarantine(&path, Some(&bytes), 256 * 1024);
                 log_update(&exe, "saved update offer was corrupt; quarantined");
             }
             None
@@ -497,7 +749,7 @@ pub fn clear_waiting_offer() {
     };
     let path = offer_path(&exe);
     if std::fs::remove_file(&path).is_ok() {
-        sync_parent(&path);
+        sync_parent_logged(&path, "saved offer removal");
     }
 }
 
@@ -522,7 +774,7 @@ fn new_exe_path(exe: &Path) -> PathBuf {
 }
 
 fn marker_is_ours(exe: &Path) -> bool {
-    match persist::read_capped(&old_marker_path(exe), 1024) {
+    match read_state_file(&old_marker_path(exe), 1024) {
         Ok(bytes) => String::from_utf8(bytes)
             .is_ok_and(|t| t.trim_start_matches('\u{feff}').trim() == "airo update"),
         Err(_) => false,
@@ -545,8 +797,7 @@ fn write_old_marker(exe: &Path) -> Result<(), String> {
     );
     write_atomic(&tmp, &path, b"airo update")
         .map_err(|e| format!("could not write the update marker: {e}"))?;
-    sync_parent(&path);
-    Ok(())
+    sync_parent(&path).map_err(|e| format!("could not flush the update marker to disk: {e}"))
 }
 
 // --- Update lock: one installer / one attempt counter ---
@@ -572,37 +823,89 @@ impl Drop for UpdateLock {
         if let Some(handle) = self.heartbeat.take() {
             let _ = handle.join();
         }
-        let ours = persist::read_capped(&self.path, 1024)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .is_some_and(|t| t.trim() == self.token);
-        if ours {
-            let _ = std::fs::remove_file(&self.path);
-            sync_parent(&self.path);
+        // Delete by handle, only the file whose token we read
+        // from that same handle: a check-then-remove by path
+        // deleted a fresh holder's lock when ours was
+        // stale-broken and recreated between the two steps.
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let Ok(mut file) = open_plain_file_access(
+            &self.path,
+            GENERIC_READ | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        ) else {
+            return;
+        };
+        if lock_token_of(&mut file).as_deref() != Some(self.token.as_str()) {
+            return;
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as _,
+                FileDispositionInfo,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        drop(file);
+        if ok != 0 {
+            sync_parent_logged(&self.path, "lock removal");
         }
     }
 }
 
+/// Token read from an open lock handle, rewound first.
+fn lock_token_of(file: &mut std::fs::File) -> Option<String> {
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let mut buf = Vec::new();
+    file.take(1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok().map(|t| t.trim().to_string())
+}
+
 /// Refresh the lock's mtime, only while the token in it is
-/// still ours. False means the lock is no longer ours and
-/// must not be touched again.
+/// still ours. The token is read from the same handle that
+/// then rewrites it, opened denying write/delete sharing:
+/// the old read-then-open shape truncated and re-tokened a
+/// fresh holder's lock when ours was stale-broken and
+/// recreated between the read and the open. Writing through
+/// a handle whose path was since replaced refreshes only
+/// the replaced file, never the lock now at the path.
+/// False means the lock is no longer ours and must not be
+/// touched again.
 fn touch_lock(path: &Path, token: &str) -> bool {
-    let ours = persist::read_capped(path, 1024)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .is_some_and(|t| t.trim() == token);
-    if !ours {
+    use std::io::Seek;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let Ok(mut file) = open_plain_file_access(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ)
+    else {
+        return false;
+    };
+    if lock_token_of(&mut file).as_deref() != Some(token) {
         return false;
     }
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(mut file) => {
-            let _ = file.set_len(0);
-            let _ = write!(file, "{token}");
-            let _ = file.sync_all();
-            true
-        }
-        Err(_) => false,
-    }
+    file.seek(std::io::SeekFrom::Start(0)).is_ok()
+        && file.write_all(token.as_bytes()).is_ok()
+        && file.set_len(token.len() as u64).is_ok()
+        && file.sync_all().is_ok()
+}
+
+/// A lock file's identity for stale-breaking: modification
+/// time (unix seconds) and token, read together so the file
+/// renamed aside can be proven the file that was judged.
+fn lock_snapshot(path: &Path) -> Option<(Option<u64>, String)> {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let token = read_state_file(path, 1024)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|t| t.trim().to_string())?;
+    Some((mtime, token))
 }
 
 fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
@@ -624,7 +927,7 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
                 let _ = write!(file, "{token}");
                 let _ = file.sync_all();
                 drop(file);
-                sync_parent(&path);
+                sync_parent_logged(&path, "lock creation");
                 let stop_heartbeat = std::sync::Arc::new(AtomicBool::new(false));
                 let heartbeat = {
                     let stop = stop_heartbeat.clone();
@@ -656,16 +959,21 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
             Err(_) => {
                 // Stale lock from a crashed holder: break it
                 // only when it is a plain file and plainly old
-                // (a live holder's heartbeat keeps it fresh),
-                // by renaming it aside first — exactly one
-                // breaker wins the rename, the rest see the
-                // fresh lock and back off.
+                // (a live holder's heartbeat keeps it fresh; a
+                // future stamp is judged by the token's own
+                // time, see update_lock_stale), by renaming it
+                // aside first — exactly one breaker wins the
+                // rename, the rest see the fresh lock and back
+                // off. The renamed file is verified to still
+                // be the stale lock judged a moment ago: a
+                // holder that heartbeated, or a fresh lock
+                // recreated, between the check and the rename
+                // is put back, never deleted.
+                let judged = lock_snapshot(&path);
                 let stale = on_disk(&path) == OnDisk::PlainFile
-                    && std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() > 180);
+                    && judged.as_ref().is_some_and(|(mtime, token)| {
+                        update_lock_stale(unix_now_secs(), *mtime, token)
+                    });
                 if !stale {
                     return None;
                 }
@@ -676,7 +984,14 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
                 if std::fs::rename(&path, &trash).is_err() {
                     return None;
                 }
+                if lock_snapshot(&trash) != judged {
+                    if !lexists(&path) {
+                        let _ = std::fs::rename(&trash, &path);
+                    }
+                    return None;
+                }
                 let _ = std::fs::remove_file(&trash);
+                sync_parent_logged(&path, "stale lock removal");
                 continue;
             }
         }
@@ -724,24 +1039,22 @@ fn status_error(status: u16, retry_after: Option<&str>) -> String {
     }
 }
 
-/// Fetch the release this copy may be offered: `latest` for a
-/// stable copy, the list for a prerelease copy (latest never
-/// names a prerelease).
+/// Fetch the release this copy may be offered, from the list
+/// for every copy: `latest` names only the most recently
+/// published stable release, so a hotfix published after a
+/// higher release would hide that release from a stable copy
+/// (and it never names a prerelease). The list parser picks
+/// the highest version this copy may take, filtering
+/// prereleases out for a stable copy.
 pub fn check_latest(
     cancel: &AtomicBool,
     blocked_version: &str,
     dismissed_version: &str,
 ) -> Result<Release, String> {
     let current = current_version();
-    let is_pre = parse_version(current).is_some_and(|(_, pre)| pre);
-    let url = if is_pre {
-        RELEASES_LIST_API
-    } else {
-        RELEASES_API
-    };
     let mut body: Vec<u8> = Vec::new();
     let outcome = fetch_allowed(
-        url,
+        RELEASES_LIST_API,
         &github_headers(),
         &|| cancel.load(Ordering::Relaxed),
         Instant::now() + Duration::from_secs(180),
@@ -761,11 +1074,7 @@ pub fn check_latest(
         return Err(status_error(outcome.status, outcome.retry_after.as_deref()));
     }
     let text = String::from_utf8(body).map_err(|_| "release data is not text".to_string())?;
-    if is_pre {
-        parse_release_list_json(&text, current, blocked_version, dismissed_version)
-    } else {
-        parse_release_json(&text)
-    }
+    parse_release_list_json(&text, current, blocked_version, dismissed_version)
 }
 
 // --- Download + stage ---
@@ -834,6 +1143,50 @@ fn sweep_staging_dir(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+/// Is this file name one of our own beside-exe scratch names
+/// (an atomic-write temp, a write probe, a broken stale lock,
+/// a copy-fallback temp)? The pid/counter suffix must be
+/// digits and dashes, so a user's file that merely starts
+/// like ours is never swept.
+fn is_own_temp_name(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "airo-update.txt.tmp-",
+        "airo-update.attempts.tmp-",
+        "airo-update.new.marker.tmp-",
+        "airo-update.offer.tmp-",
+        "airo-update.marker.tmp-",
+        "airo-update.lock.stale-",
+        "Airo-new.exe.tmp-",
+        "Airo.exe.tmp-",
+        ".airo-write-probe-",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
+    })
+}
+
+/// Sweep scratch files a crash orphaned beside the exe: the
+/// atomic-write temps and probes are created fresh each time,
+/// so one left behind is never reused, only litter. Plain
+/// files only — a link at a scratch name is left alone.
+fn sweep_beside_temps(exe: &Path) {
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_own_temp_name(&name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Startup sweep of update leftovers, run only by the copy
 /// that holds the single-instance lock (an extra launch must
 /// never delete the running copy's download). Recovery of an
@@ -845,6 +1198,7 @@ pub fn sweep_leftovers() {
     let Some(exe) = exe_path() else {
         return;
     };
+    sweep_beside_temps(&exe);
     if let Ok(dir) = staging_dir(&exe) {
         match on_disk(&dir) {
             OnDisk::PlainDir => sweep_staging_dir(&dir),
@@ -869,7 +1223,7 @@ pub fn sweep_leftovers() {
         });
         if lexists(&new) && (journal_proves || new_exe_proven_ours(&exe)) {
             if std::fs::remove_file(&new).is_ok() {
-                sync_parent(&new);
+                sync_parent_logged(&new, "staged copy removal");
                 clear_new_marker(&exe);
             }
         } else if !lexists(&new) {
@@ -965,9 +1319,14 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 
 /// Stream a file capped at `size + 1` and verify it against
 /// the expected hash, size and PE shape, without holding the
-/// whole exe in memory.
+/// whole exe in memory. The file must be one plain file by
+/// handle proof: a symlink, junction or hard link at the
+/// staged name whose target matches the hash was once reused
+/// as-is, and the swap rename then landed the link itself at
+/// the exe path, pointing wherever its target was later
+/// aimed. A link is never verified, reused or landed.
 fn verify_file(path: &Path, sha256: &str, size: u64) -> Result<(), String> {
-    let file = std::fs::File::open(path)
+    let file = open_plain_file(path)
         .map_err(|e| format!("could not read back {}: {e}", path.display()))?;
     let mut reader = file.take(size.saturating_add(1));
     let mut hasher = crate::core::sha256::Sha256::new();
@@ -1094,7 +1453,9 @@ pub fn download_and_stage(
             UpdateFailure::final_(format!("could not write the update beside Airo: {e}"))
         })?;
         drop(file);
-        sync_dir(&dir);
+        sync_dir(&dir).map_err(|e| {
+            UpdateFailure::final_(format!("could not flush the update folder to disk: {e}"))
+        })?;
         progress(Progress::Verifying);
         // Verify what is on disk, not what was in flight.
         verify_file(&staged, asset.sha256.as_deref().unwrap_or_default(), total)
@@ -1128,13 +1489,16 @@ pub fn discard_staged(staged: &Staged) {
 
 /// Rename with a few retries: an antivirus scan of the fresh
 /// exe can hold it briefly, and one sharing violation must
-/// not fail the whole update.
+/// not fail the whole update. The folder flush after a
+/// landed rename is logged on failure, not reported as a
+/// failed rename: the rename already happened, and a caller
+/// told otherwise would try to undo a swap that landed.
 fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut last = None;
     for attempt in 0..4 {
         match std::fs::rename(from, to) {
             Ok(()) => {
-                sync_parent(to);
+                sync_parent_logged(to, "rename");
                 return Ok(());
             }
             Err(e) => {
@@ -1154,14 +1518,16 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 /// this call, and leaving it orphaned blocked later attempts.
 fn copy_verified(from: &Path, to: &Path, sha256: &str, size: u64) -> Result<(), String> {
     let mut src =
-        std::fs::File::open(from).map_err(|e| format!("could not read {}: {e}", from.display()))?;
+        open_plain_file(from).map_err(|e| format!("could not read {}: {e}", from.display()))?;
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(to)
         .map_err(|e| format!("could not write {}: {e}", to.display()))?;
     let result = (|| -> Result<(), String> {
-        let copied = std::io::copy(&mut src, &mut dst)
+        // Bounded: a source grown or swapped after verify
+        // must not fill the disk before the size check.
+        let copied = std::io::copy(&mut std::io::Read::take(&mut src, size + 1), &mut dst)
             .map_err(|e| format!("could not copy the update into place: {e}"))?;
         if copied != size {
             return Err("the copied update is the wrong size".into());
@@ -1174,22 +1540,56 @@ fn copy_verified(from: &Path, to: &Path, sha256: &str, size: u64) -> Result<(), 
         let _ = std::fs::remove_file(to);
         return Err(e);
     }
-    sync_parent(to);
+    sync_parent(to).map_err(|e| format!("could not flush {} to disk: {e}", to.display()))?;
     if let Err(e) = verify_file(to, sha256, size) {
         let _ = std::fs::remove_file(to);
-        sync_parent(to);
+        sync_parent_logged(to, "rejected copy removal");
         return Err(e);
     }
     Ok(())
 }
 
+/// Copy-fallback landing for the exe path itself: copy to a
+/// temp beside the exe, verify it there, then rename it into
+/// place. Copying straight onto the exe path left a partial
+/// exe at that path on a crash mid-copy, and recovery reads
+/// an exe that exists but does not match the journal as
+/// "nothing interrupted" — the partial copy would run (or
+/// fail to) with the verified staged copy ignored. With the
+/// temp, a crash leaves the exe path missing and recovery
+/// installs the staged copy as designed.
+fn copy_verified_into_place(from: &Path, to: &Path, sha256: &str, size: u64) -> Result<(), String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Airo.exe".into());
+    let tmp = beside(
+        to,
+        &format!(
+            "{name}.tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
+    copy_verified(from, &tmp, sha256, size)?;
+    rename_retry(&tmp, to).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        sync_parent_logged(&tmp, "temp copy removal");
+        format!("could not move the copied update into place: {e}")
+    })
+}
+
 /// Pre-stage the verified download beside the exe as
 /// Airo-new.exe, with the ownership marker written before the
 /// copy lands so a crash at any point leaves a proven-ours
-/// file the sweep can remove. An existing file there is
-/// reused when it already matches the expected hash, replaced
-/// when the marker proves an older staged copy is ours, and
-/// otherwise never overwritten.
+/// file the sweep can remove. An existing plain file there
+/// is reused when it already matches the expected hash,
+/// replaced when the marker proves an older staged copy is
+/// ours, and otherwise never overwritten. A link at the
+/// staged name is never reused or replaced through: the
+/// hash proof refuses links, so it reads as a stranger's
+/// file and is left for the user to move.
 fn prestage_new_exe(exe: &Path, staged: &Staged) -> Result<PathBuf, String> {
     let new = new_exe_path(exe);
     let marker = NewExeMarker {
@@ -1205,7 +1605,7 @@ fn prestage_new_exe(exe: &Path, staged: &Staged) -> Result<PathBuf, String> {
         if new_exe_proven_ours(exe) {
             std::fs::remove_file(&new)
                 .map_err(|e| format!("could not remove the previous staged update: {e}"))?;
-            sync_parent(&new);
+            sync_parent_logged(&new, "previous staged copy removal");
             clear_new_marker(exe);
         } else {
             return Err(format!(
@@ -1236,6 +1636,35 @@ fn prestage_new_exe(exe: &Path, staged: &Staged) -> Result<PathBuf, String> {
         format!("could not stage the update beside Airo: {e}")
     })?;
     Ok(new)
+}
+
+/// Land the swap journal, then — only then — clear the
+/// previous rollback copy. The old order deleted `.old`
+/// before the journal was written: a crash or a failed
+/// journal write in between destroyed the rollback copy for
+/// the copy still running, whose journal still said pending.
+/// Now the journal reaches `swapping` first (a crash there
+/// leaves the old exe in place and the pending state is
+/// cleared by its next launch), the attempt marker is
+/// settled, and `.old` goes last, with its marker rewritten
+/// before the rename so a crash after it still proves the
+/// new `.old` is ours.
+fn land_swap_journal(exe: &Path, journal: &mut Journal) -> Result<(), String> {
+    journal.swap = swap_phase::PREPARED;
+    write_journal_retry(exe, journal)?;
+    // From here a crash is recoverable from the journal.
+    journal.swap = swap_phase::SWAPPING;
+    write_journal_retry(exe, journal)?;
+    // A fresh attempt cycle: the old count (and a block the
+    // journal now carries) must not count against this swap.
+    clear_attempt_marker_if_carried(exe, &journal.blocked_version);
+    let old = old_exe_path(exe);
+    if lexists(&old) {
+        std::fs::remove_file(&old)
+            .map_err(|e| format!("could not remove the previous update copy: {e}"))?;
+        sync_parent(&old).map_err(|e| format!("could not flush the previous copy removal: {e}"))?;
+    }
+    write_old_marker(exe)
 }
 
 /// Swap a staged, verified update in and write the pending
@@ -1289,14 +1718,6 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     verify_file(&new, &staged.sha256, staged.size).map_err(|e| {
         format!("the staged update no longer verifies ({e}); nothing was installed")
     })?;
-    if lexists(&old) {
-        std::fs::remove_file(&old)
-            .map_err(|e| format!("could not remove the previous update copy: {e}"))?;
-        sync_parent(&old);
-    }
-    // Marker first: a crash after the rename still proves the
-    // .old file is ours.
-    write_old_marker(&exe)?;
     // The blocked version may live only in the fallback
     // marker; the new journal carries it from here.
     let blocked = blocked_version_at(&exe);
@@ -1310,14 +1731,6 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     journal.staged_sha256 = staged.sha256.clone();
     journal.staged_size = staged.size;
     journal.staged_at = unix_now_secs();
-    journal.swap = swap_phase::PREPARED;
-    write_journal_retry(&exe, &journal)?;
-    // From here a crash is recoverable from the journal.
-    journal.swap = swap_phase::SWAPPING;
-    write_journal_retry(&exe, &journal)?;
-    // A fresh attempt cycle: the old count (and a block the
-    // journal now carries) must not count against this swap.
-    clear_attempt_marker_if_carried(&exe, &journal.blocked_version);
 
     let abort = |journal: &Journal, message: String| -> String {
         // Swap refused or undone: the journal must not count
@@ -1333,6 +1746,9 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
         message
     };
 
+    if let Err(e) = land_swap_journal(&exe, &mut journal) {
+        return Err(abort(&journal, e));
+    }
     if let Err(e) = rename_retry(&exe, &old) {
         if !ours {
             let _ = std::fs::remove_file(old_marker_path(&exe));
@@ -1349,9 +1765,10 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     let landed = rename_retry(&new, &exe)
         .map_err(|e| e.to_string())
         .or_else(|_| {
-            // Rename refused (sharing): copy instead, synced and
-            // verified before it counts as landed.
-            copy_verified(&new, &exe, &staged.sha256, staged.size)
+            // Rename refused (sharing): copy instead, to a temp
+            // beside the exe, verified there, then renamed in —
+            // never straight onto the exe path.
+            copy_verified_into_place(&new, &exe, &staged.sha256, staged.size)
         });
     let landed = landed.and_then(|()| {
         // Verify the exe that actually landed.
@@ -1389,7 +1806,7 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     if lexists(&new) {
         // Copy-fallback path left the pre-staged copy behind.
         let _ = std::fs::remove_file(&new);
-        sync_parent(&new);
+        sync_parent_logged(&new, "staged copy removal");
     }
     clear_new_marker(&exe);
     Ok(exe)
@@ -1410,130 +1827,211 @@ pub enum Recovery {
     Stranded(String),
 }
 
+/// Where a recovery journal may sit for a copy launched as
+/// `current`, as anchor paths (only the anchor's folder is
+/// used): beside this exe, and — only when this copy sits in
+/// the Airo-update staging folder — one folder up, where the
+/// exe being updated lives. A copy launched from any other
+/// subfolder must not reach into its parent folder's update.
+fn recovery_journal_anchors(current: &Path) -> Vec<PathBuf> {
+    let in_staging = current
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Airo-update"));
+    if in_staging {
+        if let Some(parent) = current.parent().and_then(|dir| dir.parent()) {
+            return vec![parent.join("Airo.exe"), current.to_path_buf()];
+        }
+    }
+    vec![current.to_path_buf()]
+}
+
+/// The exe a journal found beside `anchor` belongs to: the
+/// journal's own recorded path, never the running copy's —
+/// launched as Airo-new.exe beside a missing Airo.exe, the
+/// running copy is not the target. The recorded path is
+/// trusted only when its folder is the folder the journal was
+/// found in, so a journal copied from elsewhere cannot aim
+/// recovery at another folder's exe.
+fn journal_target(anchor: &Path, journal: &Journal) -> Option<PathBuf> {
+    let target = PathBuf::from(&journal.exe_path);
+    let folder = anchor.parent()?;
+    if target.file_name().is_none()
+        || !target.parent().is_some_and(|dir| paths_match(dir, folder))
+        || !journal.applies_to(&target.to_string_lossy())
+    {
+        return None;
+    }
+    Some(target)
+}
+
 pub fn recover_interrupted_swap() -> Recovery {
     let Some(current) = exe_path() else {
         return Recovery::Run;
     };
-    // Candidate journal locations: beside this exe, and one
-    // folder up (launched from the Airo-update staging folder).
-    let mut candidates = vec![current.clone()];
-    if let Some(parent) = current.parent().and_then(|p| p.parent()) {
-        candidates.push(parent.join("Airo.exe"));
-    }
-    for exe in candidates {
-        let Some(journal) = read_journal_at(&exe) else {
-            continue;
-        };
-        if !journal.applies_to(&exe.to_string_lossy()) {
-            continue;
-        }
-        let staged = if journal.staged_path.is_empty() {
-            new_exe_path(&exe)
-        } else {
-            PathBuf::from(&journal.staged_path)
-        };
-        let exe_exists = on_disk(&exe) == OnDisk::PlainFile;
-        let action = recovery_action(
-            Some(&journal),
-            exe_exists,
-            exe_exists && file_matches(&exe, &journal.staged_sha256, journal.staged_size),
-            file_matches(&staged, &journal.staged_sha256, journal.staged_size),
-            marker_is_ours(&exe) && lexists(&old_exe_path(&exe)),
-        );
-        match action {
-            RecoveryAction::None => continue,
-            RecoveryAction::MarkLanded => {
-                if let Some(_lock) = acquire_lock(&exe) {
-                    if let Some(mut fresh) = read_journal_at(&exe) {
-                        fresh.swap = swap_phase::LANDED;
-                        if let Err(e) = write_journal_retry(&exe, &fresh) {
-                            log_update(&exe, &format!("update recovery journal write failed: {e}"));
-                        }
-                    }
-                }
-                return Recovery::Run;
-            }
-            RecoveryAction::InstallStaged => {
-                let Some(_lock) = acquire_lock(&exe) else {
-                    return Recovery::Run;
-                };
-                // A dangling link at the exe path is stepped
-                // over; a plain file would have been exe_exists.
-                if lexists(&exe) && on_disk(&exe) == OnDisk::Link {
-                    let _ = std::fs::remove_file(&exe);
-                }
-                let moved = rename_retry(&staged, &exe)
-                    .map_err(|e| e.to_string())
-                    .or_else(|_| {
-                        copy_verified(&staged, &exe, &journal.staged_sha256, journal.staged_size)
-                    });
-                match moved {
-                    Ok(()) => {
-                        if !lexists(&staged) {
-                            clear_new_marker(&exe);
-                        }
-                        let mut fresh = journal.clone();
-                        fresh.swap = swap_phase::LANDED;
-                        fresh.attempts = 0;
-                        if let Err(e) = write_journal_retry(&exe, &fresh) {
-                            log_update(&exe, &format!("update recovery journal write failed: {e}"));
-                        }
-                        return if paths_match(&current, &exe) {
-                            Recovery::Run
-                        } else {
-                            Recovery::Relaunch(exe)
-                        };
-                    }
-                    Err(e) => {
-                        return Recovery::Stranded(format!(
-                            "Airo's update was interrupted and the new exe could not be put in place ({e}). The previous exe is at {} and the new one at {}; rename one of them to {} and open it.",
-                            old_exe_path(&exe).display(),
-                            staged.display(),
-                            exe.display()
-                        ));
-                    }
-                }
-            }
-            RecoveryAction::RestoreOld => {
-                let Some(_lock) = acquire_lock(&exe) else {
-                    return Recovery::Run;
-                };
-                if lexists(&exe) && on_disk(&exe) == OnDisk::Link {
-                    let _ = std::fs::remove_file(&exe);
-                }
-                match rename_retry(&old_exe_path(&exe), &exe) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(old_marker_path(&exe));
-                        let mut fresh = journal.clone();
-                        fresh.pending = false;
-                        fresh.swap = swap_phase::PREPARED;
-                        if let Err(e) = write_journal_retry(&exe, &fresh) {
-                            log_update(&exe, &format!("update recovery journal write failed: {e}"));
-                        }
-                        return if paths_match(&current, &exe) {
-                            Recovery::Run
-                        } else {
-                            Recovery::Relaunch(exe)
-                        };
-                    }
-                    Err(e) => {
-                        return Recovery::Stranded(format!(
-                            "Airo's update was interrupted and the previous exe could not be put back ({e}). It is at {}; rename it to {} and open it.",
-                            old_exe_path(&exe).display(),
-                            exe.display()
-                        ));
-                    }
-                }
-            }
-            RecoveryAction::Stranded => {
-                return Recovery::Stranded(format!(
-                    "Airo's update was interrupted and no verified exe could be put back at {}. Download Airo.exe again into this folder; your settings beside it are untouched.",
-                    exe.display()
-                ));
-            }
+    for anchor in recovery_journal_anchors(&current) {
+        if let Some(recovery) = recover_anchor(&current, &anchor) {
+            return recovery;
         }
     }
     Recovery::Run
+}
+
+/// The failed exe a rollback renamed aside, first name only:
+/// its presence beside a landed journal is the evidence a
+/// rollback was interrupted between its two renames.
+fn failed_exe_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_os_string();
+    s.push(".failed");
+    PathBuf::from(s)
+}
+
+/// Journal, target exe and decided action for one anchor,
+/// from the files as they stand right now.
+fn recovery_snapshot(anchor: &Path) -> Option<(PathBuf, Journal, RecoveryAction)> {
+    let journal = read_journal_at(anchor)?;
+    let exe = journal_target(anchor, &journal)?;
+    // Install only ever stages beside the exe; a journal
+    // naming any other path is not ours to act on, or
+    // recovery would move that file into Airo.exe.
+    if !journal.staged_path.is_empty()
+        && !paths_match(&PathBuf::from(&journal.staged_path), &new_exe_path(&exe))
+    {
+        return None;
+    }
+    let staged = new_exe_path(&exe);
+    let exe_exists = on_disk(&exe) == OnDisk::PlainFile;
+    let action = recovery_action(
+        Some(&journal),
+        exe_exists,
+        exe_exists && file_matches(&exe, &journal.staged_sha256, journal.staged_size),
+        file_matches(&staged, &journal.staged_sha256, journal.staged_size),
+        marker_is_ours(&exe) && old_exe_plausible(&exe),
+        on_disk(&failed_exe_path(&exe)) == OnDisk::PlainFile,
+    );
+    Some((exe, journal, action))
+}
+
+/// Recover at one anchor, or None to try the next anchor.
+/// The action is decided, the update lock taken, and the
+/// whole snapshot re-decided under the lock before anything
+/// moves: acting on the unlocked decision once renamed a
+/// staged copy over an exe another copy had just restored,
+/// and marked journals landed that no longer said swapping.
+fn recover_anchor(current: &Path, anchor: &Path) -> Option<Recovery> {
+    let (exe, _, action) = recovery_snapshot(anchor)?;
+    if action == RecoveryAction::None {
+        return None;
+    }
+    // Another copy is installing or recovering: it owns the
+    // folder state, and a stranded message from a snapshot
+    // taken mid-swap would be a lie.
+    let Some(_lock) = acquire_lock(&exe) else {
+        return Some(Recovery::Run);
+    };
+    let Some((fresh_exe, journal, action)) = recovery_snapshot(anchor) else {
+        return Some(Recovery::Run);
+    };
+    if !paths_match(&fresh_exe, &exe) || action == RecoveryAction::None {
+        return Some(Recovery::Run);
+    }
+    let staged = new_exe_path(&exe);
+    let relaunch_or_run = |exe: PathBuf| {
+        if paths_match(current, &exe) {
+            Recovery::Run
+        } else {
+            Recovery::Relaunch(exe)
+        }
+    };
+    Some(match action {
+        RecoveryAction::None => Recovery::Run,
+        RecoveryAction::MarkLanded => {
+            let mut fresh = journal.clone();
+            fresh.swap = swap_phase::LANDED;
+            if let Err(e) = write_journal_retry(&exe, &fresh) {
+                log_update(&exe, &format!("update recovery journal write failed: {e}"));
+            }
+            Recovery::Run
+        }
+        RecoveryAction::InstallStaged => {
+            // A dangling link at the exe path is stepped
+            // over; a plain file would have been exe_exists.
+            if lexists(&exe) && on_disk(&exe) == OnDisk::Link {
+                let _ = std::fs::remove_file(&exe);
+            }
+            let moved = rename_retry(&staged, &exe)
+                .map_err(|e| e.to_string())
+                .or_else(|_| {
+                    copy_verified_into_place(
+                        &staged,
+                        &exe,
+                        &journal.staged_sha256,
+                        journal.staged_size,
+                    )
+                });
+            match moved {
+                Ok(()) => {
+                    if !lexists(&staged) {
+                        clear_new_marker(&exe);
+                    }
+                    let mut fresh = journal.clone();
+                    fresh.swap = swap_phase::LANDED;
+                    fresh.attempts = 0;
+                    if let Err(e) = write_journal_retry(&exe, &fresh) {
+                        log_update(&exe, &format!("update recovery journal write failed: {e}"));
+                    }
+                    relaunch_or_run(exe)
+                }
+                Err(e) => Recovery::Stranded(format!(
+                    "Airo's update was interrupted and the new exe could not be put in place ({e}). The previous exe is at {} and the new one at {}; rename one of them to {} and open it.",
+                    old_exe_path(&exe).display(),
+                    staged.display(),
+                    exe.display()
+                )),
+            }
+        }
+        RecoveryAction::RestoreOld | RecoveryAction::RestoreOldBlocked => {
+            if lexists(&exe) && on_disk(&exe) == OnDisk::Link {
+                let _ = std::fs::remove_file(&exe);
+            }
+            match rename_retry(&old_exe_path(&exe), &exe) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(old_marker_path(&exe));
+                    sync_parent_logged(&exe, "recovery restore");
+                    let mut fresh = journal.clone();
+                    fresh.pending = false;
+                    fresh.swap = swap_phase::PREPARED;
+                    fresh.attempts = 0;
+                    if action == RecoveryAction::RestoreOldBlocked {
+                        fresh.blocked_version = canonical_version(&fresh.to_version)
+                            .unwrap_or_else(|| fresh.to_version.clone());
+                    }
+                    // A blocked version rides the fallback
+                    // marker when the journal write fails.
+                    if fresh.blocked_version.is_empty() {
+                        if let Err(e) = write_journal_retry(&exe, &fresh) {
+                            log_update(
+                                &exe,
+                                &format!("update recovery journal write failed: {e}"),
+                            );
+                        }
+                    } else {
+                        record_blocked(&exe, &fresh);
+                    }
+                    relaunch_or_run(exe)
+                }
+                Err(e) => Recovery::Stranded(format!(
+                    "Airo's update was interrupted and the previous exe could not be put back ({e}). It is at {}; rename it to {} and open it.",
+                    old_exe_path(&exe).display(),
+                    exe.display()
+                )),
+            }
+        }
+        RecoveryAction::Stranded => Recovery::Stranded(format!(
+            "Airo's update was interrupted and no verified exe could be put back at {}. Download Airo.exe again into this folder; your settings beside it are untouched.",
+            exe.display()
+        )),
+    })
 }
 
 /// Re-read the journal and fold in the fallback attempt
@@ -1576,6 +2074,49 @@ fn record_blocked(exe: &Path, journal: &Journal) {
     }
 }
 
+/// Clear a fallback marker that blocks `version` itself:
+/// written ahead of a rollback that never happened, it must
+/// not keep blocking a version that has since proven
+/// healthy. A marker blocking any other version stays.
+fn clear_blocked_marker_for(exe: &Path, version: &str) {
+    if let Some(m) = read_attempt_marker(exe) {
+        if m.blocked && versions_equal(&m.version, version) {
+            clear_attempt_marker(exe);
+        }
+    }
+}
+
+/// Record the rollback in the journal BEFORE its renames:
+/// swap back to `swapping` with the staged proof cleared
+/// (so recovery restores the old exe instead of reinstalling
+/// the failed one) and the failed version already blocked,
+/// plus the same block in the fallback marker. A crash
+/// between the rollback renames then leaves a journal
+/// recovery can finish, instead of a landed journal beside
+/// no exe at all. Both writes are best effort and logged:
+/// failing to record must not stop the rollback itself, and
+/// recovery also finishes a landed journal when the
+/// `.failed` copy proves a rollback was interrupted.
+fn begin_rollback(exe: &Path, journal: &mut Journal) {
+    journal.blocked_version =
+        canonical_version(&journal.to_version).unwrap_or_else(|| journal.to_version.clone());
+    journal.swap = swap_phase::SWAPPING;
+    journal.staged_path.clear();
+    journal.staged_sha256.clear();
+    journal.staged_size = 0;
+    if let Err(e) = write_journal_retry(exe, journal) {
+        log_update(exe, &format!("update rollback journal write failed: {e}"));
+    }
+    let marker = AttemptMarker {
+        version: journal.blocked_version.clone(),
+        attempts: 0,
+        blocked: true,
+    };
+    if let Err(e) = write_attempt_marker(exe, &marker) {
+        log_update(exe, &format!("update rollback marker write failed: {e}"));
+    }
+}
+
 /// Called once per launch, AFTER the single-instance lock is
 /// held: only a launch that actually becomes the running
 /// copy counts an attempt, and only when it is the new
@@ -1595,7 +2136,27 @@ pub fn launch_gate() -> LaunchGate {
     match launch_action(Some(&journal), &exe.to_string_lossy(), current_version()) {
         LaunchAction::Run => LaunchGate::Run,
         LaunchAction::ClearAndRun => {
+            // Under the lock and re-judged, like counting: an
+            // unlocked clear raced confirm_healthy and could
+            // resurrect or drop its record.
+            let Some(_lock) = acquire_lock_retry(&exe) else {
+                return LaunchGate::Run;
+            };
+            if let Some(fresh) = journal_with_attempts(&exe) {
+                journal = fresh;
+            }
+            if launch_action(Some(&journal), &exe.to_string_lossy(), current_version())
+                != LaunchAction::ClearAndRun
+            {
+                return LaunchGate::Run;
+            }
             journal.pending = false;
+            // A block naming this very version was written
+            // ahead of a rollback that never happened; the
+            // healthy proof that confirmed it clears it.
+            if versions_equal(&journal.blocked_version, &journal.to_version) {
+                journal.blocked_version.clear();
+            }
             let recorded = if journal.blocked_version.is_empty() {
                 clear_journal_at(&exe)
             } else {
@@ -1604,6 +2165,7 @@ pub fn launch_gate() -> LaunchGate {
             if recorded {
                 cleanup_old(&exe);
                 clear_attempt_marker_if_carried(&exe, &journal.blocked_version);
+                clear_blocked_marker_for(&exe, &journal.to_version);
             } else {
                 log_update(&exe, "confirmed update journal could not be cleared");
             }
@@ -1690,13 +2252,14 @@ pub fn launch_gate() -> LaunchGate {
                     // we hold the lock: treat this start as
                     // unproven and roll back now, instead of
                     // crashing and recounting from zero forever.
-                    if lock.is_some() && rollback_to_old(&exe) {
+                    if lock.is_some() && {
+                        begin_rollback(&exe, &mut journal);
+                        rollback_to_old(&exe)
+                    } {
                         journal.pending = false;
                         journal.confirmed = false;
                         journal.attempts = 0;
                         journal.swap = swap_phase::PREPARED;
-                        journal.blocked_version = canonical_version(&journal.to_version)
-                            .unwrap_or_else(|| journal.to_version.clone());
                         record_blocked(&exe, &journal);
                         LaunchGate::RolledBack(exe)
                     } else {
@@ -1725,12 +2288,13 @@ pub fn launch_gate() -> LaunchGate {
             }
             let blocked = canonical_version(&journal.to_version)
                 .unwrap_or_else(|| journal.to_version.clone());
+            begin_rollback(&exe, &mut journal);
             if rollback_to_old(&exe) {
                 journal.pending = false;
                 journal.confirmed = false;
                 journal.attempts = 0;
                 journal.swap = swap_phase::PREPARED;
-                journal.blocked_version = blocked;
+                journal.blocked_version = blocked.clone();
                 record_blocked(&exe, &journal);
                 LaunchGate::RolledBack(exe)
             } else {
@@ -1750,13 +2314,49 @@ pub fn launch_gate() -> LaunchGate {
     }
 }
 
+/// Is the .old copy a plausible Airo exe at all: a plain
+/// file, inside the same size window a download must fit,
+/// with a real PE header? The journal records the new exe's
+/// hash, not the old one's, so this is the minimum proof
+/// available — a truncated or replaced .old must never be
+/// swapped in as the exe and relaunched.
+fn old_exe_plausible(exe: &Path) -> bool {
+    let old = old_exe_path(exe);
+    if on_disk(&old) != OnDisk::PlainFile {
+        return false;
+    }
+    // Size and header from the checked handle, not a path
+    // check a swap can race.
+    let Ok(mut file) = open_plain_file(&old) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !(MIN_EXE_BYTES as u64..=MAX_EXE_BYTES as u64).contains(&meta.len()) {
+        return false;
+    }
+    let mut head = vec![0u8; 64 * 1024];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return false,
+        }
+    }
+    is_pe_exe(&head[..filled])
+}
+
 /// Restore .old as the exe. Ownership first: an unmarked
-/// .old is the user's own file and is never moved. The
-/// failed exe is kept as .failed, never deleted blind;
-/// blocked names (dangling links included) are stepped over.
+/// .old is the user's own file and is never moved, and an
+/// implausible one (truncated, replaced) is never swapped
+/// in. The failed exe is kept as .failed, never deleted
+/// blind; blocked names (dangling links included) are
+/// stepped over.
 fn rollback_to_old(exe: &Path) -> bool {
     let old = old_exe_path(exe);
-    if !marker_is_ours(exe) || !lexists(&old) {
+    if !marker_is_ours(exe) || !old_exe_plausible(exe) {
         return false;
     }
     let mut failed = None;
@@ -1784,7 +2384,7 @@ fn rollback_to_old(exe: &Path) -> bool {
         return false;
     }
     let _ = std::fs::remove_file(old_marker_path(exe));
-    sync_parent(exe);
+    sync_parent_logged(exe, "rollback");
     true
 }
 
@@ -1797,7 +2397,7 @@ fn cleanup_old(exe: &Path) {
     // a failed delete never orphans an unmarked .old.
     if !lexists(&old) || std::fs::remove_file(&old).is_ok() {
         let _ = std::fs::remove_file(old_marker_path(exe));
-        sync_parent(exe);
+        sync_parent_logged(exe, "previous copy removal");
     }
 }
 
@@ -1813,32 +2413,68 @@ pub fn confirm_healthy() -> bool {
     let Some(exe) = exe_path() else {
         return false;
     };
-    let Some(_lock) = acquire_lock(&exe) else {
+    confirm_healthy_at(&exe, current_version())
+}
+
+fn confirm_healthy_at(exe: &Path, version: &str) -> bool {
+    let Some(_lock) = acquire_lock(exe) else {
         return false;
     };
-    let Some(mut journal) = read_journal_at(&exe) else {
-        return true; // Nothing pending to confirm.
+    let mut journal = match read_journal_state(exe) {
+        JournalRead::Ok(journal) => journal,
+        // No journal: nothing pending. A marked rollback copy
+        // left by an earlier cleanup that failed still goes.
+        JournalRead::Missing => {
+            cleanup_old(exe);
+            clear_blocked_marker_for(exe, version);
+            return true;
+        }
+        // Corrupt: quarantined by the reader, its blocked
+        // version salvaged to the marker. Nothing pending
+        // can be proven from it, and this copy is healthy.
+        JournalRead::Corrupt => {
+            cleanup_old(exe);
+            return true;
+        }
+        // Unreadable right now (sharing, a link, permission):
+        // not recorded, retry. Reporting success here once
+        // stopped the retry for good, kept the rollback copy
+        // forever, and let attempts keep counting against a
+        // healthy copy until it rolled back.
+        JournalRead::Transient => {
+            log_update(
+                exe,
+                "healthy update confirmation deferred: journal unreadable",
+            );
+            return false;
+        }
     };
     if !journal.pending || !journal.applies_to(&exe.to_string_lossy()) {
         return true;
     }
-    if !versions_equal(current_version(), &journal.to_version) {
+    if !versions_equal(version, &journal.to_version) {
         return true; // Not the new copy; nothing to confirm.
     }
     journal.pending = false;
     journal.confirmed = true;
     journal.attempts = 0;
     journal.swap = swap_phase::LANDED;
+    // A block naming this version was written ahead of a
+    // rollback that never happened; healthy proof clears it.
+    if versions_equal(&journal.blocked_version, &journal.to_version) {
+        journal.blocked_version.clear();
+    }
     let recorded = if journal.blocked_version.is_empty() {
-        clear_journal_at(&exe)
+        clear_journal_at(exe)
     } else {
-        write_journal_retry(&exe, &journal).is_ok()
+        write_journal_retry(exe, &journal).is_ok()
     };
     if recorded {
-        cleanup_old(&exe);
-        clear_attempt_marker_if_carried(&exe, &journal.blocked_version);
+        cleanup_old(exe);
+        clear_attempt_marker_if_carried(exe, &journal.blocked_version);
+        clear_blocked_marker_for(exe, &journal.to_version);
     } else {
-        log_update(&exe, "healthy update confirmation could not be recorded");
+        log_update(exe, "healthy update confirmation could not be recorded");
     }
     recorded
 }
@@ -1982,6 +2618,121 @@ mod tests {
     }
 
     #[test]
+    fn recovery_anchors_and_journal_target_exact() {
+        let dir = temp_dir("recovery");
+        // Launched as Airo-new.exe beside the missing exe: the
+        // journal beside it names Airo.exe, and that recorded
+        // path — not the running copy — is the target.
+        let new = dir.join("Airo-new.exe");
+        assert_eq!(recovery_journal_anchors(&new), vec![new.clone()]);
+        let journal = Journal::new(
+            dir.join("Airo.exe").to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        assert_eq!(journal_target(&new, &journal), Some(dir.join("Airo.exe")));
+        // A journal naming another folder's exe is not aimed
+        // there from here.
+        let foreign = Journal::new(
+            dir.join("elsewhere")
+                .join("Airo.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        assert_eq!(journal_target(&new, &foreign), None);
+        // From the staging folder, the parent folder's journal
+        // is checked first; from any other subfolder, never.
+        let staged = dir.join("Airo-update").join("Airo-new-1-0.exe");
+        assert_eq!(
+            recovery_journal_anchors(&staged),
+            vec![dir.join("Airo.exe"), staged.clone()]
+        );
+        let nested = dir.join("sub").join("Airo.exe");
+        assert_eq!(recovery_journal_anchors(&nested), vec![nested]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_into_place_lands_via_temp_and_cleans_up() {
+        let dir = temp_dir("copyplace");
+        let bytes = pe_bytes(600_000, 5);
+        let src = dir.join("Airo-new.exe");
+        std::fs::write(&src, &bytes).unwrap();
+        let dst = dir.join("Airo.exe");
+        let sha = crate::core::sha256::sha256_hex(&bytes);
+        copy_verified_into_place(&src, &dst, &sha, bytes.len() as u64).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), bytes);
+        // A failed copy leaves neither a partial exe nor a temp.
+        std::fs::remove_file(&dst).unwrap();
+        assert!(copy_verified_into_place(&src, &dst, &"0".repeat(64), bytes.len() as u64).is_err());
+        assert!(!dst.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_exe_plausible_exact() {
+        let dir = temp_dir("old");
+        let exe = dir.join("Airo.exe");
+        assert!(!old_exe_plausible(&exe), "missing");
+        std::fs::write(old_exe_path(&exe), pe_bytes(600_000, 3)).unwrap();
+        assert!(old_exe_plausible(&exe));
+        std::fs::write(old_exe_path(&exe), vec![0u8; 600_000]).unwrap();
+        assert!(!old_exe_plausible(&exe), "not a PE");
+        std::fs::write(old_exe_path(&exe), pe_bytes(1_000, 3)).unwrap();
+        assert!(!old_exe_plausible(&exe), "below the size floor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beside_temp_sweep_exact() {
+        for ours in [
+            "airo-update.txt.tmp-123-0",
+            "airo-update.attempts.tmp-123-4",
+            "airo-update.new.marker.tmp-123-0",
+            "airo-update.offer.tmp-123-0",
+            "airo-update.marker.tmp-123",
+            "airo-update.lock.stale-123",
+            "Airo-new.exe.tmp-123-0",
+            "Airo.exe.tmp-123-0",
+            ".airo-write-probe-123-0",
+        ] {
+            assert!(is_own_temp_name(ours), "{ours}");
+        }
+        for theirs in [
+            "airo-update.txt",
+            "airo-update.txt.tmp-mine",
+            "airo-update.txt.tmp-",
+            "Airo.exe",
+            "Airo-new.exe",
+            "notes.tmp-123",
+        ] {
+            assert!(!is_own_temp_name(theirs), "{theirs}");
+        }
+        let dir = temp_dir("sweep");
+        let exe = dir.join("Airo.exe");
+        std::fs::write(dir.join("airo-update.offer.tmp-123-0"), b"x").unwrap();
+        std::fs::write(dir.join("airo-update.txt.tmp-mine"), b"x").unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        sweep_beside_temps(&exe);
+        assert!(!dir.join("airo-update.offer.tmp-123-0").exists());
+        assert!(
+            dir.join("airo-update.txt.tmp-mine").exists(),
+            "user file kept"
+        );
+        assert!(exe.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn attempt_marker_io_round_trip() {
         let dir = temp_dir("attempts");
         let exe = dir.join("Airo.exe");
@@ -1995,6 +2746,270 @@ mod tests {
         assert_eq!(read_attempt_marker(&exe), Some(marker));
         assert!(clear_attempt_marker(&exe));
         assert_eq!(read_attempt_marker(&exe), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn land_swap_journal_deletes_old_only_after_journal_lands() {
+        let dir = temp_dir("landjournal");
+        let exe = dir.join("Airo.exe");
+        std::fs::write(&exe, pe_bytes(600_000, 1)).unwrap();
+        std::fs::write(old_exe_path(&exe), pe_bytes(600_000, 2)).unwrap();
+        write_old_marker(&exe).unwrap();
+        // Journal path blocked by a directory: the write
+        // fails and the rollback copy must survive.
+        std::fs::create_dir(journal_path(&exe)).unwrap();
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        assert!(land_swap_journal(&exe, &mut journal).is_err());
+        assert!(
+            old_exe_path(&exe).exists(),
+            "old copy kept on journal failure"
+        );
+        // Unblocked: journal lands swapping, then old goes.
+        std::fs::remove_dir(journal_path(&exe)).unwrap();
+        land_swap_journal(&exe, &mut journal).unwrap();
+        assert_eq!(journal.swap, swap_phase::SWAPPING);
+        assert_eq!(
+            read_journal_at(&exe).map(|j| j.swap),
+            Some(swap_phase::SWAPPING)
+        );
+        assert!(
+            !old_exe_path(&exe).exists(),
+            "old copy cleared after journal"
+        );
+        assert!(marker_is_ours(&exe), "marker ready for the rename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_healthy_unreadable_journal_is_not_success() {
+        let dir = temp_dir("confirm");
+        let exe = dir.join("Airo.exe");
+        std::fs::write(&exe, pe_bytes(600_000, 1)).unwrap();
+        // Nothing pending: success.
+        assert!(confirm_healthy_at(&exe, "0.5.0"));
+        // Journal unreadable (a directory at its name): not
+        // success, so the caller retries instead of keeping
+        // the rollback copy and counting attempts forever.
+        std::fs::create_dir(journal_path(&exe)).unwrap();
+        assert!(!confirm_healthy_at(&exe, "0.5.0"));
+        std::fs::remove_dir(journal_path(&exe)).unwrap();
+        // Pending journal for this version: recorded, journal
+        // and rollback copy cleared.
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        journal.swap = swap_phase::LANDED;
+        write_journal_at(&exe, &journal).unwrap();
+        std::fs::write(old_exe_path(&exe), pe_bytes(600_000, 2)).unwrap();
+        write_old_marker(&exe).unwrap();
+        assert!(confirm_healthy_at(&exe, "0.5.0"));
+        assert!(!journal_path(&exe).exists());
+        assert!(!old_exe_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_never_overwrites_and_rechecks_content() {
+        let dir = temp_dir("quarantine");
+        let exe = dir.join("Airo.exe");
+        let path = journal_path(&exe);
+        std::fs::write(&path, b"corrupt").unwrap();
+        let mut taken = path.as_os_str().to_os_string();
+        taken.push(".corrupt");
+        let taken = PathBuf::from(taken);
+        std::fs::write(&taken, b"user file").unwrap();
+        assert!(quarantine(&path, Some(b"corrupt"), 64 * 1024));
+        assert_eq!(
+            std::fs::read(&taken).unwrap(),
+            b"user file",
+            "never overwritten"
+        );
+        assert!(!path.exists());
+        // Content changed since the corrupt read (a fresh
+        // record landed): quarantine must not move it.
+        std::fs::write(&path, b"fresh valid record").unwrap();
+        assert!(!quarantine(&path, Some(b"corrupt"), 64 * 1024));
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh valid record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_blocked_survives_quarantine() {
+        let dir = temp_dir("salvage");
+        let exe = dir.join("Airo.exe");
+        // Corrupt journal carrying a blocked line.
+        std::fs::write(
+            journal_path(&exe),
+            "airo update journal\nexe zz\nblocked 0.4.9\n",
+        )
+        .unwrap();
+        assert!(matches!(read_journal_state(&exe), JournalRead::Corrupt));
+        assert!(!journal_path(&exe).exists(), "quarantined");
+        assert_eq!(
+            blocked_version_at(&exe),
+            "0.4.9",
+            "block salvaged to marker"
+        );
+        // Corrupt marker carrying a block: restored parseable.
+        let dir2 = temp_dir("salvage2");
+        let exe2 = dir2.join("Airo.exe");
+        std::fs::write(
+            attempt_marker_path(&exe2),
+            "airo update attempts\nversion 0.4.8\nattempts x\nblocked 1\n",
+        )
+        .unwrap();
+        assert_eq!(read_attempt_marker(&exe2), None);
+        assert_eq!(blocked_version_at(&exe2), "0.4.8", "marker block restored");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn prestage_refuses_link_at_staged_name() {
+        let dir = temp_dir("prestagelink");
+        let exe = dir.join("Airo.exe");
+        let bytes = pe_bytes(600_000, 7);
+        let staged = staged_in(&dir, &bytes, "0.5.0");
+        // A hard link at the staged name pointing at matching
+        // bytes: never reused (the swap would land the link
+        // at the exe path), never deleted, refused plainly.
+        std::fs::hard_link(&staged.path, new_exe_path(&exe)).unwrap();
+        assert!(!file_matches(
+            &new_exe_path(&exe),
+            &staged.sha256,
+            staged.size
+        ));
+        assert!(prestage_new_exe(&exe, &staged).is_err());
+        assert!(lexists(&new_exe_path(&exe)), "link left exactly as found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_anchor_finishes_interrupted_rollback() {
+        let dir = temp_dir("rollbackcrash");
+        let exe = dir.join("Airo.exe");
+        let old_bytes = pe_bytes(600_000, 2);
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
+        write_old_marker(&exe).unwrap();
+        // Rollback renamed the failed exe aside, then crashed
+        // before renaming the old exe back.
+        std::fs::write(failed_exe_path(&exe), pe_bytes(600_000, 9)).unwrap();
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        journal.swap = swap_phase::LANDED;
+        journal.attempts = 3;
+        write_journal_at(&exe, &journal).unwrap();
+        let current = new_exe_path(&exe);
+        match recover_anchor(&current, &current) {
+            Some(Recovery::Relaunch(path)) => assert_eq!(path, exe),
+            _ => panic!("expected relaunch of restored exe"),
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), old_bytes);
+        let journal = read_journal_at(&exe).unwrap();
+        assert!(!journal.pending);
+        assert_eq!(journal.blocked_version, "0.5.0", "failed version blocked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_anchor_installs_staged_under_lock() {
+        let dir = temp_dir("recoverinstall");
+        let exe = dir.join("Airo.exe");
+        let new_bytes = pe_bytes(600_000, 7);
+        std::fs::write(new_exe_path(&exe), &new_bytes).unwrap();
+        std::fs::write(old_exe_path(&exe), pe_bytes(600_000, 2)).unwrap();
+        write_old_marker(&exe).unwrap();
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        journal.swap = swap_phase::SWAPPING;
+        journal.staged_path = new_exe_path(&exe).to_string_lossy().into_owned();
+        journal.staged_sha256 = crate::core::sha256::sha256_hex(&new_bytes);
+        journal.staged_size = new_bytes.len() as u64;
+        write_journal_at(&exe, &journal).unwrap();
+        let current = new_exe_path(&exe);
+        match recover_anchor(&current, &current) {
+            Some(Recovery::Relaunch(path)) => assert_eq!(path, exe),
+            _ => panic!("expected relaunch of installed exe"),
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bytes);
+        assert_eq!(
+            read_journal_at(&exe).map(|j| j.swap),
+            Some(swap_phase::LANDED)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn begin_rollback_records_swapping_and_block_first() {
+        let dir = temp_dir("beginrollback");
+        let exe = dir.join("Airo.exe");
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        journal.swap = swap_phase::LANDED;
+        journal.attempts = 3;
+        journal.staged_path = new_exe_path(&exe).to_string_lossy().into_owned();
+        journal.staged_sha256 = "0".repeat(64);
+        journal.staged_size = 600_000;
+        write_journal_at(&exe, &journal).unwrap();
+        begin_rollback(&exe, &mut journal);
+        let on_disk = read_journal_at(&exe).unwrap();
+        assert_eq!(on_disk.swap, swap_phase::SWAPPING);
+        assert_eq!(on_disk.blocked_version, "0.5.0");
+        assert!(
+            on_disk.staged_sha256.is_empty(),
+            "recovery must not reinstall"
+        );
+        assert_eq!(blocked_version_at(&exe), "0.5.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_stale_break_and_future_mtime_exact() {
+        let dir = temp_dir("lockstale");
+        let exe = dir.join("Airo.exe");
+        let path = beside(&exe, "airo-update.lock");
+        let now = unix_now_secs();
+        let set_mtime = |secs: u64| {
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        // Fresh lock: never broken.
+        std::fs::write(&path, format!("123-{now}-0")).unwrap();
+        assert!(acquire_lock(&exe).is_none());
+        // Plainly old lock: broken and taken; Drop removes
+        // only our own lock.
+        std::fs::write(&path, format!("123-{}-0", now - 3600)).unwrap();
+        set_mtime(now - 3600);
+        let lock = acquire_lock(&exe).expect("stale lock broken");
+        drop(lock);
+        assert!(!path.exists(), "own lock removed on drop");
+        // Future mtime with a plainly old token: broken.
+        std::fs::write(&path, format!("123-{}-0", now - 3600)).unwrap();
+        set_mtime(now + 86_400);
+        let lock = acquire_lock(&exe).expect("future-mtime stale lock broken");
+        drop(lock);
+        // Future mtime with a fresh token (live holder after
+        // a clock step): left alone.
+        std::fs::write(&path, format!("123-{now}-0")).unwrap();
+        set_mtime(now + 86_400);
+        assert!(acquire_lock(&exe).is_none());
+        assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

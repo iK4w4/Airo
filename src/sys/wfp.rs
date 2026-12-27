@@ -3,7 +3,7 @@
 //! removal. No firewall UI, no command line: straight fwpuclnt.
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -29,6 +29,31 @@ const LAYERS: [GUID; 4] = [
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
 ];
+
+/// The sublayer shape Airo adds and now also demands on
+/// read-back: persistent, at this weight. ALREADY_EXISTS
+/// used to be taken as proof, so a sublayer left (or
+/// planted) non-persistent or at another weight was
+/// silently adopted and arbitration/persistence drifted
+/// from what every comment here assumes.
+const SUBLAYER_WEIGHT: u16 = 0x8000;
+
+/// The filter weight Airo adds; read-back must show it
+/// exact, with persistent as the only flag. A same-key
+/// filter at a low weight or with extra flags (boottime,
+/// clear-action-right, …) is not the block Airo wrote,
+/// however block-shaped the rest reads.
+const FILTER_WEIGHT: u64 = u64::MAX - 1;
+
+fn sublayer_exact(flags: u32, weight: u16) -> bool {
+    flags == FWPM_SUBLAYER_FLAG_PERSISTENT && weight == SUBLAYER_WEIGHT
+}
+
+fn filter_shape_exact(flags: u32, weight_type: i32, weight: Option<u64>) -> bool {
+    flags == FWPM_FILTER_FLAG_PERSISTENT
+        && weight_type == FWP_UINT64
+        && weight == Some(FILTER_WEIGHT)
+}
 
 pub struct Wfp {
     engine: HANDLE,
@@ -86,21 +111,46 @@ impl Wfp {
         if rc != 0 {
             return Err(format!("filter engine open failed ({rc})"));
         }
-        let w = Self { engine };
-        if let Err(e) = w.ensure_sublayer() {
-            // Close the engine handle: returning Err used to drop
-            // it on the floor and leak the WFP session.
-            unsafe { FwpmEngineClose0(engine) };
-            return Err(e);
-        }
-        Ok(w)
+        // No ensure_sublayer here: a drifted sublayer still
+        // referenced by filters cannot be replaced, and
+        // failing open left the control thread with no Wfp
+        // at all — unblock/remove-all/sweep, the only paths
+        // that could empty it, never ran and blocked apps
+        // stayed blocked across restarts. Removal paths work
+        // on a drifted sublayer; block() ensures (and errors
+        // honestly) before adding.
+        Ok(Self { engine })
     }
 
-    /// Idempotent sublayer add. Called on open and before
-    /// every block: a remove-all sweep deletes the empty
-    /// sublayer, and the same Wfp object must be able to
-    /// block again afterwards.
+    /// Idempotent sublayer add, proven by read-back. Called
+    /// before every block: a remove-all sweep
+    /// deletes the empty sublayer, and the same Wfp object
+    /// must be able to block again afterwards. ALREADY_EXISTS
+    /// alone proves nothing about the sublayer that is
+    /// there: one left non-persistent or at another weight
+    /// is drift, repaired by delete + re-add when it is
+    /// empty and reported when filters still reference it
+    /// (Windows refuses that delete) instead of adopted.
     fn ensure_sublayer(&self) -> Result<(), String> {
+        self.add_sublayer()?;
+        if self.sublayer_is_exact()? {
+            return Ok(());
+        }
+        let rc = unsafe { FwpmSubLayerDeleteByKey0(self.engine, &SUBLAYER) };
+        if rc != 0 {
+            return Err(format!(
+                "sublayer exists with drifted flags/weight and cannot be replaced ({rc})"
+            ));
+        }
+        self.add_sublayer()?;
+        if self.sublayer_is_exact()? {
+            Ok(())
+        } else {
+            Err("sublayer read back drifted after re-add".into())
+        }
+    }
+
+    fn add_sublayer(&self) -> Result<(), String> {
         let mut sl_name = wide("Airo");
         let sub = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
@@ -109,7 +159,7 @@ impl Wfp {
                 description: std::ptr::null_mut(),
             },
             flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
-            weight: 0x8000,
+            weight: SUBLAYER_WEIGHT,
             ..unsafe { std::mem::zeroed() }
         };
         let rc = unsafe { FwpmSubLayerAdd0(self.engine, &sub, std::ptr::null_mut()) };
@@ -117,6 +167,20 @@ impl Wfp {
             return Err(format!("sublayer add failed ({rc})"));
         }
         Ok(())
+    }
+
+    fn sublayer_is_exact(&self) -> Result<bool, String> {
+        let mut got: *mut FWPM_SUBLAYER0 = std::ptr::null_mut();
+        let rc = unsafe { FwpmSubLayerGetByKey0(self.engine, &SUBLAYER, &mut got) };
+        if rc != 0 || got.is_null() {
+            if !got.is_null() {
+                unsafe { FwpmFreeMemory0(&mut got as *mut _ as *mut _) };
+            }
+            return Err(format!("sublayer read-back failed ({rc})"));
+        }
+        let exact = sublayer_exact(unsafe { (*got).flags }, unsafe { (*got).weight });
+        unsafe { FwpmFreeMemory0(&mut got as *mut _ as *mut _) };
+        Ok(exact)
     }
 
     /// Add all four block filters in one transaction; verify by
@@ -190,7 +254,7 @@ impl Wfp {
                     Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: appid },
                 },
             };
-            let mut weight: u64 = u64::MAX - 1;
+            let mut weight: u64 = FILTER_WEIGHT;
             let filter = FWPM_FILTER0 {
                 filterKey: filter_key(path, i),
                 displayData: FWPM_DISPLAY_DATA0 {
@@ -306,25 +370,46 @@ impl Wfp {
                 let mut got: *mut FWPM_FILTER0 = std::ptr::null_mut();
                 let rc = FwpmFilterGetByKey0(self.engine, &key, &mut got);
                 if rc != 0 || got.is_null() {
-                    self.remove_keys(&added);
-                    return Err(BlockFailure::Msg(format!("read-back failed ({rc})")));
+                    let cleanup = self.remove_keys(&added);
+                    return Err(BlockFailure::Msg(cleanup_msg(
+                        format!("read-back failed ({rc})"),
+                        cleanup,
+                    )));
                 }
+                // Weight and the full flag set are part of
+                // exactness too: a same-key filter at a low
+                // weight or carrying extra flags is not the
+                // block Airo wrote. FilterFacts has no fields
+                // for them yet (core::policy), so they fold
+                // into condition_exact here — a miss classifies
+                // StaleOurs and the repair path replaces it,
+                // which is the same verdict dedicated fields
+                // would produce.
+                let weight = if (*got).weight.r#type == FWP_UINT64
+                    && !(*got).weight.Anonymous.uint64.is_null()
+                {
+                    Some(*(*got).weight.Anonymous.uint64)
+                } else {
+                    None
+                };
                 let verdict = classify_filter(FilterFacts {
                     in_our_sublayer: guid_eq(&(*got).subLayerKey, &SUBLAYER),
                     layer_ok: guid_eq(&(*got).layerKey, layer),
                     persistent: (*got).flags & FWPM_FILTER_FLAG_PERSISTENT != 0,
                     disabled: (*got).flags & FWPM_FILTER_FLAG_DISABLED != 0,
                     action_block: (*got).action.r#type == FWP_ACTION_BLOCK,
-                    condition_exact: condition_exact(&*got, appid),
+                    condition_exact: condition_exact(&*got, appid)
+                        && filter_shape_exact((*got).flags, (*got).weight.r#type, weight),
                 });
                 FwpmFreeMemory0(&mut got as *mut _ as *mut _);
                 match verdict {
                     FilterReadback::Exact => {}
                     FilterReadback::Foreign => {
-                        self.remove_keys(&added);
-                        return Err(BlockFailure::Msg(
+                        let cleanup = self.remove_keys(&added);
+                        return Err(BlockFailure::Msg(cleanup_msg(
                             "a different filter already uses this key".into(),
-                        ));
+                            cleanup,
+                        )));
                     }
                     FilterReadback::StaleOurs => stale.push(key),
                 }
@@ -336,8 +421,11 @@ impl Wfp {
                 // it. Pre-existing stale filters are ours to
                 // replace, so hand their keys to the caller.
                 if stale.iter().any(|k| added.iter().any(|a| guid_eq(k, a))) {
-                    self.remove_keys(&added);
-                    return Err(BlockFailure::Msg("block filter read back stale".into()));
+                    let cleanup = self.remove_keys(&added);
+                    return Err(BlockFailure::Msg(cleanup_msg(
+                        "block filter read back stale".into(),
+                        cleanup,
+                    )));
                 }
                 return Err(BlockFailure::Stale(stale));
             }
@@ -400,11 +488,69 @@ impl Wfp {
         (unblock_step(rc, ours), rc)
     }
 
-    fn remove_keys(&self, keys: &[GUID]) {
+    /// Remove filters this call created, after a failure.
+    /// Returns the first delete result that proves nothing
+    /// (not success, not already-gone): a partial block
+    /// whose cleanup delete was refused stays in Windows
+    /// while the caller reports the block failed, so the
+    /// refusal must ride in that report instead of being
+    /// dropped here. Every key is attempted regardless.
+    fn remove_keys(&self, keys: &[GUID]) -> Option<u32> {
+        let mut first_bad = None;
         unsafe {
             for key in keys {
-                FwpmFilterDeleteByKey0(self.engine, key);
+                let rc = FwpmFilterDeleteByKey0(self.engine, key);
+                if !filter_delete_ok(rc) && first_bad.is_none() {
+                    first_bad = Some(rc);
+                }
             }
+        }
+        first_bad
+    }
+
+    /// Every layer key Windows reports, with the four ALE
+    /// layers Airo adds on always included (in case an
+    /// enumeration ever omits one). Duplicates removed.
+    fn all_layers(&self) -> Result<Vec<GUID>, String> {
+        unsafe {
+            let template = FWPM_LAYER_ENUM_TEMPLATE0 { reserved: 0 };
+            let mut eh: HANDLE = std::ptr::null_mut();
+            let rc = FwpmLayerCreateEnumHandle0(self.engine, &template, &mut eh);
+            if rc != 0 {
+                return Err(format!("layer list failed ({rc})"));
+            }
+            let mut layers: Vec<GUID> = LAYERS.to_vec();
+            loop {
+                let mut entries: *mut *mut FWPM_LAYER0 = std::ptr::null_mut();
+                let mut n = 0u32;
+                let rc = FwpmLayerEnum0(self.engine, eh, 256, &mut entries, &mut n);
+                if rc != 0 || (n > 0 && entries.is_null()) {
+                    if !entries.is_null() {
+                        FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
+                    }
+                    FwpmLayerDestroyEnumHandle0(self.engine, eh);
+                    return Err(format!("layer list failed ({rc})"));
+                }
+                if n == 0 {
+                    if !entries.is_null() {
+                        FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
+                    }
+                    break;
+                }
+                let slice = std::slice::from_raw_parts(entries, n as usize);
+                for &l in slice {
+                    let key = (*l).layerKey;
+                    if !layers.iter().any(|x| guid_eq(x, &key)) {
+                        layers.push(key);
+                    }
+                }
+                FwpmFreeMemory0(&mut entries as *mut _ as *mut _);
+                if n < 256 {
+                    break;
+                }
+            }
+            FwpmLayerDestroyEnumHandle0(self.engine, eh);
+            Ok(layers)
         }
     }
 
@@ -440,9 +586,17 @@ impl Wfp {
             };
             // Enumerate per layer; the template cannot filter by
             // sublayer directly, so check each entry's sublayer.
+            // Every layer Windows reports, not just the four ALE
+            // layers Airo adds on: a filter of ours (planted, or
+            // left by another build) on any other layer used to
+            // survive a sweep that read as proven, and then held
+            // the sublayer against deletion. A layer list that
+            // cannot be read proves nothing, so the sweep fails
+            // and callers keep the removals queued.
+            let layers = self.all_layers()?;
             let mut removed = 0;
             let mut remaining_ours = 0usize;
-            for layer in LAYERS {
+            for layer in layers {
                 let mut t = template;
                 t.layerKey = layer;
                 let mut eh: HANDLE = std::ptr::null_mut();
@@ -505,7 +659,7 @@ impl Wfp {
                     // answer leaves an app blocked while the
                     // sweep read as done.
                     let rc = FwpmFilterDeleteByKey0(self.engine, &k);
-                    if rc == 0 || rc == FWP_E_FILTER_NOT_FOUND {
+                    if filter_delete_ok(rc) {
                         removed += 1;
                     } else {
                         return Err(format!("filter removal failed ({rc})"));
@@ -519,14 +673,18 @@ impl Wfp {
                 // can race this: Wfp is not Send/Sync (raw
                 // engine handle) and every caller runs on
                 // the one control thread, so block() cannot
-                // interleave. A filter another tool planted
-                // in our sublayer since the enumeration
-                // makes Windows refuse the delete, which is
-                // fine: the sweep already proved the apps
-                // unblocked, and an empty sublayer is only
-                // litter. The next block() re-adds it via
-                // ensure_sublayer.
-                FwpmSubLayerDeleteByKey0(self.engine, &SUBLAYER);
+                // interleave. A refused delete is no longer
+                // waved through: it means something still
+                // references the sublayer — a filter the
+                // enumeration did not show, planted since —
+                // so the sweep has not proven the sublayer
+                // empty and reports failure; callers keep the
+                // removals queued and the retry owns it. The
+                // next block() re-adds it via ensure_sublayer.
+                let rc = FwpmSubLayerDeleteByKey0(self.engine, &SUBLAYER);
+                if !sublayer_delete_ok(rc) {
+                    return Err(format!("sublayer removal refused ({rc})"));
+                }
             }
             Ok(removed)
         }
@@ -537,6 +695,34 @@ impl Wfp {
 /// kept) enumeration proved no filter of ours remains.
 fn sublayer_removable(keep_empty: bool, remaining_ours: usize) -> bool {
     keep_empty && remaining_ours == 0
+}
+
+/// Whether a filter delete proved the filter gone:
+/// success, or already absent. Anything else leaves a
+/// block (or a partial block) in Windows.
+fn filter_delete_ok(rc: u32) -> bool {
+    rc == 0 || rc == FWP_E_FILTER_NOT_FOUND
+}
+
+/// A block failure's message, with a refused cleanup
+/// delete named in it: the filters this call added may
+/// still be in Windows, and the retry queue (which owns
+/// the rule either way) must not read the failure as
+/// "nothing was left behind".
+fn cleanup_msg(base: String, cleanup: Option<u32>) -> String {
+    match cleanup {
+        Some(rc) => format!(
+            "{base}; removing the filters just added also failed ({rc}), so a partial block may remain until the retry"
+        ),
+        None => base,
+    }
+}
+
+/// Whether a sublayer delete proved the sublayer gone:
+/// success, or already absent. Any refusal (still
+/// referenced, engine error) fails the sweep that asked.
+fn sublayer_delete_ok(rc: u32) -> bool {
+    rc == 0 || rc == FWP_E_SUBLAYER_NOT_FOUND as u32
 }
 
 enum BlockFailure {
@@ -597,6 +783,81 @@ impl Drop for Wfp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sublayer_drift_is_not_adopted() {
+        assert!(sublayer_exact(
+            FWPM_SUBLAYER_FLAG_PERSISTENT,
+            SUBLAYER_WEIGHT
+        ));
+        // Non-persistent, extra flags, or another weight: drift.
+        assert!(!sublayer_exact(0, SUBLAYER_WEIGHT));
+        assert!(!sublayer_exact(
+            FWPM_SUBLAYER_FLAG_PERSISTENT | 2,
+            SUBLAYER_WEIGHT
+        ));
+        assert!(!sublayer_exact(FWPM_SUBLAYER_FLAG_PERSISTENT, 0));
+        assert!(!sublayer_exact(FWPM_SUBLAYER_FLAG_PERSISTENT, 0xffff));
+    }
+
+    #[test]
+    fn filter_weight_and_flags_are_part_of_exact() {
+        assert!(filter_shape_exact(
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_UINT64,
+            Some(FILTER_WEIGHT)
+        ));
+        // Low weight, missing weight, wrong weight type.
+        assert!(!filter_shape_exact(
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_UINT64,
+            Some(1)
+        ));
+        assert!(!filter_shape_exact(
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_UINT64,
+            None
+        ));
+        assert!(!filter_shape_exact(
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_UINT64 + 1,
+            Some(FILTER_WEIGHT)
+        ));
+        // Extra flags (disabled, boottime) or none at all.
+        assert!(!filter_shape_exact(
+            FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED,
+            FWP_UINT64,
+            Some(FILTER_WEIGHT)
+        ));
+        assert!(!filter_shape_exact(0, FWP_UINT64, Some(FILTER_WEIGHT)));
+    }
+
+    #[test]
+    fn a_refused_sublayer_delete_fails_the_sweep() {
+        assert!(sublayer_delete_ok(0));
+        assert!(sublayer_delete_ok(FWP_E_SUBLAYER_NOT_FOUND as u32));
+        assert!(!sublayer_delete_ok(5));
+        assert!(!sublayer_delete_ok(FWP_E_ALREADY_EXISTS as u32));
+    }
+
+    #[test]
+    fn partial_block_cleanup_refusal_is_reported() {
+        assert!(filter_delete_ok(0));
+        assert!(filter_delete_ok(FWP_E_FILTER_NOT_FOUND));
+        assert!(!filter_delete_ok(5));
+        // Clean cleanup: the base failure stands alone.
+        assert_eq!(
+            cleanup_msg("read-back failed (5)".into(), None),
+            "read-back failed (5)"
+        );
+        // Refused cleanup: named, with its code, so a
+        // partial block left in Windows is never reported
+        // as a clean failure.
+        let msg = cleanup_msg("read-back failed (5)".into(), Some(87));
+        assert!(msg.starts_with("read-back failed (5);"), "{msg}");
+        assert!(msg.contains("(87)"), "{msg}");
+        assert!(msg.contains("partial block may remain"), "{msg}");
+    }
 
     #[test]
     fn sublayer_removed_only_when_proven_empty() {

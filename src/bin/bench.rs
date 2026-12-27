@@ -106,6 +106,7 @@ fn main() {
             focus_share: None,
             long_hist: std::sync::Arc::default(),
             scheduled: None,
+            autoboosted: false,
         })
         .collect();
     // The Apps list held still under the pointer: 500 rows

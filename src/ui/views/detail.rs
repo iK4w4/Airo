@@ -29,25 +29,20 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     // (on the list behind) closes it.
     ui.push(panel, Act::None);
 
-    // Header: name, state, close.
-    let name = if row.name.len() > 4 && row.name[row.name.len() - 4..].eq_ignore_ascii_case(".exe")
-    {
-        &row.name[..row.name.len() - 4]
-    } else {
-        &row.name
-    };
-    p.text(
-        Rect::new(panel.x + sc(20), panel.y + sc(14), panel.w - sc(80), sc(26)),
-        name,
-        p.fonts.title,
-        theme::TEXT,
-    );
-    let close = Rect::new(
-        panel.right() - sc(20) - sc(28),
-        panel.y + sc(13),
-        sc(28),
-        sc(28),
-    );
+    // Header: name, state, close. Title and close center
+    // in the header band as bounding rects: fixed sc(14) /
+    // sc(13) tops drifted a pixel apart at 125%/175%.
+    let name = strip_exe(&row.name);
+    let header = Rect::new(panel.x, panel.y, panel.w, lay.header_h);
+    // An extreme-clamped header shorter than the title
+    // keeps both at the panel top instead of above it.
+    let mut title_r =
+        Rect::new(panel.x + sc(20), 0, panel.w - sc(80), sc(26)).center_in(header, sc(26));
+    title_r.y = title_r.y.max(panel.y);
+    p.text(title_r, name, p.fonts.title, theme::TEXT);
+    let mut close =
+        Rect::new(panel.right() - sc(20) - sc(28), 0, sc(28), sc(28)).center_in(header, sc(28));
+    close.y = close.y.max(panel.y);
     let ci = ui.next();
     p.text_center(
         close,
@@ -76,6 +71,19 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
             p.fonts.small,
             theme::FAINT,
         );
+        // Peak of the same samples the graph draws, so its
+        // height means something. Skipped in a clamped
+        // panel too narrow to hold it beside the title.
+        if !row.long_hist.is_empty() && gr.w > sc(320) {
+            let peak = row.long_hist.iter().cloned().fold(0.0f32, f32::max);
+            let (pv, pu) = fmt::rate(peak as f64);
+            p.text_right(
+                Rect::new(gr.right() - sc(12) - sc(240), gr.y + sc(8), sc(240), sc(16)),
+                &format!("peak {pv} {pu}"),
+                p.fonts.small,
+                theme::FAINT,
+            );
+        }
         graph(
             p,
             &row.long_hist,
@@ -138,7 +146,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
             let bw = p.text_width(label, p.fonts.small) + sc(28);
             let br = Rect::new(bx, y, bw, bh);
             let on = row.mode == mode && !row.blocked;
-            let sched = row.scheduled == Some(mode) && row.manual_mode != mode && !row.blocked;
+            let sched = (row.scheduled == Some(mode) && row.manual_mode != mode && !row.blocked)
+                || (mode == Mode::Boost && row.boost_held());
             chrome::button(
                 p,
                 ui,
@@ -153,7 +162,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
                     chrome::BtnStyle::Ghost
                 },
             );
-            ui.tip(if sched {
+            ui.tip(if mode == Mode::Boost && row.boost_held() {
+                row.boost_tip()
+            } else if sched {
                 "Driven by a schedule. Click sets a manual rule too."
             } else if on {
                 "Click to remove this rule"
@@ -218,9 +229,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     if lines_left > 0 {
         if let Some(sched_mode) = &row.scheduled {
             let what = if *sched_mode == Mode::Boost {
-                "Boosted"
+                "boosting"
             } else {
-                "Limited"
+                "limiting"
             };
             p.text(
                 Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
@@ -252,7 +263,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
                     "Schedule: {} {} \u{b7} {}",
                     sched.mode.word(),
                     sched.window_label(),
-                    tail
+                    if sched.enabled {
+                        tail
+                    } else {
+                        "off".to_string()
+                    }
                 ),
                 p.fonts.small,
                 theme::MUTED,
@@ -273,6 +288,20 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
             );
         }
     }
+}
+
+/// "chrome.exe" reads as "chrome". Boundary-safe like the
+/// Usage rows: a name ending in a multi-byte character
+/// where len-4 would split it used to panic the panel.
+fn strip_exe(name: &str) -> &str {
+    name.get(..name.len().saturating_sub(4))
+        .filter(|_| {
+            name.len() > 4
+                && name
+                    .get(name.len() - 4..)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+        })
+        .unwrap_or(name)
 }
 
 fn graph(p: &Paint, hist: &[f32], r: Rect) {
@@ -403,6 +432,41 @@ fn detail_layout(panel_h: i32, s: f32, lines_wanted: i32) -> DetailLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_exe_never_splits_a_character() {
+        assert_eq!(strip_exe("chrome.exe"), "chrome");
+        assert_eq!(strip_exe("Steam.EXE"), "Steam");
+        assert_eq!(strip_exe(".exe"), ".exe");
+        assert_eq!(strip_exe("svchost"), "svchost");
+        // len-4 lands inside the first \u{e9}: the old slice
+        // panicked on exactly this shape.
+        assert_eq!(strip_exe("\u{e9}\u{e9}x"), "\u{e9}\u{e9}x");
+        assert_eq!(strip_exe("\u{e9}app.exe"), "\u{e9}app");
+    }
+
+    #[test]
+    fn header_title_and_close_share_the_exact_center() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let header = Rect::new(0, 0, scale_px(760, s), scale_px(50, s));
+            let title = Rect::new(scale_px(20, s), 0, scale_px(680, s), scale_px(26, s))
+                .center_in(header, scale_px(26, s));
+            let close = Rect::new(0, 0, scale_px(28, s), scale_px(28, s))
+                .center_in(header, scale_px(28, s));
+            assert!(
+                ((2 * title.y + title.h) - header.h).abs() <= 1,
+                "scale {s} title"
+            );
+            assert!(
+                ((2 * close.y + close.h) - header.h).abs() <= 1,
+                "scale {s} close"
+            );
+            assert!(
+                ((2 * title.y + title.h) - (2 * close.y + close.h)).abs() <= 1,
+                "scale {s} drift"
+            );
+        }
+    }
 
     #[test]
     fn detail_content_fits_every_clamped_panel() {

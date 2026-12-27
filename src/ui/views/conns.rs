@@ -124,8 +124,14 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             continue;
         }
         let idx = ui.next();
-        let hov = ui.hovered(idx) || ui.mouse_in(rr) && ui.hover.map(|h| h > idx).unwrap_or(false);
-        ui.push_ctx(rr, Act::None, Act::ConnMenu(i));
+        // The row region ends at the age column's right
+        // edge, like Usage rows end before their gutter:
+        // right-clicking the scrollbar gutter must not
+        // open this row's menu.
+        let region = Rect::new(rr.x, rr.y, (cols.age.right() - rr.x).max(0), rh);
+        let hov =
+            ui.hovered(idx) || ui.mouse_in(region) && ui.hover.map(|h| h > idx).unwrap_or(false);
+        ui.push_ctx(region, Act::None, Act::ConnMenu(i));
         if hov {
             p.round(
                 Rect::new(
@@ -147,7 +153,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let name = c
             .app
             .get(..c.app.len().saturating_sub(4))
-            .filter(|_| c.app.to_lowercase().ends_with(".exe"))
+            .filter(|_| c.app.len() > 4 && c.app.to_lowercase().ends_with(".exe"))
             .unwrap_or(&c.app);
         p.text(
             ar,
@@ -171,22 +177,35 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         };
         match &c.remote_name {
             Some(n) => {
-                let nw = p.text_width(n, p.fonts.text).min(cols.remote.w);
-                p.text(
-                    Rect::new(cols.remote.x, rr.y, nw, rh),
-                    n,
-                    p.fonts.text,
-                    theme::TEXT,
-                );
-                let rest = cols.remote.w - nw - sc(10);
-                if rest > sc(40) {
+                // The address is reserved first, measured in
+                // its own font, and the host name shrinks
+                // into what is left: a long name used to eat
+                // the whole column and the address vanished
+                // with no way to see it. The address itself
+                // only ellipsizes when it alone is wider
+                // than the column.
+                let addr_w = p.text_width(&addr, p.fonts.small);
+                let host_w = (cols.remote.w - sc(10) - addr_w).max(0);
+                let nw = p.text_width(n, p.fonts.text).min(host_w);
+                if nw > 0 {
                     p.text(
-                        Rect::new(cols.remote.x + nw + sc(10), rr.y, rest, rh),
-                        &addr,
-                        p.fonts.small,
-                        theme::FAINT,
+                        Rect::new(cols.remote.x, rr.y, nw, rh),
+                        n,
+                        p.fonts.text,
+                        theme::TEXT,
                     );
                 }
+                let addr_x = if nw > 0 {
+                    cols.remote.x + nw + sc(10)
+                } else {
+                    cols.remote.x
+                };
+                p.text(
+                    Rect::new(addr_x, rr.y, (cols.remote.right() - addr_x).max(0), rh),
+                    &addr,
+                    p.fonts.small,
+                    theme::FAINT,
+                );
             }
             None => p.text(
                 Rect::new(cols.remote.x, rr.y, cols.remote.w, rh),

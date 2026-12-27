@@ -101,6 +101,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 fr.bottom() - sc(8),
                 theme::ACCENT_SOFT,
             );
+            // The field is a Tab stop of its own, ring on
+            // the exact field rect, so Tab can leave it for
+            // the buttons and come back.
+            ui.push(fr, Act::PromptField);
+            ui.tip(format!("Type {WORD} here"));
             let by = panel.y + lay.button_y;
             let bw = p.text_width("Confirm", p.fonts.small) + sc(28);
             let br = Rect::new(panel.right() - sc(22) - bw, by, bw, lay.button_h);
@@ -113,7 +118,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 if c.armed() {
                     chrome::BtnStyle::OnBad
                 } else {
-                    chrome::BtnStyle::Ghost
+                    chrome::BtnStyle::Disabled
                 },
             );
             let tip = if c.armed() {
@@ -202,6 +207,8 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 fr.bottom() - sc(8),
                 theme::ACCENT_SOFT,
             );
+            ui.push(fr, Act::PromptField);
+            ui.tip("Type here; Tab moves to Save and Cancel");
             if let (Some(e), Some(error_y)) = (error, lay.error_y) {
                 p.text(
                     Rect::new(
@@ -229,7 +236,7 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 if ok {
                     chrome::BtnStyle::On
                 } else {
-                    chrome::BtnStyle::Ghost
+                    chrome::BtnStyle::Disabled
                 },
             );
             ui.tip("Save this value");

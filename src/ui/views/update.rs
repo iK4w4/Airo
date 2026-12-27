@@ -461,11 +461,14 @@ fn draw_notes(p: &Paint, ui: &mut UiState, box_: Rect, notes: &str, scroll: i32)
             (box_.h - sc(8)).max(0),
         );
         let thumb_h = notes_thumb_h(track.h, text_box.h, total_h, s);
-        let ty =
-            track.y + ((scroll as f32 / max_scroll as f32) * (track.h - thumb_h) as f32) as i32;
+        let ty = track.y
+            + ((scroll as f32 / max_scroll as f32) * (track.h - thumb_h) as f32).round() as i32;
         let thumb = Rect::new(track.x, ty, track.w, thumb_h);
-        p.round(track, track.w / 2, theme::SURFACE, None);
-        p.round(thumb, track.w / 2, theme::BORDER_HI, None);
+        // (w + 1) / 2 for a true pill at odd widths, and
+        // FAINT idle like the list scrollbar: BORDER_HI was
+        // 1.68:1 on the track.
+        p.round(track, (track.w + 1) / 2, theme::SURFACE, None);
+        p.round(thumb, (track.w + 1) / 2, theme::FAINT, None);
         let grab = scrollbar_grab(track, box_, s);
         ui.update_scrollbar = Some((track, thumb, grab, total_h, text_box.h));
     } else {
