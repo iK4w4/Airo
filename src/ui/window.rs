@@ -28,11 +28,12 @@ use crate::core::confirm::{Confirm, ConfirmAction};
 use crate::core::diag::Report;
 use crate::core::layout::{self, Rect};
 use crate::core::settings::Mode;
+use crate::core::textedit::{self, TextEdit};
 use crate::model::{EngineState, Snapshot, TweakPhase};
 use crate::sys::{single, tray, wide};
 
 use super::chrome;
-use super::state::{ring_rect, Act, Prompt, Tab, TextAct, UiState};
+use super::state::{ring_rect, Act, FieldKind, LayerKind, Prompt, Tab, TextAct, UiState};
 use super::theme::{self, Fonts};
 use super::views;
 
@@ -40,11 +41,13 @@ const WM_SHOWAPP: u32 = 0x8002; // WM_APP + 2
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
 const TIMER_TIP: usize = 2;
+const TIMER_CARET: usize = 3;
 // DWM: prefer rounded window corners on Windows 11 (attribute
 // is ignored on Windows 10).
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: i32 = 2;
 const VK_CONTROL: i32 = 0x11;
+const VK_SHIFT: i32 = 0x10;
 
 const RATE_PRESETS: [u32; 8] = [50, 100, 250, 500, 1000, 2500, 5000, 10000];
 
@@ -87,6 +90,9 @@ impl Ctx {
             ui.sort_desc = st.settings.sort_desc;
         }
         ui.rescale();
+        // The system caret blink interval: 0 and INFINITE
+        // mean the caret never blinks.
+        ui.caret_blink_ms = textedit::blink_ms(unsafe { GetCaretBlinkTime() });
         let scale = ui.scale;
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
         Self {
@@ -222,6 +228,17 @@ pub fn run(app: Arc<App>, instance: &single::Instance) -> HWND {
         // between a started process and a visible window.
         ShowWindow(hwnd, SW_SHOW);
         ensure_on_screen(hwnd, Some(&app));
+        // Foreground too, like show(): a relaunched copy
+        // (update, rollback, recovery) whose parent lost the
+        // foreground during shutdown otherwise opens behind
+        // whatever the user clicked meanwhile — on-screen
+        // but unseen, the stranded feeling again.
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
         UpdateWindow(hwnd);
         tray::add(hwnd);
         SetTimer(hwnd, TIMER_TICK, 500, None);
@@ -687,6 +704,9 @@ unsafe extern "system" fn wndproc_inner(
             }
             WM_TIMER => {
                 if wparam == TIMER_TICK {
+                    if !ctx.ui.caret_timer_on && field_active(ctx) {
+                        caret_poke(ctx, hwnd);
+                    }
                     // Repaint only when there is something new.
                     if ctx.snap().seq != ctx.painted_seq {
                         invalidate(hwnd);
@@ -694,6 +714,15 @@ unsafe extern "system" fn wndproc_inner(
                 } else if wparam == TIMER_TIP {
                     KillTimer(hwnd, TIMER_TIP);
                     invalidate(hwnd);
+                } else if wparam == TIMER_CARET {
+                    if field_active(ctx) {
+                        ctx.ui.caret_on = !ctx.ui.caret_on;
+                        invalidate(hwnd);
+                    } else {
+                        KillTimer(hwnd, TIMER_CARET);
+                        ctx.ui.caret_timer_on = false;
+                        ctx.ui.caret_on = true;
+                    }
                 }
                 0
             }
@@ -711,8 +740,8 @@ unsafe extern "system" fn wndproc_inner(
                         .and_then(|i| ctx.ui.regions.get(i))
                     {
                         Some(r) => match r.act {
-                            Act::SearchFocus | Act::RateEdit => IDC_IBEAM,
-                            Act::None => IDC_ARROW,
+                            Act::SearchFocus | Act::RateEdit | Act::PromptField => IDC_IBEAM,
+                            Act::None | Act::Info(_) | Act::InfoDay(_) => IDC_ARROW,
                             _ => IDC_HAND,
                         },
                         None => IDC_ARROW,
@@ -736,6 +765,12 @@ unsafe extern "system" fn wndproc_inner(
                 }
                 let moved = ctx.ui.mouse != Some((x, y));
                 ctx.ui.mouse = Some((x, y));
+                if let Some(kind) = ctx.ui.field_drag {
+                    drag_caret_to(ctx, kind, x);
+                    ctx.ui.caret_on = true;
+                    invalidate(hwnd);
+                    return 0;
+                }
                 if ctx.ui.update_drag.is_some() {
                     update_drag_to(ctx, y);
                     invalidate(hwnd);
@@ -814,10 +849,14 @@ unsafe extern "system" fn wndproc_inner(
                     }
                 }
                 click(ctx, hwnd, x, y);
+                caret_poke(ctx, hwnd);
                 0
             }
             WM_LBUTTONUP => {
-                if ctx.ui.drag_scroll.take().is_some() || ctx.ui.update_drag.take().is_some() {
+                if ctx.ui.drag_scroll.take().is_some()
+                    || ctx.ui.update_drag.take().is_some()
+                    || ctx.ui.field_drag.take().is_some()
+                {
                     ReleaseCapture();
                     invalidate(hwnd);
                 }
@@ -829,6 +868,7 @@ unsafe extern "system" fn wndproc_inner(
             WM_CAPTURECHANGED => {
                 ctx.ui.drag_scroll = None;
                 ctx.ui.update_drag = None;
+                ctx.ui.field_drag = None;
                 0
             }
             WM_RBUTTONUP => {
@@ -889,10 +929,12 @@ unsafe extern "system" fn wndproc_inner(
             }
             WM_CHAR => {
                 char_input(ctx, hwnd, wparam as u32);
+                caret_poke(ctx, hwnd);
                 0
             }
             WM_KEYDOWN => {
                 key_down(ctx, hwnd, wparam as u32, lparam & (1 << 30) != 0);
+                caret_poke(ctx, hwnd);
                 0
             }
             // F10 arrives as a system key; only Shift+F10 (and
@@ -980,10 +1022,24 @@ unsafe extern "system" fn wndproc_inner(
             WM_CLOSE => {
                 if wparam != 0 {
                     // Install close: only the live generation
-                    // token closes for real. A stale token (the
-                    // close timed out and aborted) is ignored,
-                    // so the window never vanishes later.
-                    if wparam as u64 == ctx.app.install_close_gen.load(Ordering::Relaxed) {
+                    // token closes for real, claimed by CAS so
+                    // the abort path cannot also win and
+                    // discard the staged update under main's
+                    // shutdown. A stale token (the close timed
+                    // out and aborted) is ignored, so the
+                    // window never vanishes later.
+                    let token = wparam as u64;
+                    if ctx
+                        .app
+                        .install_close_gen
+                        .compare_exchange(
+                            token,
+                            token | crate::app::INSTALL_CLOSE_CLAIMED,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
                         ctx.app.window_closed_cleanly.store(true, Ordering::Relaxed);
                         ctx.app.window_gone.store(true, Ordering::Relaxed);
                         DestroyWindow(hwnd);
@@ -1014,7 +1070,7 @@ unsafe extern "system" fn wndproc_inner(
                 0
             }
             tray::WM_TRAY => {
-                match tray::on_message(lparam) {
+                match tray::on_message(wparam, lparam) {
                     tray::TrayEvent::Toggle => {
                         // Hide only a window the user can see:
                         // visible but off-screen must show
@@ -1029,9 +1085,9 @@ unsafe extern "system" fn wndproc_inner(
                             show(ctx, hwnd);
                         }
                     }
-                    tray::TrayEvent::Menu => {
+                    tray::TrayEvent::Menu(anchor) => {
                         let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
-                        match tray::menu(hwnd, tray_on) {
+                        match tray::menu(hwnd, tray_on, anchor) {
                             Some(1) => show(ctx, hwnd),
                             Some(2) => quit(ctx, hwnd),
                             Some(3) => ctx.app.send(Cmd::Tray(!tray_on)),
@@ -1089,10 +1145,200 @@ fn scroll_by(ctx: &mut Ctx, hwnd: HWND, dy: i32) {
 
 /// Drop keyboard focus identity when a layer closes, so a
 /// later Enter cannot resolve a dead layer's control.
-fn clear_focus(ctx: &mut Ctx) {
-    ctx.ui.focus = None;
-    ctx.ui.focus_act = None;
-    ctx.ui.focus_visible = false;
+fn clear_focus(ui: &mut UiState) {
+    ui.focus = None;
+    ui.focus_act = None;
+    ui.focus_visible = false;
+}
+
+/// Enter the search box, by click, Ctrl+F, type-to-search
+/// or paste: keyboard focus identity moves with it. It
+/// used to stay on whatever Tab last touched, so the ring
+/// sat on that control while typing, and Enter after
+/// leaving the search re-fired it blind.
+fn focus_search(ui: &mut UiState) {
+    ui.search_focus = true;
+    ui.focus = None;
+    ui.focus_act = Some(Act::SearchFocus);
+    // Entering the search selects the query whole, like
+    // Explorer's: typing replaces it, an arrow collapses
+    // to an end to tweak it. A click places the caret
+    // after this and overrides the selection.
+    ui.search_edit().select_all();
+}
+
+/// Which field has the keyboard right now, honoring the
+/// layers: a prompt field (unless its buttons have focus),
+/// else the rate box, else the search. A buried field
+/// under the schedule editor or detail panel has nothing.
+fn active_field(ctx: &Ctx) -> Option<FieldKind> {
+    match &ctx.ui.prompt {
+        Some(Prompt::Text { .. }) | Some(Prompt::Confirm(_)) => {
+            if matches!(
+                ctx.ui.focus_act,
+                Some(Act::ConfirmAccept) | Some(Act::ConfirmCancel)
+            ) {
+                None
+            } else {
+                Some(FieldKind::Prompt)
+            }
+        }
+        Some(Prompt::Update { .. }) => None,
+        None => {
+            if ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some() {
+                None
+            } else if ctx.ui.rate_edit.is_some() {
+                Some(FieldKind::Rate)
+            } else if ctx.ui.search_focus {
+                Some(FieldKind::Search)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn field_active(ctx: &Ctx) -> bool {
+    active_field(ctx).is_some()
+}
+
+fn field_edit_mut(ctx: &mut Ctx, kind: FieldKind) -> Option<&mut TextEdit> {
+    match kind {
+        FieldKind::Search => Some(ctx.ui.search_edit()),
+        FieldKind::Rate => ctx.ui.rate_edit.as_mut(),
+        FieldKind::Prompt => match &mut ctx.ui.prompt {
+            Some(Prompt::Text { value, .. }) => Some(value),
+            Some(Prompt::Confirm(c)) => Some(&mut c.edit),
+            _ => None,
+        },
+    }
+}
+
+/// Any key or click: the caret goes solid and the blink
+/// timer restarts, or stops when no field has the
+/// keyboard or the system says never blink.
+fn caret_poke(ctx: &mut Ctx, hwnd: HWND) {
+    ctx.ui.caret_on = true;
+    unsafe {
+        match ctx.ui.caret_blink_ms {
+            Some(ms) if field_active(ctx) => {
+                SetTimer(hwnd, TIMER_CARET, ms, None);
+                ctx.ui.caret_timer_on = true;
+            }
+            _ => {
+                KillTimer(hwnd, TIMER_CARET);
+                ctx.ui.caret_timer_on = false;
+            }
+        }
+    }
+}
+
+/// A click in a field: caret on the boundary pointed at
+/// (Shift extends the selection instead), then capture
+/// so dragging selects until the button comes up.
+fn place_caret(ctx: &mut Ctx, hwnd: HWND, kind: FieldKind, x: i32) {
+    let Some(hit) = ctx.ui.field_hit(kind).cloned() else {
+        return;
+    };
+    let pos = textedit::caret_at_x(&hit.bounds, x - hit.origin_x);
+    let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+    if let Some(edit) = field_edit_mut(ctx, kind) {
+        if shift {
+            edit.extend_to(pos);
+        } else {
+            edit.collapse_to(pos);
+        }
+    }
+    ctx.ui.field_drag = Some(kind);
+    unsafe { SetCapture(hwnd) };
+}
+
+fn drag_caret_to(ctx: &mut Ctx, kind: FieldKind, x: i32) {
+    let Some(hit) = ctx.ui.field_hit(kind).cloned() else {
+        return;
+    };
+    let pos = textedit::caret_at_x(&hit.bounds, x - hit.origin_x);
+    if let Some(edit) = field_edit_mut(ctx, kind) {
+        edit.extend_to(pos);
+    }
+}
+
+/// The standard Windows edit-box keys for whichever field
+/// has the keyboard: arrows, Home/End, Delete, word
+/// jumps, selection with Shift, Ctrl+A/C/X and the
+/// Insert-key clipboard twins. Ctrl+V and Ctrl+Backspace
+/// arrive through WM_CHAR (22 and 127) and stay there, so
+/// they fire exactly once. Returns whether the key was
+/// an editor key. The type-to-confirm field takes all of
+/// these except paste, which paste_input refuses: copy
+/// and cut only remove typed letters, and no key here
+/// inserts anything.
+fn editor_key(ctx: &mut Ctx, hwnd: HWND, vk: u32, ctrl: bool, shift: bool) -> bool {
+    let Some(kind) = active_field(ctx) else {
+        return false;
+    };
+    // Clipboard out first: it needs the text before any
+    // mutation, and an empty selection touches nothing.
+    match (ctrl, shift, vk) {
+        (true, _, 0x43) | (true, _, 0x2D) => {
+            // Ctrl+C / Ctrl+Insert: copy.
+            if let Some(edit) = field_edit_mut(ctx, kind) {
+                let sel = edit.selected_text().to_string();
+                if !sel.is_empty() {
+                    copy_text(hwnd, &sel);
+                }
+            }
+            return true;
+        }
+        (true, _, 0x58) | (false, true, 0x2E) => {
+            // Ctrl+X / Shift+Delete: cut.
+            if let Some(edit) = field_edit_mut(ctx, kind) {
+                if let Some(sel) = edit.cut() {
+                    copy_text(hwnd, &sel);
+                }
+            }
+            if kind == FieldKind::Search {
+                let ti = ctx.ui.tab_index();
+                ctx.ui.scroll[ti] = 0;
+            }
+            invalidate(hwnd);
+            return true;
+        }
+        (false, true, 0x2D) => {
+            // Shift+Insert: paste, with paste_input's own
+            // guards (never into type-to-confirm).
+            paste_input(ctx, hwnd);
+            invalidate(hwnd);
+            return true;
+        }
+        _ => {}
+    }
+    let Some(edit) = field_edit_mut(ctx, kind) else {
+        return false;
+    };
+    let before = edit.text().to_string();
+    match vk {
+        0x25 if ctrl => edit.word_left(shift),  // Ctrl+Left
+        0x27 if ctrl => edit.word_right(shift), // Ctrl+Right
+        0x25 => edit.move_left(shift),
+        0x27 => edit.move_right(shift),
+        0x24 | 0x21 | 0x26 => edit.home(shift), // Home / PageUp / Up
+        0x23 | 0x22 | 0x28 => edit.end(shift),  // End / PageDown / Down
+        0x2E if ctrl => {
+            edit.delete_word_forward();
+        }
+        0x2E => {
+            edit.delete();
+        }
+        0x41 if ctrl => edit.select_all(), // Ctrl+A
+        _ => return false,
+    }
+    if kind == FieldKind::Search && edit.text() != before {
+        let ti = ctx.ui.tab_index();
+        ctx.ui.scroll[ti] = 0;
+    }
+    invalidate(hwnd);
+    true
 }
 
 /// Seed keyboard focus on the topmost open layer's safe
@@ -1101,36 +1347,197 @@ fn clear_focus(ctx: &mut Ctx) {
 /// that opened the layer left — a keyboard open shows it,
 /// a click open hides it until Tab. Returns whether a
 /// layer was open to seed.
-fn seed_layer_focus(ctx: &mut Ctx) -> bool {
-    let act = if ctx.ui.sched_edit.is_some() {
+fn seed_layer_focus(ui: &mut UiState) -> bool {
+    let act = if ui.sched_edit.is_some() {
         Act::SchedSave
-    } else if ctx.ui.detail.is_some() {
+    } else if ui.detail.is_some() {
         Act::AppDetailClose
     } else {
         return false;
     };
-    ctx.ui.focus = None;
-    ctx.ui.focus_act = Some(act);
+    ui.focus = None;
+    ui.focus_act = Some(act);
     true
 }
 
-/// A layer closed: focus lands on the layer underneath
+/// A layer closed: focus returns to the control that
+/// opened it (the row behind the detail panel, the time
+/// field behind its prompt, the button behind a budget
+/// prompt), captured when the layer opened. With no
+/// invoker captured it lands on the layer underneath
 /// when there is one (a time prompt over the schedule
 /// editor, the editor over the detail panel), instead of
 /// dying with the closed layer and leaving the one below
 /// keyboard-dead until Tab. Nothing underneath clears it.
-fn close_layer_focus(ctx: &mut Ctx) {
-    if !seed_layer_focus(ctx) {
-        clear_focus(ctx);
+/// Ring visibility is the closing input's: a click close
+/// already hid it, a keyboard close keeps it shown.
+fn close_layer_focus(ui: &mut UiState, kind: LayerKind) {
+    if let Some(Some(act)) = ui.pop_focus_return(kind) {
+        // The update banner hides when its dialog closes
+        // with Later/Dismiss, so returning to it would
+        // strand focus on a control that no longer exists;
+        // the menu button (its badge) is the way back in.
+        let act = if act == Act::UpdateOpen {
+            Act::AppMenuMain
+        } else {
+            act
+        };
+        ui.focus = None;
+        ui.focus_act = Some(act);
+        ui.focus_since = std::time::Instant::now();
+        return;
     }
+    if !seed_layer_focus(ui) {
+        clear_focus(ui);
+    }
+}
+
+/// Land keyboard focus on `act`, ring shown, tip rest
+/// started. The index is re-anchored by identity at the
+/// next paint, so a stop below the fold can be focused
+/// before its region exists.
+fn focus_act_now(ctx: &mut Ctx, hwnd: HWND, act: Act) {
+    // Tab landing on the search box enters it (query
+    // selected, typing edits it instead of replacing it
+    // sight unseen); landing anywhere else leaves it.
+    if act == Act::SearchFocus && ctx.ui.prompt.is_none() && ctx.ui.detail.is_none() {
+        ctx.ui.search_focus = true;
+        ctx.ui.search_edit().select_all();
+    } else if act != Act::SearchFocus {
+        ctx.ui.search_focus = false;
+    }
+    ctx.ui.focus = None;
+    ctx.ui.focus_act = Some(act);
+    ctx.ui.focus_visible = true;
+    ctx.ui.focus_since = std::time::Instant::now();
+    // Wake when the focused control's tip has rested
+    // long enough to show, like hover.
+    unsafe {
+        SetTimer(
+            hwnd,
+            TIMER_TIP,
+            (super::state::TIP_DELAY.as_millis() + 50) as u32,
+            None,
+        );
+    }
+    invalidate(hwnd);
+}
+
+/// Focus the list stop at `pos`, scrolling its row fully
+/// into view first. This is the below-fold route Tab and
+/// the arrows used to lack: focusable() only ever held
+/// painted rows, so Tab wrapped from the last visible row
+/// back to the header and every row under the fold was
+/// keyboard-unreachable.
+fn focus_list_stop(ctx: &mut Ctx, hwnd: HWND, pos: usize) {
+    let stop = ctx.ui.list_stops[pos].clone();
+    ctx.ui.scroll[stop.slot] = layout::reveal_scroll(
+        ctx.ui.scroll[stop.slot],
+        stop.view_h,
+        stop.top,
+        stop.h,
+        stop.max_scroll,
+    );
+    focus_act_now(ctx, hwnd, stop.act);
+}
+
+/// Is the scrolling list the layer that owns the keyboard?
+/// An overlay (detail, schedule editor, prompt) owns it
+/// instead, and the buried list's stops must not answer.
+fn list_owns_keyboard(ctx: &Ctx) -> bool {
+    ctx.ui.detail.is_none()
+        && ctx.ui.sched_edit.is_none()
+        && ctx.ui.prompt.is_none()
+        && !ctx.ui.list_stops.is_empty()
 }
 
 /// Tab / Shift+Tab through the topmost layer's controls,
 /// resolved by identity like Enter: rows reorder under a
-/// bare index, and a focused control scrolled off screen
-/// is simply not in the list.
+/// bare index. Inside a scrolling list the walk follows
+/// the recorded stops for every row, painted or not, and
+/// scrolls the next row into view; entering the list from
+/// outside lands on its first stop (its last, with Shift)
+/// even when the list was scrolled away from them, so the
+/// order is the document order, not the visible slice.
 fn tab_focus(ctx: &mut Ctx, hwnd: HWND, back: bool) {
     ctx.ui.eat_char = true;
+    if list_owns_keyboard(ctx) {
+        let pos = ctx
+            .ui
+            .focus_act
+            .as_ref()
+            .and_then(|act| ctx.ui.list_stops.iter().position(|s| &s.act == act));
+        match pos {
+            Some(pos) => {
+                // Skip stops carrying the same act: rows can
+                // repeat one identity (connections from one
+                // app to the same address and port), focus is
+                // that identity, and stepping onto its twin
+                // left the next Tab resolving to the first
+                // twin again — Tab trapped on the pair forever.
+                let cur_act = &ctx.ui.list_stops[pos].act;
+                let next = if back {
+                    (0..pos)
+                        .rev()
+                        .find(|&i| &ctx.ui.list_stops[i].act != cur_act)
+                } else {
+                    (pos + 1..ctx.ui.list_stops.len())
+                        .find(|&i| &ctx.ui.list_stops[i].act != cur_act)
+                };
+                if let Some(next) = next {
+                    focus_list_stop(ctx, hwnd, next);
+                    return;
+                }
+                // At the list's end: fall through to the
+                // controls after it (status) or before it
+                // (headings), in reading order.
+            }
+            None => {
+                // Entering from outside: if the plain walk
+                // would land inside the list, land on its
+                // edge stop instead of the first visible one.
+                let focusable: Vec<usize> = ctx.ui.focusable();
+                let cur = ctx.ui.focus_act.as_ref().and_then(|act| {
+                    focusable
+                        .iter()
+                        .position(|&i| ctx.ui.regions[i].act == *act)
+                });
+                if let Some(step) = layout::tab_step(focusable.len(), cur, back) {
+                    let target = &ctx.ui.regions[focusable[step]].act;
+                    if ctx.ui.list_stops.iter().any(|s| &s.act == target) {
+                        let edge = if back { ctx.ui.list_stops.len() - 1 } else { 0 };
+                        focus_list_stop(ctx, hwnd, edge);
+                        return;
+                    }
+                    // The edge stop itself is off screen, so
+                    // the plain walk jumps clean over the list
+                    // (the Latency Guard below the fold, Tab
+                    // from the tiles landing on the status
+                    // bar). Crossing the list's viewport in
+                    // the walk direction means the list is
+                    // next: land on its edge stop and reveal it.
+                    if let (Some(clip), Some(cur_i)) = (ctx.ui.list_clip, cur) {
+                        let edge = if back { ctx.ui.list_stops.len() - 1 } else { 0 };
+                        let edge_act = &ctx.ui.list_stops[edge].act;
+                        let edge_visible = focusable
+                            .iter()
+                            .any(|&i| &ctx.ui.regions[i].act == edge_act);
+                        let cur_y = ctx.ui.regions[focusable[cur_i]].rect.y;
+                        let target_y = ctx.ui.regions[focusable[step]].rect.y;
+                        let crosses = if back {
+                            cur_y >= clip.bottom() && target_y < clip.bottom()
+                        } else {
+                            cur_y < clip.bottom() && target_y >= clip.bottom()
+                        };
+                        if !edge_visible && crosses {
+                            focus_list_stop(ctx, hwnd, edge);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let focusable: Vec<usize> = ctx.ui.focusable();
     let cur = ctx.ui.focus_act.as_ref().and_then(|act| {
         focusable
@@ -1139,22 +1546,47 @@ fn tab_focus(ctx: &mut Ctx, hwnd: HWND, back: bool) {
     });
     if let Some(step) = layout::tab_step(focusable.len(), cur, back) {
         let next = focusable[step];
+        let act = ctx.ui.regions[next].act.clone();
+        focus_act_now(ctx, hwnd, act);
         ctx.ui.focus = Some(next);
-        ctx.ui.focus_act = Some(ctx.ui.regions[next].act.clone());
-        ctx.ui.focus_visible = true;
-        ctx.ui.focus_since = std::time::Instant::now();
-        // Wake when the focused control's tip has rested
-        // long enough to show, like hover.
-        unsafe {
-            SetTimer(
-                hwnd,
-                TIMER_TIP,
-                (super::state::TIP_DELAY.as_millis() + 50) as u32,
-                None,
-            );
-        }
-        invalidate(hwnd);
     }
+}
+
+/// Up / Down inside a scrolling list: the same control one
+/// row over, scrolling to reveal it. Returns whether the
+/// list owned the key — at the first or last row it still
+/// does, so the view never scrolls the focused row away
+/// from under its own ring. With no list focus the caller
+/// scrolls the view, as before.
+fn arrow_row(ctx: &mut Ctx, hwnd: HWND, down: bool) -> bool {
+    if !list_owns_keyboard(ctx) {
+        return false;
+    }
+    let Some(pos) = ctx
+        .ui
+        .focus_act
+        .as_ref()
+        .and_then(|act| ctx.ui.list_stops.iter().position(|s| &s.act == act))
+    else {
+        return false;
+    };
+    let col = ctx.ui.list_stops[pos].col;
+    // Same-act twins are one stop (see tab_focus): landing
+    // on the twin kept the identity, so the next arrow
+    // resolved to the first twin and never moved past it.
+    let cur_act = &ctx.ui.list_stops[pos].act;
+    let next = if down {
+        (pos + 1..ctx.ui.list_stops.len())
+            .find(|&i| ctx.ui.list_stops[i].col == col && &ctx.ui.list_stops[i].act != cur_act)
+    } else {
+        (0..pos)
+            .rev()
+            .find(|&i| ctx.ui.list_stops[i].col == col && &ctx.ui.list_stops[i].act != cur_act)
+    };
+    if let Some(next) = next {
+        focus_list_stop(ctx, hwnd, next);
+    }
+    true
 }
 
 fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
@@ -1184,7 +1616,7 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
                 }
                 invalidate(hwnd);
             }
-            0x09 | 0x0D | 0x20 => {
+            0x09 | 0x0D | 0x20 | 0x25 | 0x27 => {
                 // Fall through to the focus handling below,
                 // confined to the dialog by top_range.
             }
@@ -1228,6 +1660,16 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         // button and types a space in the field. Typing
         // itself still arrives through WM_CHAR.
         let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+        // The field's own edit keys (arrows, Home/End,
+        // Delete, Ctrl+A/C/X, word jumps) work while the
+        // field has focus; with a button focused they do
+        // nothing, like a Win32 dialog. Paste stays out:
+        // Ctrl+V arrives as WM_CHAR and paste_input
+        // refuses the confirm field.
+        if editor_key(ctx, hwnd, vk, ctrl, shift) {
+            return;
+        }
         if ctrl {
             return; // no view/search/zoom chords behind a dialog
         }
@@ -1235,7 +1677,7 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             0x1B => {
                 ctx.ui.prompt = None;
                 ctx.ui.eat_char = true;
-                close_layer_focus(ctx);
+                close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
                 invalidate(hwnd);
             }
             0x09 => {
@@ -1275,7 +1717,7 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
             ctx.ui.eat_char = true;
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Sched);
             invalidate(hwnd);
             return;
         }
@@ -1285,6 +1727,15 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     }
     let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
     if ctrl {
+        // While editing, the field's Ctrl keys (A/C/X,
+        // word jumps, Ctrl+Delete) belong to the field;
+        // Ctrl+F, zoom and view chords fall through.
+        if (ctx.ui.search_focus || ctx.ui.rate_edit.is_some())
+            && ctx.ui.detail.is_none()
+            && editor_key(ctx, hwnd, vk, true, unsafe { GetKeyState(VK_SHIFT) } < 0)
+        {
+            return;
+        }
         match vk {
             0x46 => {
                 // Ctrl+F: focus the search, moving to Apps from a
@@ -1298,7 +1749,7 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
                     ctx.ui.set_tab(Tab::Apps);
                 }
                 commit_rate(ctx);
-                ctx.ui.search_focus = true;
+                focus_search(&mut ctx.ui);
                 invalidate(hwnd);
             }
             0xBB | 0x6B => apply_zoom(ctx, hwnd, ctx.ui.zoom + 0.1), // Ctrl+plus
@@ -1344,8 +1795,20 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
     if ctx.ui.sched_edit.is_none()
         && !matches!(ctx.ui.prompt, Some(Prompt::Update { .. }))
         && (ctx.ui.search_focus || ctx.ui.rate_edit.is_some())
+        && ctx.ui.detail.is_none()
     {
-        return; // the editor takes its keys through WM_CHAR
+        // Down leaves the search for the results, the
+        // standard search-box gesture. The other edit
+        // keys move the caret; Tab, Enter, Esc, Backspace
+        // and typing arrive through WM_CHAR (char_input).
+        if vk == 0x28 && ctx.ui.search_focus {
+            ctx.ui.search_focus = false;
+            ctx.ui.focus_act = Some(Act::SearchFocus);
+            tab_focus(ctx, hwnd, false);
+            return;
+        }
+        editor_key(ctx, hwnd, vk, false, unsafe { GetKeyState(VK_SHIFT) } < 0);
+        return;
     }
     // Shift+F10 / Menu key: the focused control's context
     // menu, at the control. DefWindowProc would generate
@@ -1361,14 +1824,14 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
             ctx.ui.eat_char = true;
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Sched);
             invalidate(hwnd);
             return;
         }
         if ctx.ui.detail.is_some() {
             ctx.ui.detail = None;
             ctx.ui.eat_char = true;
-            clear_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Detail);
             invalidate(hwnd);
             return;
         }
@@ -1417,13 +1880,83 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
             }
         }
         0x0D | 0x20 => ctx.ui.eat_char = true, // held: no re-press, no stray char
-        // Scroll keys do not move the list behind the
-        // detail panel: the panel owns the keyboard while
-        // it is open, like it owns the clicks.
-        0x26 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, -rh), // Up
-        0x28 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, rh),  // Down
+        0x25 | 0x27 => {
+            // Left / Right along a row of controls: the
+            // header tabs switch as the arrow lands (the
+            // standard tab-control behavior), every other
+            // row — schedule days, detail buttons, a list
+            // row's actions, the update buttons — steps
+            // focus like Shift+Tab / Tab. No focus, no move:
+            // an arrow must not invent a starting control.
+            let back = vk == 0x25;
+            match ctx.ui.focus_act.clone() {
+                Some(Act::Tab(cur)) => {
+                    let tabs = [
+                        Tab::Apps,
+                        Tab::Conns,
+                        Tab::Latency,
+                        Tab::Boost,
+                        Tab::Usage,
+                        Tab::Diag,
+                    ];
+                    let at = tabs.iter().position(|t| *t == cur).unwrap_or(0);
+                    let next = if back {
+                        (at + tabs.len() - 1) % tabs.len()
+                    } else {
+                        (at + 1) % tabs.len()
+                    };
+                    ctx.ui.set_tab(tabs[next]);
+                    focus_act_now(ctx, hwnd, Act::Tab(tabs[next]));
+                }
+                Some(Act::InfoDay(day)) => {
+                    // The Usage chart: Left / Right walk the
+                    // days in paint order, clamped at both
+                    // ends like a chart, never wrapping.
+                    let days: Vec<u32> = ctx
+                        .ui
+                        .regions
+                        .iter()
+                        .filter_map(|r| match r.act {
+                            Act::InfoDay(d) => Some(d),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(at) = days.iter().position(|d| *d == day) {
+                        let next = if back {
+                            at.checked_sub(1)
+                        } else if at + 1 < days.len() {
+                            Some(at + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next {
+                            focus_act_now(ctx, hwnd, Act::InfoDay(days[next]));
+                        }
+                    }
+                }
+                Some(act) if ctx.ui.region_for_act(&act).is_some() => {
+                    tab_focus(ctx, hwnd, back);
+                }
+                _ => {}
+            }
+        }
+        // Up / Down move row to row while a list control has
+        // focus, and scroll the view otherwise. Scroll keys
+        // do not move the list behind the detail panel: the
+        // panel owns the keyboard while it is open, like it
+        // owns the clicks.
+        0x26 if ctx.ui.detail.is_none() => {
+            if !arrow_row(ctx, hwnd, false) {
+                scroll_by(ctx, hwnd, -rh);
+            }
+        }
+        0x28 if ctx.ui.detail.is_none() => {
+            if !arrow_row(ctx, hwnd, true) {
+                scroll_by(ctx, hwnd, rh);
+            }
+        }
         0x21 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, -page), // Page Up
-        0x22 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, page), // Page Down
+        0x22 if ctx.ui.detail.is_none() => scroll_by(ctx, hwnd, page),  // Page Down
         0x24 if ctx.ui.detail.is_none() => {
             ctx.ui.scroll[ti] = 0; // Home
             invalidate(hwnd);
@@ -1432,7 +1965,7 @@ fn key_down(ctx: &mut Ctx, hwnd: HWND, vk: u32, repeat: bool) {
         0x1B => {
             // Esc clears the search, then the app filter.
             if !ctx.ui.search().is_empty() {
-                ctx.ui.search_mut().clear();
+                ctx.ui.search_edit().clear();
             } else if ctx.ui.tab == Tab::Conns {
                 ctx.ui.conn_filter = None;
             }
@@ -1839,7 +2372,20 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
                     views::detail::draw(&p, &mut ctx.ui, &snap, body, row);
                     ctx.ui.detail_range = Some((from, ctx.ui.regions.len()));
                 } else {
+                    // The row left the snapshot (evicted
+                    // while unruled): the panel closes, and
+                    // focus goes back where it came from
+                    // instead of naming a dead panel control
+                    // until the next Tab restarted at the
+                    // header. Under the editor or a prompt
+                    // only the entry drops; the top layer
+                    // keeps the keyboard.
                     ctx.ui.detail = None;
+                    if ctx.ui.sched_edit.is_some() || ctx.ui.prompt.is_some() {
+                        ctx.ui.forget_focus_return(LayerKind::Detail);
+                    } else {
+                        close_layer_focus(&mut ctx.ui, LayerKind::Detail);
+                    }
                 }
             }
             // The schedule editor, when open.
@@ -1960,6 +2506,11 @@ fn paint(ctx: &mut Ctx, hwnd: HWND) {
 
 /// The diagnostics report, built from what is true right now.
 fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
+    // Re-probed (throttled in the store), before the state
+    // lock: the snapshot's folder_writable is the startup
+    // probe, and a folder that changed since launch made
+    // the report claim the startup state forever.
+    let folder_writable = app.store.writable_now();
     let st = crate::sys::lock(&app.state);
     let now = unix_now();
     let engine = match &snap.engine {
@@ -2007,7 +2558,7 @@ fn build_report(app: &Arc<App>, snap: &Snapshot) -> Report {
         traffic_dropped: app.traffic.loss().map(|r| (r.events_lost, r.buffers_lost)),
         traffic_dropped_recently: snap.lost_events,
         names: app.names.status(),
-        folder_writable: snap.folder_writable,
+        folder_writable,
         rules_boost: st.modes.values().filter(|m| **m == Mode::Boost).count(),
         rules_limit: st.modes.values().filter(|m| **m == Mode::Limit).count(),
         rules_block: st.blocked.len(),
@@ -2219,7 +2770,11 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
                 | Act::UpdateCancel
         ) {
             ctx.ui.focus_from_click(hit, &act);
+            let field = act == Act::PromptField;
             dispatch(ctx, hwnd, act);
+            if field {
+                place_caret(ctx, hwnd, FieldKind::Prompt, x);
+            }
             invalidate(hwnd);
         } else {
             // Empty space or panel padding: no stale hidden
@@ -2259,7 +2814,7 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
         } else if !in_panel {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Sched);
         } else {
             // Panel padding: clear focus rather than leave
             // it hidden on a control Enter would re-fire.
@@ -2278,7 +2833,7 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
             dispatch(ctx, hwnd, act);
         } else if !in_panel {
             ctx.ui.detail = None;
-            clear_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Detail);
         } else {
             // Panel padding: clear focus rather than leave
             // it hidden on a control Enter would re-fire.
@@ -2296,8 +2851,30 @@ fn click(ctx: &mut Ctx, hwnd: HWND, x: i32, y: i32) {
         commit_rate(ctx);
     }
     ctx.ui.focus_from_click(hit, &act);
+    let field = match act {
+        Act::SearchFocus => Some(FieldKind::Search),
+        Act::RateEdit => Some(FieldKind::Rate),
+        _ => None,
+    };
     dispatch(ctx, hwnd, act);
+    if let Some(kind) = field {
+        place_caret(ctx, hwnd, kind, x);
+    }
     invalidate(hwnd);
+}
+
+/// A text prompt prefilled with `value`, selected whole
+/// so typing replaces it and an arrow collapses to tweak.
+fn prompt_text(title: &str, hint: &str, value: String, act: TextAct) -> Prompt {
+    let mut value = TextEdit::from(value);
+    value.select_all();
+    Prompt::Text {
+        title: title.into(),
+        hint: hint.into(),
+        value,
+        act,
+        error: None,
+    }
 }
 
 fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
@@ -2330,9 +2907,14 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         }
         Act::RateEdit => {
             if ctx.ui.rate_edit.is_none() {
-                // Prefilled with the current rate: opening blank
-                // read as "the value was cleared".
-                ctx.ui.rate_edit = Some(snap.limit_kb.to_string());
+                // Prefilled with the current rate, selected
+                // whole: opening blank read as "the value
+                // was cleared", and typing replaces the
+                // rate instead of appending to it. A click
+                // then places the caret where it landed.
+                let mut edit = TextEdit::from(snap.limit_kb.to_string());
+                edit.select_all();
+                ctx.ui.rate_edit = Some(edit);
             }
             ctx.ui.search_focus = false;
         }
@@ -2343,11 +2925,11 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             }
         }
         Act::SearchFocus => {
-            ctx.ui.search_focus = true;
+            focus_search(&mut ctx.ui);
         }
         Act::SearchClear => {
-            ctx.ui.search_mut().clear();
-            ctx.ui.search_focus = true;
+            ctx.ui.search_edit().clear();
+            focus_search(&mut ctx.ui);
         }
         Act::Sort(k) => {
             if ctx.ui.sort == k {
@@ -2361,14 +2943,23 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             ctx.ui.frozen = None;
             ctx.ui.scroll[0] = 0;
         }
-        Act::ConnFilter(path) => {
+        Act::ConnFilter(path, _, _) => {
             ctx.ui.conn_filter = Some(path);
             ctx.ui.scroll[1] = 0;
             ctx.ui.set_tab(Tab::Conns);
+            // The view switch cleared focus; land on the
+            // filter chip that just appeared, the control
+            // that undoes this, instead of nowhere.
+            ctx.ui.focus_act = Some(Act::ConnFilterClear);
         }
         Act::ConnFilterClear => {
             ctx.ui.conn_filter = None;
             ctx.ui.scroll[1] = 0;
+            // The chip just vanished under focus: land on
+            // the search beside it, not on a dead identity
+            // the next Tab would restart from the header.
+            ctx.ui.focus = None;
+            ctx.ui.focus_act = Some(Act::SearchFocus);
         }
         Act::Tweak(id) => {
             let phase = snap
@@ -2385,29 +2976,30 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         Act::Telegram => open_url("https://t.me/iK4w4"),
         Act::Github => open_url("https://github.com/iK4w4/Airo"),
         Act::AppDetail(path) => {
+            ctx.ui.push_focus_return(LayerKind::Detail);
             ctx.ui.detail = Some(path);
             // Open with a stop seeded (Close), ring shown
             // only when the keyboard opened it: without
             // this the panel was keyboard-dead until Tab,
             // and focus still named the buried row.
-            seed_layer_focus(ctx);
+            seed_layer_focus(&mut ctx.ui);
         }
         Act::AppDetailClose => {
             ctx.ui.detail = None;
-            clear_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Detail);
         }
         Act::ProfileMenu => profile_menu(ctx, hwnd, &snap, menu_at),
         Act::ProfileSave => {
-            ctx.ui.prompt = Some(Prompt::Text {
-                title: "Save profile".into(),
-                hint: "A name for this set of rules. Saving replaces a profile with the same name."
-                    .into(),
-                value: String::new(),
-                act: TextAct::SaveProfile,
-                error: None,
-            });
+            ctx.ui.push_focus_return(LayerKind::Prompt);
+            ctx.ui.prompt = Some(prompt_text(
+                "Save profile",
+                "A name for this set of rules. Saving replaces a profile with the same name.",
+                String::new(),
+                TextAct::SaveProfile,
+            ));
         }
         Act::ProfileDelete(name) => {
+            ctx.ui.push_focus_return(LayerKind::Prompt);
             ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
                 format!("Delete the profile \u{201c}{name}\u{201d}? The rules it holds are lost; the rules in force right now are not touched."),
                 ConfirmAction::DeleteProfile(name),
@@ -2418,17 +3010,18 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 let st = crate::sys::lock(&ctx.app.state);
                 views::sched::draft_for(&st.schedules, &path)
             };
+            ctx.ui.push_focus_return(LayerKind::Sched);
             ctx.ui.sched_draft = Some(draft);
             ctx.ui.sched_edit = Some(path);
             // Seed Save, ring shown only when the keyboard
             // opened the editor (see AppDetail).
-            seed_layer_focus(ctx);
+            seed_layer_focus(&mut ctx.ui);
         }
         Act::ScheduleClear(path) => {
             ctx.app.send(Cmd::ClearSchedule(path));
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Sched);
         }
         Act::SchedMode(m) => {
             if let Some(d) = &mut ctx.ui.sched_draft {
@@ -2447,34 +3040,27 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 .as_ref()
                 .map(|d| if start { d.start_min } else { d.end_min })
                 .unwrap_or(0);
-            ctx.ui.prompt = Some(Prompt::Text {
-                title: if start {
-                    "Start time".into()
-                } else {
-                    "End time".into()
-                },
-                hint:
-                    "24-hour time, HH:MM. A window that ends before it starts runs past midnight."
-                        .into(),
-                value: views::sched::min_label(cur),
-                act: if start {
+            ctx.ui.push_focus_return(LayerKind::Prompt);
+            ctx.ui.prompt = Some(prompt_text(
+                if start { "Start time" } else { "End time" },
+                "24-hour time, HH:MM. A window that ends before it starts runs past midnight.",
+                views::sched::min_label(cur),
+                if start {
                     TextAct::ScheduleStart
                 } else {
                     TextAct::ScheduleEnd
                 },
-                error: None,
-            });
+            ));
         }
 
         Act::BudgetEdit => {
-            ctx.ui.prompt = Some(Prompt::Text {
-                title: "Monthly budget".into(),
-                hint: "In MB, download and upload together, up to 10,000,000. 0 turns the budget bar off."
-                    .into(),
-                value: snap.budget_mb.to_string(),
-                act: TextAct::Budget,
-                error: None,
-            });
+            ctx.ui.push_focus_return(LayerKind::Prompt);
+            ctx.ui.prompt = Some(prompt_text(
+                "Monthly budget",
+                "In MB, download and upload together, up to 10,000,000. 0 turns the budget bar off.",
+                snap.budget_mb.to_string(),
+                TextAct::Budget,
+            ));
         }
         Act::AppLimitEdit(path) => {
             let cur = crate::sys::lock(&ctx.app.state)
@@ -2482,14 +3068,13 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 .get(&path)
                 .copied()
                 .unwrap_or(0);
-            ctx.ui.prompt = Some(Prompt::Text {
-                title: "This app's Limit rate".into(),
-                hint: "In KB/s, each way, 10\u{2013}100,000. 0 uses the shared toolbar rate."
-                    .into(),
-                value: cur.to_string(),
-                act: TextAct::AppLimit(path),
-                error: None,
-            });
+            ctx.ui.push_focus_return(LayerKind::Prompt);
+            ctx.ui.prompt = Some(prompt_text(
+                "This app's Limit rate",
+                "In KB/s, each way, 10\u{2013}100,000. 0 uses the shared toolbar rate.",
+                cur.to_string(),
+                TextAct::AppLimit(path),
+            ));
         }
         Act::ExportUsage => {
             ctx.app.send(Cmd::ExportUsage);
@@ -2525,6 +3110,10 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
         }
         Act::NoticeDismiss => {
             *crate::sys::lock(&ctx.app.notice) = None;
+            // The banner vanished under focus (see
+            // ConnFilterClear): land on the current tab.
+            ctx.ui.focus = None;
+            ctx.ui.focus_act = Some(Act::Tab(ctx.ui.tab));
         }
         Act::PromptField => {
             // Clicking the field only focuses it (the click
@@ -2546,13 +3135,13 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 ctx.app.send(Cmd::SetSchedule(draft));
                 ctx.ui.sched_edit = None;
                 ctx.ui.sched_draft = None;
-                close_layer_focus(ctx);
+                close_layer_focus(&mut ctx.ui, LayerKind::Sched);
             }
         }
         Act::SchedCancel => {
             ctx.ui.sched_edit = None;
             ctx.ui.sched_draft = None;
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Sched);
         }
         Act::ConfirmAccept => {
             let Some(prompt) = ctx.ui.prompt.clone() else {
@@ -2630,7 +3219,7 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                 }
             }
             if ctx.ui.prompt.is_none() {
-                close_layer_focus(ctx);
+                close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
             } else {
                 // Refused (unarmed confirm, invalid value):
                 // focus returns to the field so typing fixes
@@ -2644,17 +3233,19 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             // editor's own Cancel is Act::SchedCancel.
             if ctx.ui.prompt.is_some() {
                 ctx.ui.prompt = None;
-                close_layer_focus(ctx);
+                close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
             }
         }
         Act::UpdateOpen => {
             if ctx.ui.prompt.is_none() {
+                ctx.ui.push_focus_return(LayerKind::Prompt);
                 ctx.ui.prompt = Some(Prompt::Update { scroll: 0 });
-                // Default button focused (ring hidden until
-                // Tab): Install when installable, else Cancel
-                // or Close. Enter activates it.
+                // Default button focused: Install when
+                // installable, else Cancel or Close. Enter
+                // activates it. The ring keeps the opening
+                // input's visibility: a click hid it, a
+                // keyboard open shows where Enter will land.
                 ctx.ui.focus_act = update_default_focus(ctx);
-                ctx.ui.focus_visible = false;
             }
         }
         Act::UpdateInstall => {
@@ -2671,13 +3262,13 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             if !installing {
                 ctx.app.later_update();
                 ctx.ui.prompt = None;
-                ctx.ui.focus_act = None;
+                close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
             }
         }
         Act::UpdateDismiss => {
             ctx.app.dismiss_update();
             ctx.ui.prompt = None;
-            ctx.ui.focus_act = None;
+            close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
         }
         Act::UpdateCancel => {
             // Immediate: the phase changes now, the dialog
@@ -2690,8 +3281,12 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
             // never offering a version again is the dialog's
             // explicit Dismiss button, not a one-click ✕.
             ctx.app.banner_later();
+            ctx.ui.focus = None;
+            ctx.ui.focus_act = Some(Act::Tab(ctx.ui.tab));
         }
-        Act::None => {}
+        // An informational stop presses nothing; its job is
+        // the tooltip focus already shows.
+        Act::Info(_) | Act::InfoDay(_) | Act::None => {}
     }
 }
 
@@ -2761,6 +3356,25 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
             return;
         }
     }
+    // Astral chars arrive as two WM_CHAR surrogates:
+    // hold the high half, insert the joined char when
+    // the low half lands. A lone half inserts nothing.
+    if (0xD800..0xDC00).contains(&ch) {
+        ctx.ui.pending_surrogate = Some(ch);
+        return;
+    }
+    let ch = if (0xDC00..0xE000).contains(&ch) {
+        match ctx.ui.pending_surrogate.take() {
+            Some(high) => match textedit::join_surrogates(high, ch) {
+                Some(c) => c as u32,
+                None => return,
+            },
+            None => return,
+        }
+    } else {
+        ctx.ui.pending_surrogate = None;
+        ch
+    };
     // A prompt button has focus: typing is not field input
     // (Space/Enter press the button in key_down; letters
     // and Backspace do nothing, like a Win32 dialog).
@@ -2780,31 +3394,24 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
         invalidate(hwnd);
         return;
     }
-    // Ctrl+Backspace (WM_CHAR 127) deletes the previous
-    // word in the editor that has the keyboard, like every
-    // Windows text box. The type-to-confirm prompt is
-    // exempt, as with paste: its word is typed and erased
-    // letter by letter.
+    // Ctrl+Backspace (WM_CHAR 127) deletes the word
+    // before the caret in the editor that has the
+    // keyboard, like every Windows text box. The
+    // type-to-confirm prompt is exempt, as with paste:
+    // its word is typed and erased letter by letter.
     if ch == 127 {
-        // A text prompt over the schedule editor (its time
-        // field) is the editor that has the keyboard: check
-        // it before the layers under it, or Ctrl+Backspace
-        // was dead exactly there. The confirm prompt stays
-        // exempt, and the update dialog takes no text.
-        let text_prompt = matches!(ctx.ui.prompt, Some(Prompt::Text { .. }));
-        if !text_prompt
-            && (ctx.ui.prompt.is_some() || ctx.ui.sched_edit.is_some() || ctx.ui.detail.is_some())
-        {
+        if matches!(ctx.ui.prompt, Some(Prompt::Confirm(_))) {
             return;
         }
-        if let Some(Prompt::Text { value, .. }) = &mut ctx.ui.prompt {
-            layout::delete_previous_word(value);
-        } else if let Some(t) = &mut ctx.ui.rate_edit {
-            layout::delete_previous_word(t);
-        } else if ctx.ui.search_focus {
-            layout::delete_previous_word(ctx.ui.search_mut());
-        } else {
+        let Some(kind) = active_field(ctx) else {
             return;
+        };
+        if let Some(edit) = field_edit_mut(ctx, kind) {
+            edit.delete_word_back();
+        }
+        if kind == FieldKind::Search {
+            let ti = ctx.ui.tab_index();
+            ctx.ui.scroll[ti] = 0;
         }
         invalidate(hwnd);
         return;
@@ -2830,10 +3437,12 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
                     ctx.ui.prompt = None;
                     closed = true;
                 }
-                8 => cf.pop(),
+                8 => {
+                    cf.edit.backspace();
+                }
                 _ => {
                     if let Some(ch) = c {
-                        cf.push(ch);
+                        cf.type_char(ch);
                     }
                 }
             },
@@ -2844,19 +3453,19 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
                     closed = true;
                 }
                 8 => {
-                    value.pop();
+                    value.backspace();
                 }
                 _ => {
                     if let Some(ch) = c {
-                        if !ch.is_control() && value.chars().count() < 48 {
-                            value.push(ch);
+                        if !ch.is_control() {
+                            value.insert_char(ch, 48);
                         }
                     }
                 }
             },
         }
         if closed {
-            close_layer_focus(ctx);
+            close_layer_focus(&mut ctx.ui, LayerKind::Prompt);
         }
         invalidate(hwnd);
         return;
@@ -2871,15 +3480,31 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
     }
     if ctx.ui.rate_edit.is_some() {
         match ch {
-            13 | 9 => commit_rate(ctx),
+            13 => commit_rate(ctx),
+            9 => {
+                // Tab commits and moves on, Shift+Tab back:
+                // it used to commit and strand focus nowhere,
+                // so the next Tab restarted from the header.
+                commit_rate(ctx);
+                ctx.ui.focus_act = Some(Act::RateEdit);
+                tab_focus(ctx, hwnd, unsafe { GetKeyState(0x10) } < 0);
+                // This char IS the Tab twin tab_focus eats.
+                ctx.ui.eat_char = false;
+            }
             27 => ctx.ui.rate_edit = None,
             8 => {
                 if let Some(t) = &mut ctx.ui.rate_edit {
-                    t.pop();
+                    t.backspace();
                 }
             }
             _ => match (c, &mut ctx.ui.rate_edit) {
-                (Some(d), Some(t)) if d.is_ascii_digit() && t.len() < 6 => t.push(d),
+                // Digits only; a refused key keeps the
+                // selection standing.
+                (Some(d), Some(t)) if d.is_ascii_digit() => {
+                    if !t.insert_char(d, 6) {
+                        changed = false;
+                    }
+                }
                 _ => changed = false,
             },
         }
@@ -2889,18 +3514,32 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
                 if ctx.ui.search().is_empty() {
                     ctx.ui.search_focus = false;
                 } else {
-                    ctx.ui.search_mut().clear();
+                    ctx.ui.search_edit().clear();
                 }
             }
             8 => {
-                ctx.ui.search_mut().pop();
+                ctx.ui.search_edit().backspace();
+                let ti = ctx.ui.tab_index();
+                ctx.ui.scroll[ti] = 0;
             }
-            13 | 9 => ctx.ui.search_focus = false,
+            13 => ctx.ui.search_focus = false,
+            9 => {
+                // Tab moves to the next control (Shift+Tab
+                // back), like every Windows search box; it
+                // used to only unfocus, stranding the walk.
+                ctx.ui.search_focus = false;
+                ctx.ui.focus_act = Some(Act::SearchFocus);
+                tab_focus(ctx, hwnd, unsafe { GetKeyState(0x10) } < 0);
+                ctx.ui.eat_char = false;
+            }
             _ => match c {
-                Some(ch) if !ch.is_control() && ctx.ui.search().chars().count() < 64 => {
-                    ctx.ui.search_mut().push(ch);
-                    let ti = ctx.ui.tab_index();
-                    ctx.ui.scroll[ti] = 0;
+                Some(ch) if !ch.is_control() => {
+                    if ctx.ui.search_edit().insert_char(ch, 64) {
+                        let ti = ctx.ui.tab_index();
+                        ctx.ui.scroll[ti] = 0;
+                    } else {
+                        changed = false;
+                    }
                 }
                 _ => changed = false,
             },
@@ -2910,9 +3549,9 @@ fn char_input(ctx: &mut Ctx, hwnd: HWND, ch: u32) {
         // box starts searching right away.
         match c {
             Some(ch) if ctx.ui.has_search() && !ch.is_control() && !ch.is_whitespace() => {
-                ctx.ui.search_focus = true;
-                ctx.ui.search_mut().clear();
-                ctx.ui.search_mut().push(ch);
+                focus_search(&mut ctx.ui);
+                ctx.ui.search_edit().clear();
+                ctx.ui.search_edit().insert_char(ch, 64);
                 let ti = ctx.ui.tab_index();
                 ctx.ui.scroll[ti] = 0;
             }
@@ -3039,7 +3678,7 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot, at: Option<(
         5 => dispatch(ctx, hwnd, Act::Block(path.into())),
         6 => dispatch(ctx, hwnd, Act::ScheduleEdit(path.into())),
         7 => dispatch(ctx, hwnd, Act::AppLimitEdit(path.into())),
-        9 => dispatch(ctx, hwnd, Act::ConnFilter(path.into())),
+        9 => dispatch(ctx, hwnd, Act::ConnFilter(path.into(), String::new(), 0)),
         10 => reveal(path),
         11 => {
             copy_text(hwnd, path);
@@ -3053,6 +3692,7 @@ fn app_menu(ctx: &mut Ctx, hwnd: HWND, path: &str, snap: &Snapshot, at: Option<(
             } else {
                 "Apps it opened stay running."
             };
+            ctx.ui.push_focus_return(LayerKind::Prompt);
             ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
                 format!(
                     "End every {name} process? Anything unsaved in {name} will be lost. {tail}"
@@ -3088,7 +3728,7 @@ fn conn_menu(ctx: &mut Ctx, hwnd: HWND, i: usize, at: Option<(i32, i32)>) {
                 copy_text(hwnd, &n);
             }
         }
-        4 => dispatch(ctx, hwnd, Act::ConnFilter(path)),
+        4 => dispatch(ctx, hwnd, Act::ConnFilter(path, String::new(), 0)),
         _ => {}
     }
 }
@@ -3259,6 +3899,7 @@ fn remove_all(ctx: &mut Ctx, _hwnd: HWND) {
         // about to answer.
         return;
     }
+    ctx.ui.push_focus_return(LayerKind::Prompt);
     ctx.ui.prompt = Some(Prompt::Confirm(Confirm::new(
         "Remove every Boost, Limit and Block rule, every per-app rate, every schedule, and turn Focus and auto-boost off?",
         ConfirmAction::RemoveAll,
@@ -3288,25 +3929,23 @@ fn paste_input(ctx: &mut Ctx, hwnd: HWND) {
         return;
     };
     if let Some(Prompt::Text { value, .. }) = &mut ctx.ui.prompt {
-        let room = 48usize.saturating_sub(value.chars().count());
-        value.push_str(&layout::pasted_text(&clip, room, false));
+        let add = layout::pasted_text(&clip, value.room(48), false);
+        value.insert_str(&add, 48);
     } else if let Some(t) = &mut ctx.ui.rate_edit {
-        let room = 6usize.saturating_sub(t.len());
-        t.push_str(&layout::pasted_text(&clip, room, true));
+        let add = layout::pasted_text(&clip, t.room(6), true);
+        t.insert_str(&add, 6);
     } else if ctx.ui.search_focus {
-        let room = 64usize.saturating_sub(ctx.ui.search().chars().count());
-        let add = layout::pasted_text(&clip, room, false);
-        if !add.is_empty() {
-            ctx.ui.search_mut().push_str(&add);
+        let add = layout::pasted_text(&clip, ctx.ui.search_edit().room(64), false);
+        if !add.is_empty() && ctx.ui.search_edit().insert_str(&add, 64) {
             let ti = ctx.ui.tab_index();
             ctx.ui.scroll[ti] = 0;
         }
     } else if ctx.ui.has_search() {
         let add = layout::pasted_text(&clip, 64, false);
         if !add.is_empty() {
-            ctx.ui.search_focus = true;
-            ctx.ui.search_mut().clear();
-            ctx.ui.search_mut().push_str(&add);
+            focus_search(&mut ctx.ui);
+            ctx.ui.search_edit().clear();
+            ctx.ui.search_edit().insert_str(&add, 64);
             let ti = ctx.ui.tab_index();
             ctx.ui.scroll[ti] = 0;
         }

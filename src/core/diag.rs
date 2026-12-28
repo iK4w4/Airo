@@ -426,14 +426,16 @@ fn clean_ms(ms: f32) -> i32 {
     }
 }
 
-/// One report field, one line. Error text from the OS and app
-/// names in drift lines are not ours to trust with the format:
+/// One report field, one line (the log writer in
+/// sys::persist holds its lines to the same rule). Error text
+/// from the OS and app names in drift lines are not ours to
+/// trust with the format:
 /// a raw newline inside a value would forge extra key lines
 /// (a fake "drift: none" under a real note) and break every
 /// reader that parses key: value. Control characters and the
 /// Unicode line separators collapse to single spaces; ordinary
 /// text passes through untouched.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending_space = false;
     for c in s.chars() {

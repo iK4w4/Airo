@@ -161,4 +161,247 @@ fn main() {
     bench("usage::export_csv (30 days x 40 apps)", 500, || {
         black_box(crate::core::usage::export_csv(black_box(&u)));
     });
+
+    // ---- Wave2 Lane F additions: the rest of the named hot
+    // paths, at sizes a real install reaches. ----
+
+    // Sampler tick: policy rebuild + compare, rate meters.
+    {
+        use crate::core::policy::build_modes;
+        use crate::core::settings::Mode;
+        use std::collections::HashMap;
+        for n in [20usize, 100] {
+            let modes: HashMap<String, Mode> = (0..n)
+                .map(|i| {
+                    (
+                        format!("c:\\program files\\app{i}\\app{i}.exe"),
+                        [Mode::Boost, Mode::Limit, Mode::Free][i % 3],
+                    )
+                })
+                .collect();
+            let limits: HashMap<String, u32> = (0..n / 3)
+                .map(|i| {
+                    (
+                        format!("c:\\program files\\app{}\\app{}.exe", i * 3 + 1, i * 3 + 1),
+                        100,
+                    )
+                })
+                .collect();
+            let extra: Vec<(String, u64)> = (0..10)
+                .map(|i| (format!("c:\\focus\\f{i}.exe"), 50_000))
+                .collect();
+            let blocked: Vec<String> = (0..n / 4)
+                .map(|i| format!("c:\\blocked\\b{i}.exe"))
+                .collect();
+            bench(
+                &format!("policy::build_modes ({n} rules, per tick)"),
+                20_000,
+                || {
+                    black_box(build_modes(
+                        black_box(&modes),
+                        &limits,
+                        100,
+                        &extra,
+                        &blocked,
+                    ));
+                },
+            );
+        }
+        let mut meter = crate::core::rate::RateMeter::default();
+        let t0 = std::time::Instant::now();
+        let mut total = 0u64;
+        let mut tick = 0u64;
+        bench("rate::RateMeter::feed (per app per tick)", 200_000, || {
+            tick += 1;
+            total += 50_000;
+            black_box(meter.feed(t0 + std::time::Duration::from_millis(tick * 500), total));
+        });
+        let mut lane = crate::core::shape::Lane::new(100_000, 0);
+        let mut now = 0u64;
+        bench(
+            "shape::Lane::try_take (per small packet)",
+            2_000_000,
+            || {
+                now += 10_000;
+                black_box(lane.try_take(now, 200));
+            },
+        );
+        let mut bucket = crate::core::shape::Lanes::new(100_000, 0);
+        let mut now = 0u64;
+        bench("shape::Lanes::try_take (per packet)", 2_000_000, || {
+            now += 10_000;
+            black_box(bucket.try_take(true, now, 1500));
+        });
+    }
+
+    // Search: the Apps filter over 500 rows, name + path.
+    bench("search filter (500 rows, needle 'app42')", 20_000, || {
+        let q = "app42";
+        let hits = apps
+            .iter()
+            .filter(|a| {
+                crate::core::fmt::contains_lower(&a.name, q)
+                    || crate::core::fmt::contains_lower(&a.path, q)
+            })
+            .count();
+        black_box(hits);
+    });
+    bench("search filter (500 rows, no match)", 20_000, || {
+        let q = "zzzznope";
+        let hits = apps
+            .iter()
+            .filter(|a| {
+                crate::core::fmt::contains_lower(&a.name, q)
+                    || crate::core::fmt::contains_lower(&a.path, q)
+            })
+            .count();
+        black_box(hits);
+    });
+    // Sort of row references, as the Apps draw does it (the
+    // owned-row bench above includes the clone).
+    {
+        let mut refs: Vec<&AppRow> = apps.iter().collect();
+        bench("sort 500 &AppRow by total (draw path)", 20_000, || {
+            refs.reverse();
+            refs.sort_by(|a, b| AppRow::order(a, b, SortKey::Total, true));
+            black_box(&refs);
+        });
+        bench("sort 500 &AppRow by name (draw path)", 20_000, || {
+            refs.reverse();
+            refs.sort_by(|a, b| AppRow::order(a, b, SortKey::Name, false));
+            black_box(&refs);
+        });
+    }
+
+    // Config: serialize + parse a 100-rule state, usage text.
+    {
+        use crate::core::settings::{Mode, State};
+        let mut st = State::default();
+        for i in 0..100 {
+            st.modes.insert(
+                format!("c:\\program files\\vendor{i}\\app{i}.exe"),
+                [Mode::Boost, Mode::Limit][i % 2],
+            );
+            if i % 2 == 1 {
+                st.limits
+                    .insert(format!("c:\\program files\\vendor{i}\\app{i}.exe"), 250);
+            }
+            if i % 5 == 0 {
+                st.blocked.insert(format!("c:\\blocked\\b{i}.exe"), ());
+            }
+        }
+        let text = crate::core::settings::serialize_with(&st, &[]);
+        println!("  (settings fixture: {} bytes)", text.len());
+        bench("settings::serialize (100 rules)", 20_000, || {
+            black_box(crate::core::settings::serialize_with(black_box(&st), &[]));
+        });
+        bench("settings::parse_full (100 rules)", 20_000, || {
+            black_box(crate::core::settings::parse_full(black_box(&text)));
+        });
+        bench("codec::hex (60-char path)", 200_000, || {
+            black_box(crate::core::codec::hex(black_box(
+                "c:\\program files\\vendor42\\app42.exe",
+            )));
+        });
+    }
+    {
+        let text = crate::core::usage::serialize(&u);
+        println!("  (usage fixture: {} bytes)", text.len());
+        bench("usage::serialize (30x40)", 5_000, || {
+            black_box(crate::core::usage::serialize(black_box(&u)));
+        });
+        bench("usage::recover parse (30x40)", 5_000, || {
+            black_box(crate::core::usage::recover(
+                crate::core::config::Read::Bytes(text.clone().into_bytes()),
+            ));
+        });
+        bench("usage::ranked_apps (30x40, no query)", 5_000, || {
+            black_box(u.ranked_apps(black_box("")));
+        });
+        bench("usage::ranked_apps (30x40, query)", 5_000, || {
+            black_box(u.ranked_apps(black_box("app7")));
+        });
+        bench("usage::month_total (30 days)", 200_000, || {
+            black_box(u.month_total(black_box(29)));
+        });
+        // Trim on a fresh over-cap copy each time would measure
+        // the clone; instead trim an already-trimmed history
+        // (the per-minute steady state) and, separately, one
+        // fat day rebuilt outside the timed loop is not
+        // possible here, so report the steady state.
+        let mut u2 = u.clone();
+        bench("usage::trim (steady state 30x40)", 20_000, || {
+            u2.trim(black_box(29));
+            black_box(&u2);
+        });
+    }
+
+    // Layout/geometry per paint.
+    bench("layout::frame+apps_cols+visible_range", 2_000_000, || {
+        let f = crate::core::layout::frame(black_box(1280), 800, 1.5, true);
+        let cols = crate::core::layout::apps_cols(f.body, 1.5, true);
+        let vr = crate::core::layout::visible_range(f.body.h, 28, 500, 500);
+        black_box((cols, vr));
+    });
+
+    // Update: release-list JSON at GitHub size (30 releases,
+    // notes + assets), version compare, journal parse.
+    {
+        let mut list = String::from("[");
+        for v in 0..30 {
+            if v > 0 {
+                list.push(',');
+            }
+            list.push_str(&format!(
+                "{{\"tag_name\":\"v0.{v}.0\",\"draft\":false,\"prerelease\":false,\
+                 \"html_url\":\"https://github.com/iK4w4/Airo/releases/tag/v0.{v}.0\",\
+                 \"body\":\"## What's different\\n\\n### Added\\n\\n{}\",\
+                 \"assets\":[{{\"name\":\"Airo.exe\",\"size\":1234567,\
+                 \"browser_download_url\":\"https://github.com/iK4w4/Airo/releases/download/v0.{v}.0/Airo.exe\",\
+                 \"digest\":\"sha256:{}\"}},\
+                 {{\"name\":\"Airo.7z\",\"size\":654321,\
+                 \"browser_download_url\":\"https://github.com/iK4w4/Airo/releases/download/v0.{v}.0/Airo.7z\",\
+                 \"digest\":\"sha256:{}\"}}]}}",
+                "- a change worth reading about in some detail\\n".repeat(20),
+                "a".repeat(64),
+                "b".repeat(64),
+            ));
+        }
+        list.push(']');
+        println!("  (release list fixture: {} bytes)", list.len());
+        bench(
+            "update::parse_release_list_json_kind (30 rel)",
+            2_000,
+            || {
+                let _ = black_box(crate::core::update::parse_release_list_json_kind(
+                    black_box(&list),
+                    "0.5.2",
+                    "",
+                    "",
+                    false,
+                ));
+            },
+        );
+        bench("update::version_cmp", 2_000_000, || {
+            black_box(crate::core::update::version_cmp(
+                black_box("0.5.2"),
+                black_box("0.6.0-beta.1"),
+            ));
+        });
+        let j = crate::core::update::Journal::new(
+            "c:\\tools\\Airo.exe".into(),
+            "0.5.2".into(),
+            "0.6.0".into(),
+        );
+        let jt = j.serialize();
+        bench("update::Journal::parse", 200_000, || {
+            black_box(crate::core::update::Journal::parse(black_box(&jt)));
+        });
+        let data = vec![7u8; 1_000_000];
+        bench("sha256_hex (1 MB download verify)", 200, || {
+            let mut h = crate::core::sha256::Sha256::new();
+            h.update(black_box(&data));
+            black_box(h.finalize_hex());
+        });
+    }
 }

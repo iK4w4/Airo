@@ -7,6 +7,7 @@ pub struct Guard {
     ring: [f32; 6],
     n: usize,
     last_cut_ms: u64,
+    last_sample_ms: Option<u64>,
 }
 
 /// One evaluation input.
@@ -30,6 +31,7 @@ impl Guard {
             ring: [0.0; 6],
             n: 0,
             last_cut_ms: 0,
+            last_sample_ms: None,
         }
     }
 
@@ -65,6 +67,21 @@ impl Guard {
             Some(e) => e,
             None => return self.mult,
         };
+        // Bloat evidence has a shelf life: probes gone
+        // quiet for over ten seconds (reflector outage,
+        // route loss) leave a ring describing a network
+        // that may no longer exist, and the first sample
+        // back used to cut on three stale bloated entries
+        // plus itself. The multiplier holds through the
+        // outage; the evidence does not.
+        if self
+            .last_sample_ms
+            .is_some_and(|at| s.now_ms.saturating_sub(at) > 10_000)
+        {
+            self.ring = [0.0; 6];
+            self.n = 0;
+        }
+        self.last_sample_ms = Some(s.now_ms);
         self.ring[self.n % 6] = extra;
         self.n += 1;
         let comp = Self::comp(s.budget_bps);
@@ -164,6 +181,35 @@ mod tests {
         off.focus_on = false;
         assert_eq!(g.eval(&off), 1.0);
         assert_eq!(g.multiplier(), 1.0);
+    }
+
+    #[test]
+    fn stale_bloat_evidence_does_not_cut_after_an_outage() {
+        // Three bloated samples, then probes go quiet for
+        // a minute. The first sample back is bloated too,
+        // but it stands alone: no cut until fresh evidence
+        // fills the ring again.
+        let mut g = Guard::new();
+        for i in 0..3 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        assert_eq!(g.multiplier(), 1.0);
+        g.eval(&s(62_000, 200.0, 0.9));
+        assert_eq!(g.multiplier(), 1.0);
+        // Fresh evidence still cuts on the usual terms:
+        // four filled, three bloated.
+        for i in 63..66 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        assert!(g.multiplier() < 1.0, "{}", g.multiplier());
+        // A short blip keeps the evidence: samples two
+        // seconds apart still combine.
+        let mut g = Guard::new();
+        for i in 0..3 {
+            g.eval(&s(i * 1000, 200.0, 0.9));
+        }
+        g.eval(&s(4_000, 200.0, 0.9));
+        assert!(g.multiplier() < 1.0, "{}", g.multiplier());
     }
 
     #[test]

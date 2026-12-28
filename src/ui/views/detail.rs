@@ -40,6 +40,10 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
         Rect::new(panel.x + sc(20), 0, panel.w - sc(80), sc(26)).center_in(header, sc(26));
     title_r.y = title_r.y.max(panel.y);
     p.text(title_r, name, p.fonts.title, theme::TEXT);
+    if p.text_width(name, p.fonts.title) > title_r.w {
+        ui.push(title_r, Act::Info("detail-title"));
+        ui.tip(name.to_string());
+    }
     let mut close =
         Rect::new(panel.right() - sc(20) - sc(28), 0, sc(28), sc(28)).center_in(header, sc(28));
     close.y = close.y.max(panel.y);
@@ -94,6 +98,21 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
                 (gr.h - sc(40)).max(0),
             ),
         );
+        if row.long_hist.len() < 2 {
+            // An empty card read as a broken graph; say so,
+            // dead-center in the plot area under the title.
+            p.text_center(
+                Rect::new(
+                    gr.x + sc(12),
+                    gr.y + sc(28),
+                    gr.w - sc(24),
+                    (gr.h - sc(40)).max(0),
+                ),
+                "No samples yet",
+                p.fonts.small,
+                theme::FAINT,
+            );
+        }
         y += gh + lay.graph_gap;
     }
 
@@ -114,9 +133,19 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
         let (tx, tw) = layout::bar_slot(tiles, 4, i as i32, sc(10), 0);
         let r = Rect::new(tx, y, tw, lay.tile_h);
         p.round(r, sc(8), theme::BG, Some(theme::BORDER));
-        // Hovering a tile explains it in plain words; the
-        // region takes no clicks and no Tab stop.
-        ui.push(r, Act::None);
+        // A tile explains itself in plain words, on hover
+        // and on Tab alike (see the Latency tiles).
+        ui.push(
+            r,
+            Act::Info(
+                [
+                    "detail-tile-0",
+                    "detail-tile-1",
+                    "detail-tile-2",
+                    "detail-tile-3",
+                ][i],
+            ),
+        );
         ui.tip(fmt::DETAIL_TILES[i].1);
         // Label and value centered as one block in the tile,
         // not at fixed offsets that sat low at every scale.
@@ -137,22 +166,22 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
     }
     y += lay.tile_h + lay.tile_gap;
 
-    // Rules row: Boost / Limit / Block, the same controls as the row.
+    // Rules row: Boost / Limit / Block, the same controls
+    // as the row, plus Schedule and the app's own rate.
+    // The row fits the panel it gets: at 200% in a clamped
+    // window the natural widths painted Schedule and Rate
+    // past the panel's right edge, unreachable by mouse
+    // and ringed only as a clipped slice by keyboard.
     let bh = lay.button_h;
     let rate = chrome::engine_ok(snap);
-    let mut bx = panel.x + sc(20);
+    let mut buttons: Vec<(String, Act, chrome::BtnStyle, String)> = Vec::new();
     if rate {
         for (mode, label) in [(Mode::Boost, "Boost"), (Mode::Limit, "Limit")] {
-            let bw = p.text_width(label, p.fonts.small) + sc(28);
-            let br = Rect::new(bx, y, bw, bh);
             let on = row.mode == mode && !row.blocked;
             let sched = (row.scheduled == Some(mode) && row.manual_mode != mode && !row.blocked)
                 || (mode == Mode::Boost && row.boost_held());
-            chrome::button(
-                p,
-                ui,
-                br,
-                label,
+            buttons.push((
+                label.to_string(),
                 Act::Mode(row.path.clone(), mode),
                 if sched {
                     chrome::BtnStyle::OnSched
@@ -161,65 +190,64 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
                 } else {
                     chrome::BtnStyle::Ghost
                 },
-            );
-            ui.tip(if mode == Mode::Boost && row.boost_held() {
-                row.boost_tip()
-            } else if sched {
-                "Driven by a schedule. Click sets a manual rule too."
-            } else if on {
-                "Click to remove this rule"
-            } else {
-                "Apply to this app"
-            });
-            bx += bw + sc(8);
+                if mode == Mode::Boost && row.boost_held() {
+                    row.boost_tip().to_string()
+                } else if sched {
+                    "Driven by a schedule. Click sets a manual rule too.".to_string()
+                } else if on {
+                    "Click to remove this rule".to_string()
+                } else {
+                    "Apply to this app".to_string()
+                },
+            ));
         }
     }
-    let bw = p.text_width("Block", p.fonts.small) + sc(28);
-    let br = Rect::new(bx, y, bw, bh);
-    chrome::button(
-        p,
-        ui,
-        br,
-        if row.blocked { "Blocked" } else { "Block" },
+    buttons.push((
+        if row.blocked { "Blocked" } else { "Block" }.to_string(),
         Act::Block(row.path.clone()),
         if row.blocked {
             chrome::BtnStyle::OnBad
         } else {
             chrome::BtnStyle::Ghost
         },
-    );
-    ui.tip(if row.blocked && !row.block_live {
-        "Block saved, not enforced yet — Airo keeps retrying. Click to allow."
-    } else if row.blocked {
-        "Blocked by the Windows firewall. Click to allow."
-    } else {
-        "Cut this app off the network"
-    });
-    bx += bw + sc(8);
-    let sw = p.text_width("Schedule\u{2026}", p.fonts.small) + sc(28);
-    chrome::button(
-        p,
-        ui,
-        Rect::new(bx, y, sw, bh),
-        "Schedule\u{2026}",
+        if row.blocked && !row.block_live {
+            "Block saved, not enforced yet \u{2014} Airo keeps retrying. Click to allow."
+                .to_string()
+        } else if row.blocked {
+            "Blocked by the Windows firewall. Click to allow.".to_string()
+        } else {
+            "Cut this app off the network".to_string()
+        },
+    ));
+    buttons.push((
+        "Schedule\u{2026}".to_string(),
         Act::ScheduleEdit(row.path.clone()),
         chrome::BtnStyle::Ghost,
-    );
-    ui.tip("Limit or Boost this app only during set hours");
-    bx += sw + sc(8);
+        "Limit or Boost this app only during set hours".to_string(),
+    ));
     if rate {
         let (v, u) = crate::core::fmt::rate(row.limit_kb as f64 * 1000.0);
-        let label = format!("Rate {v} {u}\u{2026}");
-        let rw = p.text_width(&label, p.fonts.small) + sc(28);
-        chrome::button(
-            p,
-            ui,
-            Rect::new(bx, y, rw, bh),
-            &label,
+        buttons.push((
+            format!("Rate {v} {u}\u{2026}"),
             Act::AppLimitEdit(row.path.clone()),
             chrome::BtnStyle::Ghost,
-        );
-        ui.tip("This app's own Limit rate. 0 goes back to the shared toolbar rate.");
+            "This app's own Limit rate. 0 goes back to the shared toolbar rate.".to_string(),
+        ));
+    }
+    let natural: Vec<i32> = buttons
+        .iter()
+        .map(|(label, ..)| p.text_width(label, p.fonts.small) + sc(28))
+        .collect();
+    let shrunk: Vec<i32> = buttons
+        .iter()
+        .map(|(label, ..)| p.text_width(label, p.fonts.small) + sc(12))
+        .collect();
+    let (widths, gap) = layout::fit_row_widths(&natural, &shrunk, (panel.w - sc(40)).max(0), sc(8));
+    let mut bx = panel.x + sc(20);
+    for ((label, act, style, tip), bw) in buttons.into_iter().zip(widths) {
+        chrome::button(p, ui, Rect::new(bx, y, bw, bh), &label, act, style);
+        ui.tip(tip);
+        bx += bw + gap;
     }
     y += bh + lay.button_gap;
 
@@ -233,12 +261,13 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
             } else {
                 "limiting"
             };
-            p.text(
-                Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
-                &format!("A schedule is {what} this app right now."),
-                p.fonts.small,
-                theme::ACCENT_SOFT,
-            );
+            let line = format!("A schedule is {what} this app right now.");
+            let line_r = Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20));
+            p.text(line_r, &line, p.fonts.small, theme::ACCENT_SOFT);
+            if p.text_width(&line, p.fonts.small) > line_r.w {
+                ui.push(line_r, Act::Info("detail-schedule-0"));
+                ui.tip(line);
+            }
             y += sc(24);
             lines_left -= 1;
         }
@@ -257,35 +286,38 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, row: &AppR
                 Some(m) => format!("{m}m left"),
                 None => "not active now".to_string(),
             };
-            p.text(
-                Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20)),
-                &format!(
-                    "Schedule: {} {} \u{b7} {}",
-                    sched.mode.word(),
-                    sched.window_label(),
-                    if sched.enabled {
-                        tail
-                    } else {
-                        "off".to_string()
-                    }
-                ),
-                p.fonts.small,
-                theme::MUTED,
+            let line = format!(
+                "Schedule: {} {} \u{b7} {}",
+                sched.mode.word(),
+                sched.window_label(),
+                if sched.enabled {
+                    tail
+                } else {
+                    "off".to_string()
+                }
             );
+            let line_r = Rect::new(panel.x + sc(20), y, panel.w - sc(40), sc(20));
+            p.text(line_r, &line, p.fonts.small, theme::MUTED);
+            if p.text_width(&line, p.fonts.small) > line_r.w {
+                ui.push(line_r, Act::Info("detail-schedule-1"));
+                ui.tip(line);
+            }
             y += sc(24);
         }
     }
 
-    // Path, at the bottom, when the layout kept it.
+    // Path, at the bottom, when the layout kept it. A long
+    // path ellipsizes: the whole of it is one hover — or
+    // one Tab — away.
     if lay.path_shown {
         let path_y = panel.bottom() - sc(30);
         if path_y >= y {
-            p.text(
-                Rect::new(panel.x + sc(20), path_y, panel.w - sc(40), sc(20)),
-                &row.path,
-                p.fonts.small,
-                theme::FAINT,
-            );
+            let path_r = Rect::new(panel.x + sc(20), path_y, panel.w - sc(40), sc(20));
+            p.text(path_r, &row.path, p.fonts.small, theme::FAINT);
+            if p.text_width(&row.path, p.fonts.small) > path_r.w {
+                ui.push(path_r, Act::Info("detail-path"));
+                ui.tip(row.path.clone());
+            }
         }
     }
 }

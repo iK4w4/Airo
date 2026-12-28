@@ -16,12 +16,15 @@
 //! treats a squatted event as "nothing running", so it
 //! relaunches elevated and the loud failure happens there.
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, HANDLE,
+};
 use windows_sys::Win32::Security::{
     GetKernelObjectSecurity, GetTokenInformation, TokenUser, LABEL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 use super::wide;
 use crate::core::config::{
@@ -45,18 +48,51 @@ pub struct Instance {
     shutting: HANDLE,
 }
 
-/// A copyable handle to the shutting-down event, for the
-/// watcher thread that marks shutdown the moment stop or
-/// window-gone flips (main is inside the message loop then).
+/// An owned duplicate of the shutting-down event handle,
+/// for the watcher thread that marks shutdown the moment
+/// stop or window-gone flips (main is inside the message
+/// loop then). Duplicated, never a bare copy of the
+/// Instance's handle value: the watcher can wake after the
+/// Instance was dropped on an install/rollback relaunch
+/// path, and SetEvent on the closed value could then land
+/// on an unrelated handle the process had since reused.
 pub struct ShutdownMarker {
-    handle: usize,
+    handle: HANDLE,
 }
+
+// The duplicated handle is owned by the marker alone and
+// SetEvent/CloseHandle on it are thread-safe, so the
+// watcher thread may own it.
+unsafe impl Send for ShutdownMarker {}
 
 impl ShutdownMarker {
     pub fn mark(&self) {
-        if self.handle != 0 {
-            unsafe { SetEvent(self.handle as HANDLE) };
+        if !self.handle.is_null() {
+            unsafe { SetEvent(self.handle) };
         }
+    }
+}
+
+impl Drop for ShutdownMarker {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+/// Signal the running copy to show itself, handing it this
+/// launch's foreground permission first: the running copy
+/// did not receive the user's input, so its
+/// SetForegroundWindow is refused by the foreground lock
+/// (taskbar flash only, window stays behind) unless the
+/// launch the user actually made passes the permission on.
+/// ASFW_ANY because the running copy's pid is not known
+/// here; the permission is spent by the next input event.
+fn signal_show(show: HANDLE) {
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+        SetEvent(show);
     }
 }
 
@@ -152,7 +188,7 @@ pub fn signal_existing() -> bool {
         }
         let trusted = object_trusted(e);
         if trusted {
-            SetEvent(e);
+            signal_show(e);
         }
         CloseHandle(e);
         trusted
@@ -234,7 +270,7 @@ fn acquire_inner(signal: bool) -> Result<Instance, AcquireError> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let trusted = object_trusted(e);
             if trusted && signal {
-                SetEvent(e);
+                signal_show(e);
             }
             CloseHandle(e);
             return Err(if trusted {
@@ -279,7 +315,7 @@ fn acquire_inner(signal: bool) -> Result<Instance, AcquireError> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let trusted = object_trusted(m);
             if trusted && signal {
-                SetEvent(e);
+                signal_show(e);
             }
             CloseHandle(e);
             CloseHandle(m);
@@ -391,13 +427,30 @@ impl Instance {
     }
 
     pub fn shutdown_marker(&self) -> ShutdownMarker {
-        ShutdownMarker {
-            handle: self.shutting as usize,
+        let mut handle: HANDLE = std::ptr::null_mut();
+        if !self.shutting.is_null() {
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.shutting,
+                    GetCurrentProcess(),
+                    &mut handle,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                handle = std::ptr::null_mut();
+            }
         }
+        ShutdownMarker { handle }
     }
 
     pub fn mark_shutting_down(&self) {
-        self.shutdown_marker().mark();
+        if !self.shutting.is_null() {
+            unsafe { SetEvent(self.shutting) };
+        }
     }
 }
 

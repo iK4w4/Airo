@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -20,6 +20,12 @@ const ID_TRAY: usize = 3;
 const ID_REMOVE: usize = 4;
 
 static ICON_ADDED: AtomicBool = AtomicBool::new(false);
+/// Whether the shell accepted NOTIFYICON_VERSION_4 for the
+/// current icon. Without it the shell sends the old events
+/// (WM_RBUTTONUP for the menu, no WM_CONTEXTMENU /
+/// NIN_KEYSELECT), and answering only the version-4 events
+/// left a visible icon whose menu could never open.
+static VERSION4: AtomicBool = AtomicBool::new(false);
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -137,7 +143,10 @@ fn try_add(hwnd: HWND) -> bool {
         let ok = tray_add_ok(add_rc, modify_rc);
         if ok {
             nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            VERSION4.store(
+                Shell_NotifyIconW(NIM_SETVERSION, &nid) != 0,
+                Ordering::Relaxed,
+            );
         }
         ok
     };
@@ -255,21 +264,41 @@ pub fn remove(hwnd: HWND) {
     // behind a quit.
     RETRY_HWND.store(0, Ordering::Relaxed);
     RETRY_GEN.fetch_add(1, Ordering::Relaxed);
+    VERSION4.store(false, Ordering::Relaxed);
     if ICON_ADDED.swap(false, Ordering::Relaxed) {
         let nid = icon_data(hwnd);
         unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
 }
 
-/// Handle WM_TRAY; returns true when the window should show.
-pub fn on_message(lparam: LPARAM) -> TrayEvent {
+/// Whether a tray event opens the menu: WM_CONTEXTMENU in
+/// version 4, WM_RBUTTONUP in the old behaviour. Version 4
+/// sends both for one right click; answering both opened
+/// the menu twice in a row, so the old event counts only
+/// when version 4 was refused.
+fn is_menu_event(event: u32, version4: bool) -> bool {
+    event == WM_CONTEXTMENU || (!version4 && event == WM_RBUTTONUP)
+}
+
+/// Handle WM_TRAY. Version 4 carries the icon's anchor
+/// point in wParam; it rides along with a menu request so
+/// a keyboard-opened menu can appear at the icon instead
+/// of wherever the mouse happens to be parked.
+pub fn on_message(wparam: WPARAM, lparam: LPARAM) -> TrayEvent {
     let event = (lparam as u32) & 0xffff;
     match event {
-        // Version 4 sends both WM_RBUTTONUP and WM_CONTEXTMENU
-        // for one right click; answering both opened the menu
-        // twice in a row.
         WM_LBUTTONUP | NIN_KEYSELECT => TrayEvent::Toggle,
-        WM_CONTEXTMENU => TrayEvent::Menu,
+        _ if is_menu_event(event, VERSION4.load(Ordering::Relaxed)) => {
+            let anchor = if VERSION4.load(Ordering::Relaxed) {
+                Some((
+                    (wparam as i32) as i16 as i32,
+                    ((wparam >> 16) as i32) as i16 as i32,
+                ))
+            } else {
+                None
+            };
+            TrayEvent::Menu(anchor)
+        }
         _ => TrayEvent::None,
     }
 }
@@ -277,11 +306,21 @@ pub fn on_message(lparam: LPARAM) -> TrayEvent {
 pub enum TrayEvent {
     None,
     Toggle,
-    Menu,
+    Menu(Option<(i32, i32)>),
 }
 
-/// Show the tray menu at the cursor; returns the chosen command.
-pub fn menu(hwnd: HWND, tray_on: bool) -> Option<u32> {
+/// Where the menu opens: at the cursor for a mouse click
+/// (the cursor is on the icon, beside its anchor), at the
+/// icon anchor for a keyboard request (cursor anywhere).
+fn menu_point(cursor: (i32, i32), anchor: Option<(i32, i32)>) -> (i32, i32) {
+    match anchor {
+        Some((ax, ay)) if (cursor.0 - ax).abs() > 64 || (cursor.1 - ay).abs() > 64 => (ax, ay),
+        _ => cursor,
+    }
+}
+
+/// Show the tray menu; returns the chosen command.
+pub fn menu(hwnd: HWND, tray_on: bool, anchor: Option<(i32, i32)>) -> Option<u32> {
     unsafe {
         let m = CreatePopupMenu();
         if m.is_null() {
@@ -299,12 +338,13 @@ pub fn menu(hwnd: HWND, tray_on: bool) -> Option<u32> {
         AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit").as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
+        let (x, y) = menu_point((pt.x, pt.y), anchor);
         SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
             m,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
+            x,
+            y,
             0,
             hwnd,
             std::ptr::null(),
@@ -335,6 +375,29 @@ mod tests {
         // Both refused: no icon, whatever the caller hoped.
         assert!(!tray_add_ok(0, Some(0)));
         assert!(!tray_add_ok(0, None));
+    }
+
+    #[test]
+    fn menu_event_matches_the_shell_version() {
+        // Version 4 sends both events for one right click:
+        // only WM_CONTEXTMENU opens the menu.
+        assert!(is_menu_event(WM_CONTEXTMENU, true));
+        assert!(!is_menu_event(WM_RBUTTONUP, true));
+        // Version 4 refused: the old event is the only one
+        // the shell sends, and it must open the menu.
+        assert!(is_menu_event(WM_RBUTTONUP, false));
+        assert!(is_menu_event(WM_CONTEXTMENU, false));
+        assert!(!is_menu_event(WM_LBUTTONUP, false));
+    }
+
+    #[test]
+    fn menu_opens_at_the_icon_for_keyboard_requests() {
+        // Mouse click: cursor on the icon, menu at cursor.
+        assert_eq!(menu_point((1910, 1050), Some((1900, 1040))), (1910, 1050));
+        // Keyboard: cursor parked far away, menu at icon.
+        assert_eq!(menu_point((400, 300), Some((1900, 1040))), (1900, 1040));
+        // No anchor (old shell behaviour): cursor.
+        assert_eq!(menu_point((400, 300), None), (400, 300));
     }
 
     #[test]

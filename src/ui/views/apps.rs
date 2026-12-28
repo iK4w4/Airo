@@ -11,7 +11,7 @@ use crate::model::{AppRow, Snapshot};
 
 use super::super::chrome::{self, button, heading, BtnStyle};
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{Act, ListStop, UiState};
 use super::super::theme;
 
 pub fn draw(
@@ -159,6 +159,35 @@ pub fn draw(
 
     let scroll = ui.scroll[0].clamp(0, layout::max_scroll(list.h, rh, rows.len()));
     ui.scroll[0] = scroll;
+    // Every row's controls are recorded Tab stops, painted
+    // or not, in reading order with their column, so Tab
+    // follows focus below the fold and Up / Down land on
+    // the same control one row over (see ListStop). The
+    // System pseudo app has no controls and records none.
+    for (i, a) in rows.iter().enumerate() {
+        if !a.is_file() {
+            continue;
+        }
+        let mut stops = vec![(0u8, Act::AppDetail(a.path.clone()))];
+        if rate {
+            stops.push((1, Act::Mode(a.path.clone(), Mode::Boost)));
+            stops.push((2, Act::Mode(a.path.clone(), Mode::Limit)));
+        }
+        stops.push((3, Act::Block(a.path.clone())));
+        stops.push((4, Act::AppMenu(a.path.clone())));
+        for (col, act) in stops {
+            ui.list_stops.push(ListStop {
+                act,
+                col,
+                top: i as i32 * rh,
+                h: rh,
+                view_h: list.h,
+                max_scroll: layout::max_scroll(list.h, rh, rows.len()),
+                slot: 0,
+            });
+        }
+    }
+    ui.list_clip = Some(list);
     let (first, count) = layout::visible_range(list.h, rh, scroll, rows.len());
     let saved = p.save();
     p.clip(list);
@@ -290,12 +319,35 @@ fn row(
         );
     }
     if a.is_file() {
-        ui.push_ctx(
+        // The ring hugs the measured name-and-state block,
+        // centered in the row, not the whole name column
+        // over empty room. An ellipsized name rides whole
+        // in the tip, on hover and on Tab alike.
+        let nw = p
+            .text_width(&display, p.fonts.text)
+            .max(if state.is_empty() {
+                0
+            } else {
+                p.text_width(&state, p.fonts.small)
+            })
+            .min(cols.name.w);
+        let block_h = if state.is_empty() { sc(20) } else { sc(36) };
+        let ring = Rect::new(cols.name.x, 0, nw, block_h).center_in(rr, block_h);
+        ui.push_ring(
             Rect::new(cols.name.x, rr.y, cols.name.w, rr.h),
             Act::AppDetail(a.path.clone()),
-            Act::AppMenu(a.path.clone()),
+            ring,
         );
-        ui.tip("Details: six-minute graph, schedule and actions. Right-click for more.");
+        if let Some(r) = ui.regions.last_mut() {
+            r.ctx = Some(Act::AppMenu(a.path.clone()));
+        }
+        if p.text_width(&display, p.fonts.text) > cols.name.w {
+            ui.tip(format!(
+                "{display} \u{2014} details: six-minute graph, schedule and actions. Right-click for more."
+            ));
+        } else {
+            ui.tip("Details: six-minute graph, schedule and actions. Right-click for more.");
+        }
     }
 
     // Rates: value right-aligned, unit in a fixed slot.

@@ -2,7 +2,7 @@
 //! week. Start and end are typed as HH:MM, days are toggled with
 //! one click each, and the rule is either Limit or Boost.
 
-use crate::core::layout::Rect;
+use crate::core::layout::{self, Rect};
 use crate::core::settings::{Mode, Schedule};
 
 use super::super::chrome;
@@ -61,14 +61,34 @@ pub fn draw(
         p.fonts.small,
         theme::MUTED,
     );
-    let mut bx = panel.x + sc(110);
-    for (mode, label) in [(Mode::Limit, "Limit"), (Mode::Boost, "Boost")] {
-        let bw = p.text_width(label, p.fonts.small) + sc(28);
+    // The content column fits the panel it gets: at 200%
+    // in a clamped window the natural row painted the
+    // Enabled switch past the panel edge (or hid it), the
+    // end-time field past the inner edge, and Sunday off
+    // the panel entirely. Widths shrink, labels ellipsize,
+    // every control stays reachable.
+    let content_x = panel.x + sc(110);
+    let content_w = (panel.right() - sc(20) - content_x).max(0);
+    let ew = p.text_width("Enabled", p.fonts.text) + sc(8) + sc(36);
+    let mode_labels = [(Mode::Limit, "Limit"), (Mode::Boost, "Boost")];
+    let natural: Vec<i32> = mode_labels
+        .iter()
+        .map(|(_, label)| p.text_width(label, p.fonts.small) + sc(28))
+        .chain([ew])
+        .collect();
+    let shrunk: Vec<i32> = mode_labels
+        .iter()
+        .map(|(_, label)| p.text_width(label, p.fonts.small) + sc(12))
+        .chain([ew])
+        .collect();
+    let (widths, gap) = layout::fit_row_widths(&natural, &shrunk, content_w, sc(8));
+    let mut bx = content_x;
+    for ((mode, label), bw) in mode_labels.into_iter().zip(&widths) {
         let on = draft.mode == mode;
         chrome::button(
             p,
             ui,
-            Rect::new(bx, cy, bw, lay.row_h),
+            Rect::new(bx, cy, *bw, lay.row_h),
             label,
             Act::SchedMode(mode),
             if on {
@@ -78,18 +98,19 @@ pub fn draw(
             },
         );
         ui.tip("Choose this rule");
-        bx += bw + sc(8);
+        bx += bw + gap;
     }
-    // Enabled switch, right-aligned on the Rule row and
-    // dead-center in it: a disabled schedule used to be
-    // impossible to re-enable here — Save kept it off and
-    // nothing on the panel said so. The label is part of
-    // the switch rect; the ring hugs the switch itself.
-    let ew = p.text_width("Enabled", p.fonts.text) + sc(8) + sc(36);
-    // A clamped-narrow panel squeezes the label before it
-    // hides the switch: the toggle must stay reachable.
-    let ex = (panel.right() - sc(20) - ew).max(bx + sc(8));
-    let er = Rect::new(ex, cy, (panel.right() - sc(20) - ex).max(0), lay.row_h);
+    // Enabled switch, dead-center in the Rule row: a
+    // disabled schedule used to be impossible to re-enable
+    // here: Save kept it off and nothing on the panel said
+    // so. The label is part of the switch rect; the ring
+    // hugs the switch itself. Right-aligned when the
+    // natural row fits, fitted in sequence when it does not.
+    let er = if widths == natural {
+        Rect::new(panel.right() - sc(20) - ew, cy, ew, lay.row_h)
+    } else {
+        Rect::new(bx, cy, widths[2], lay.row_h)
+    };
     if er.w >= sc(36) {
         chrome::switch_labeled(p, ui, er, "Enabled", draft.enabled, Act::SchedEnabled);
         ui.tip(if draft.enabled {
@@ -107,18 +128,29 @@ pub fn draw(
         p.fonts.small,
         theme::MUTED,
     );
-    let fr = Rect::new(panel.x + sc(110), cy, sc(96), lay.row_h);
+    let (widths, _) = layout::fit_row_widths(
+        &[sc(96), sc(56), sc(96)],
+        &[sc(72), sc(40), sc(72)],
+        content_w,
+        0,
+    );
+    let fr = Rect::new(content_x, cy, widths[0], lay.row_h);
     p.round(fr, sc(7), theme::BG, Some(theme::BORDER));
     p.text_center(fr, &min_label(draft.start_min), p.fonts.num, theme::TEXT);
     ui.push(fr, Act::SchedTime(true));
     ui.tip("Type the start time (HH:MM)");
     p.text(
-        Rect::new(fr.right() + sc(16), cy, sc(40), lay.row_h),
+        Rect::new(
+            fr.right() + sc(16),
+            cy,
+            (widths[1] - sc(16)).max(0),
+            lay.row_h,
+        ),
         "To",
         p.fonts.small,
         theme::MUTED,
     );
-    let tr = Rect::new(fr.right() + sc(56), cy, sc(96), lay.row_h);
+    let tr = Rect::new(fr.right() + widths[1], cy, widths[2], lay.row_h);
     p.round(tr, sc(7), theme::BG, Some(theme::BORDER));
     p.text_center(tr, &min_label(draft.end_min), p.fonts.num, theme::TEXT);
     ui.push(tr, Act::SchedTime(false));
@@ -132,10 +164,11 @@ pub fn draw(
         p.fonts.small,
         theme::MUTED,
     );
-    let mut dx = panel.x + sc(110);
+    let (widths, gap) = layout::fit_row_widths(&[sc(34); 7], &[sc(26); 7], content_w, sc(4));
+    let mut dx = content_x;
     for (i, label) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
         let on = draft.days & (1 << i) != 0;
-        let dr = Rect::new(dx, cy, sc(34), lay.row_h);
+        let dr = Rect::new(dx, cy, widths[i], lay.row_h);
         chrome::button(
             p,
             ui,
@@ -159,7 +192,7 @@ pub fn draw(
                 "Sunday",
             ][i],
         );
-        dx += sc(38);
+        dx += widths[i] + gap;
     }
     cy = panel.y + lay.summary_y.unwrap_or(lay.button_y);
 
@@ -177,47 +210,86 @@ pub fn draw(
         draft.days_label().to_lowercase()
     );
     let invalid = draft.days == 0 || draft.start_min == draft.end_min;
-    if lay.summary_y.is_none() {
-        // Clamped too short for the summary line: the
-        // controls keep the room, nothing overlaps.
-    } else if draft.days == 0 {
-        p.text(
-            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
-            "No days picked: this schedule would never run.",
-            p.fonts.small,
-            theme::WARN,
-        );
-    } else if draft.start_min == draft.end_min {
-        p.text(
-            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
-            "Start and end are the same: pick a real window.",
-            p.fonts.small,
-            theme::WARN,
-        );
-    } else if !draft.enabled {
-        p.text(
-            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
-            "This schedule is off: it never runs until Enabled is on.",
-            p.fonts.small,
-            theme::WARN,
-        );
-    } else {
-        p.text(
-            Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20)),
-            &summary,
-            p.fonts.small,
-            theme::ACCENT_SOFT,
-        );
+    if lay.summary_y.is_some() {
+        let (line, color) = if draft.days == 0 {
+            (
+                "No days picked: this schedule would never run.".to_string(),
+                theme::WARN,
+            )
+        } else if draft.start_min == draft.end_min {
+            (
+                "Start and end are the same: pick a real window.".to_string(),
+                theme::WARN,
+            )
+        } else if !draft.enabled {
+            (
+                "This schedule is off: it never runs until Enabled is on.".to_string(),
+                theme::WARN,
+            )
+        } else {
+            (summary, theme::ACCENT_SOFT)
+        };
+        let line_r = Rect::new(panel.x + sc(20), cy, panel.w - sc(40), sc(20));
+        p.text(line_r, &line, p.fonts.small, color);
+        // An ellipsized summary (a long app name) keeps its
+        // full text one hover — or one Tab — away.
+        if p.text_width(&line, p.fonts.small) > line_r.w {
+            ui.push(line_r, Act::Info("sched-summary"));
+            ui.tip(line);
+        }
     }
+    // Clamped too short for the summary line: the controls
+    // keep the room, nothing overlaps.
 
-    // Buttons.
+    // Buttons: Remove at the left, Cancel and Save at the
+    // right when they fit; fitted in sequence when a
+    // clamped panel cannot hold all three naturally.
     let by = panel.y + lay.button_y;
-    let bw = p.text_width("Save schedule", p.fonts.small) + sc(28);
-    let sr = Rect::new(panel.right() - sc(20) - bw, by, bw, lay.button_h);
+    let save_w = p.text_width("Save schedule", p.fonts.small) + sc(28);
+    let cancel_w = p.text_width("Cancel", p.fonts.small) + sc(28);
+    let remove_w = p.text_width("Remove", p.fonts.small) + sc(28);
+    let inner_w = (panel.w - sc(40)).max(0);
+    let natural: Vec<i32> = if has_existing {
+        vec![remove_w, cancel_w, save_w]
+    } else {
+        vec![cancel_w, save_w]
+    };
+    let shrunk: Vec<i32> = natural.iter().map(|&w| w - sc(16)).collect();
+    let (widths, gap) = layout::fit_row_widths(&natural, &shrunk, inner_w, sc(8));
+    let mut bx = panel.x + sc(20);
+    let mut wi = 0;
+    if has_existing {
+        chrome::button(
+            p,
+            ui,
+            Rect::new(bx, by, widths[wi], lay.button_h),
+            "Remove",
+            Act::ScheduleClear(path.to_string()),
+            chrome::BtnStyle::Ghost,
+        );
+        ui.tip("Delete this schedule; the app keeps its manual rule");
+        bx += widths[wi] + gap;
+        wi += 1;
+    }
+    if widths == natural {
+        // Right-aligned pair, exact old geometry.
+        bx = panel.right() - sc(20) - cancel_w - sc(8) - save_w;
+    }
     chrome::button(
         p,
         ui,
-        sr,
+        Rect::new(bx, by, widths[wi], lay.button_h),
+        "Cancel",
+        Act::SchedCancel,
+        chrome::BtnStyle::Ghost,
+    );
+    ui.tip("Close without saving");
+    bx += widths[wi] + gap;
+    wi += 1;
+    chrome::button(
+        p,
+        ui,
+        Rect::new(bx, by, widths[wi], lay.button_h),
         "Save schedule",
         Act::SchedSave,
         if invalid {
@@ -231,28 +303,6 @@ pub fn draw(
     } else {
         "Save this schedule"
     });
-    let cw = p.text_width("Cancel", p.fonts.small) + sc(28);
-    chrome::button(
-        p,
-        ui,
-        Rect::new(sr.x - sc(8) - cw, by, cw, lay.button_h),
-        "Cancel",
-        Act::SchedCancel,
-        chrome::BtnStyle::Ghost,
-    );
-    ui.tip("Close without saving");
-    if has_existing {
-        let rw = p.text_width("Remove", p.fonts.small) + sc(28);
-        chrome::button(
-            p,
-            ui,
-            Rect::new(panel.x + sc(20), by, rw, lay.button_h),
-            "Remove",
-            Act::ScheduleClear(path.to_string()),
-            chrome::BtnStyle::Ghost,
-        );
-        ui.tip("Delete this schedule; the app keeps its manual rule");
-    }
 }
 
 /// Vertical layout of the schedule editor at a given panel

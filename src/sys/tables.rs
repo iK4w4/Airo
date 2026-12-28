@@ -523,7 +523,19 @@ pub fn reset_tcp_of(path: &str) -> i64 {
         if rc != ERROR_SUCCESS {
             return -1;
         }
-        let n = (*(buf.as_ptr() as *const u32) as usize).min(65_536);
+        // Rows must fit the buffer that was actually
+        // filled, the same bound every other table read
+        // here applies: a fixed 65,536 cap silently
+        // skipped every connection past it (a blocked app
+        // kept those live while the reset reported
+        // success), and trusted a count the buffer might
+        // not hold. A count that does not fit proves
+        // nothing, so the reset fails whole.
+        let n = *(buf.as_ptr() as *const u32) as usize;
+        let fit = buf.len().saturating_sub(4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        if n > fit {
+            return -1;
+        }
         let rows = buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID;
         let mut paths: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         for i in 0..n {

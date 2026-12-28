@@ -28,7 +28,8 @@ use windows_sys::Win32::Foundation::GetLastError;
 use crate::core::attrib::{self, FragCache, PortOwner};
 use crate::core::pkt;
 use crate::core::policy::{
-    flush_step, held_step, reader_step, restart_wait, HeldStep, ReaderStep, RestartBackoff,
+    due_step, flush_step, held_step, reader_step, restart_wait, DueStep, HeldStep, ReaderStep,
+    RestartBackoff,
 };
 use crate::core::shape::{queue_fits, rescaled_due, wire_len, Lanes, Pacer};
 use crate::model::{EngineState, Policy};
@@ -486,7 +487,6 @@ impl AppShape {
     }
 }
 
-const MAX_WAIT_NS: u64 = 2_000_000_000;
 /// All held packets together, across apps.
 const GLOBAL_Q_MAX: usize = 32 * 1024 * 1024;
 /// Largest packet the driver can hand over (MTU max).
@@ -1716,31 +1716,33 @@ fn shaper(
             for s in shapes.values_mut() {
                 for (dir, q) in [&mut s.q_up, &mut s.q_down].into_iter().enumerate() {
                     let mut removed = 0usize;
+                    // Stale wins over due (see
+                    // core::policy::due_step): after a
+                    // scheduler stall the whole queue is
+                    // both, and sending it late is the
+                    // one outcome the stale bound exists
+                    // to prevent.
                     while let Some(front) = q.front() {
-                        if front.due <= now {
-                            let held = q.pop_front().unwrap();
-                            removed += held.data.len();
-                            global_q -= held.data.len();
-                            beat += 1;
-                            if beat.is_multiple_of(256) {
-                                heartbeat.store(now_ns(), Ordering::Relaxed);
+                        match due_step(front.due, front.queued, now) {
+                            DueStep::Send => {
+                                let held = q.pop_front().unwrap();
+                                removed += held.data.len();
+                                global_q -= held.data.len();
+                                beat += 1;
+                                if beat.is_multiple_of(256) {
+                                    heartbeat.store(now_ns(), Ordering::Relaxed);
+                                }
+                                h.send(a, handle, &held.data, &held.addr);
                             }
-                            h.send(a, handle, &held.data, &held.addr);
-                        } else {
-                            next_due = next_due.min(front.due);
-                            break;
-                        }
-                    }
-                    // Over-age packets are dropped, not sent late:
-                    // a TCP segment two seconds stale costs its
-                    // connection more than a clean retransmit.
-                    while let Some(front) = q.front() {
-                        if now.saturating_sub(front.queued) > MAX_WAIT_NS {
-                            let held = q.pop_front().unwrap();
-                            removed += held.data.len();
-                            global_q -= held.data.len();
-                        } else {
-                            break;
+                            DueStep::DropStale => {
+                                let held = q.pop_front().unwrap();
+                                removed += held.data.len();
+                                global_q -= held.data.len();
+                            }
+                            DueStep::Wait => {
+                                next_due = next_due.min(front.due);
+                                break;
+                            }
                         }
                     }
                     if dir == 0 {
@@ -2119,9 +2121,20 @@ fn handle_pkt(
     // the cap holds: before, they bypassed it entirely and an app
     // made of small packets (a game, a call) ignored a low limit.
     let remote_port = if outbound { info.dport } else { info.sport };
-    let small = data.len() <= 128 || remote_port == 53;
+    // DNS rides the lane at any ordinary answer size, but
+    // not at jumbo size: one 64 KB packet to port 53 took
+    // the lane's full-bucket oversize allowance and left
+    // the bucket tens of seconds in debt at a small cap
+    // (every later game/DNS packet queued behind bulk),
+    // while the pacer's capped clock forgave most of its
+    // cost. Past 4 KB it queues paced like other data.
+    let small = data.len() <= 128 || (remote_port == 53 && data.len() <= 4096);
     if small && s.lanes.try_take(outbound, now, wire) {
-        let _ = pacer.delay(now, wire);
+        // Charged as an immediate send, not through delay():
+        // past a full bulk debt delay()'s cap forgave the
+        // whole lane burst and the cap leaked by the lane
+        // rate (see Pacer::charge_immediate).
+        pacer.charge_immediate(now, wire);
         health.send(a, handle, data, addr);
         return false;
     }
@@ -2130,24 +2143,23 @@ fn handle_pkt(
         health.send(a, handle, data, addr);
         return false;
     }
-    // A full debt admits no more data queue: past the cap
-    // every held packet would share one due instant and
-    // flush as a burst of seconds of budget. Refuse the
-    // newcomer uncharged (its retransmit paces normally)
-    // rather than head-dropping the oldest for it. One
-    // packet may still queue on an empty queue, so debt the
-    // priority lane ran up alone never drops data outright.
-    // Control packets are the exception: they queue at
-    // their due time like everything else instead of being
-    // refused — and instead of the old debt-full bypass,
-    // which sent them at once charged against a debt that
-    // was already capped, so a sustained SYN/ACK flood from
-    // a capped app left unthrottled for as long as it kept
-    // the debt full. Queued, the flood is bounded by the
-    // queue room below (head drop keeps the newest) and
-    // released at its due times; only a queue with no room
-    // at all still sends control at once, fail-open.
-    if !pacer.admits(now) && !q.is_empty() && !never_drop {
+    // A full debt admits no more queue, control and
+    // fragments included: past the cap every held packet
+    // would share one due instant and flush as a burst of
+    // seconds of budget. Refuse the newcomer uncharged
+    // (its retransmit paces normally) rather than
+    // head-dropping the oldest for it. One packet may
+    // still queue on an empty queue, so debt the priority
+    // lane ran up alone never drops a packet outright.
+    // Control packets used to be exempt and queue to the
+    // room bound instead — but the room floor is 64 KB at
+    // any cap, so at a 1 KB/s cap a SYN flood queued
+    // 65 KB all due inside the 1.5 s debt cap and flushed
+    // as a minute of budget, repeatably; seeded later
+    // fragments (has_ports stays false) did the same with
+    // real data. The queue room bounds memory, not rate;
+    // admits is the rate bound, and it binds everyone.
+    if !pacer.admits(now) && !q.is_empty() {
         return false;
     }
     // Make room by dropping the oldest held packets of this
@@ -2164,13 +2176,27 @@ fn handle_pkt(
         }
     }
     if !queue_fits(*q_bytes, data.len(), s.cap) || *global_q + data.len() > GLOBAL_Q_MAX {
-        if never_drop {
+        if never_drop && pacer.admits_immediate(now, wire) {
             // No room to delay it in: send it charged
             // instead of dropping a handshake or teardown.
-            let _ = pacer.delay(now, wire);
+            // Immediate charge, like the lane: delay()'s
+            // debt cap would forgive it past a full debt.
+            // Only while the whole cost fits the clock's
+            // headroom, though: with the global queue full
+            // and this queue empty, an ungated send left
+            // every control packet at once against a capped
+            // clock — an unthrottled flood for as long as
+            // other apps held the global room — and gating
+            // on the wait alone still let a large fragment
+            // repeat at a multiple of the cap, because the
+            // capped clock absorbed only the excess past
+            // the tolerance (see Pacer::admits_immediate).
+            // Past the headroom it drops like data; the
+            // retransmit paces normally.
+            pacer.charge_immediate(now, wire);
             health.send(a, handle, data, addr);
         }
-        return false; // still no room: drop data, uncharged
+        return false; // still no room: drop, uncharged
     }
     // Charge only on admit: a dropped packet must not push
     // the pacer clock for the packets behind it.
@@ -2557,10 +2583,18 @@ fn flow_loop(a: Api, handle: isize, shared: Arc<EngineShared>, stop: Arc<AtomicB
                 }
             }
             // The pid cache only grows; start it afresh now and
-            // then so exited processes do not accumulate.
+            // then so exited processes do not accumulate. The
+            // interned path table grows the same way and was
+            // only cleared by an over-cap eviction: short
+            // flows that delete normally never evict, so every
+            // distinct exe path of the session accumulated
+            // for the session's whole life. Live claims hold
+            // their own Arc clones, so clearing is safe; a
+            // path seen again simply re-interns.
             seen += 1;
             if seen.is_multiple_of(20_000) {
                 cache = super::proc::ProcCache::default();
+                interned.clear();
             }
         } else if event == 2 {
             // Only this endpoint's claim ends. A flow that
@@ -2922,11 +2956,12 @@ mod tests {
         }
         // A sustained flood at the same cap: the priority
         // lane holds 250 B (two 100 B wire charges), one
-        // more SYN leaves on burst credit, and every later
-        // SYN queues at its due time — including past a full
-        // pacer debt, where the old bypass sent each one at
-        // once. The queue room (64 KB floor, 100 B packets)
-        // holds exactly 655; head drop keeps the newest.
+        // more SYN leaves on burst credit, and later SYNs
+        // queue only while the pacer debt admits them —
+        // about fifteen 100 ms dues inside the 1.5 s cap.
+        // Control used to queue to the 64 KB room floor
+        // instead: 655 SYNs all due inside the cap,
+        // flushing as a minute of budget at 1 KB/s.
         let (shared, ports, rules, mut shapes, mut health, mut global_q) = setup();
         let flows = HashMap::new();
         let (pkt, addr) = syn();
@@ -2948,15 +2983,19 @@ mod tests {
         }
         assert_eq!(health.sent, 3, "flood must not leave unthrottled");
         let shape = shapes.values().next().unwrap();
-        assert_eq!(shape.q_up.len(), 655);
-        assert_eq!(shape.q_up_bytes, 655 * 100);
-        assert_eq!(global_q, 655 * 100);
-        // Queued at due times inside the debt cap, and the
-        // debt-full tail really waited the full debt instead
-        // of leaving at once.
+        // The admits bound, not the room bound: a handful
+        // of packets (exact count rides on real elapsed
+        // time during the loop), nowhere near the 655 the
+        // room floor used to hold.
+        assert!((5..=30).contains(&shape.q_up.len()), "{}", shape.q_up.len());
+        assert_eq!(shape.q_up_bytes, shape.q_up.len() * 100);
+        assert_eq!(global_q, shape.q_up_bytes);
+        let queued_len = shape.q_up.len();
+        // Queued at due times inside the debt cap, spaced
+        // by the packet cost, never one shared instant.
         let waits: Vec<u64> = shape.q_up.iter().map(|h| h.due - h.queued).collect();
         assert!(waits.iter().all(|&w| w <= 1_500_000_000));
-        assert!(waits.iter().max().unwrap() > &1_400_000_000);
+        assert!(waits.windows(2).all(|w| w[1] > w[0]));
         // Data at a full debt never leaves at once either:
         // refused uncharged, or queued behind the control
         // packets if the debt has decayed a hair under the
@@ -2978,19 +3017,44 @@ mod tests {
             &shared,
         );
         assert_eq!(health.sent, 3);
-        assert!(matches!(
-            shapes.values().next().unwrap().q_up.len(),
-            641 | 655
-        ));
+        let len_after_data = shapes.values().next().unwrap().q_up.len();
+        assert!(len_after_data == queued_len || len_after_data == queued_len + 1);
         // No room at all (global queue full, this queue
-        // empty, lane spent, debt owed): control still sends
-        // at once, fail-open — never dropped.
+        // empty, lane spent) with the debt still full:
+        // control drops like data. Ungated, this send left
+        // every SYN at once against a capped clock for as
+        // long as other apps held the global room.
         {
             let shape = shapes.values_mut().next().unwrap();
             shape.q_up.clear();
             shape.q_up_bytes = 0;
         }
         global_q = GLOBAL_Q_MAX;
+        let (pkt, addr) = syn();
+        handle_pkt(
+            fake_api(),
+            7,
+            &pkt,
+            &addr,
+            &rules,
+            &mut shapes,
+            &mut HashMap::new(),
+            &ports,
+            &flows,
+            &mut health,
+            &mut global_q,
+            &shared,
+        );
+        assert_eq!(health.sent, 3, "full debt + no room must not send");
+        // The same no-room control with a debt that admits
+        // (750 ms owed) still sends at once, charged: a
+        // lone handshake is never dropped for other apps'
+        // queue room.
+        {
+            let shape = shapes.values_mut().next().unwrap();
+            shape.up = Pacer::new(1_000);
+            shape.up.delay(now_ns(), 1_000);
+        }
         let (pkt, addr) = syn();
         handle_pkt(
             fake_api(),

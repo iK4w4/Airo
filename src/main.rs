@@ -35,8 +35,21 @@ fn install_crash_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
         let thread = std::thread::current();
+        // Stamped like an airo.log line: an undated diary
+        // entry cannot be told from last month's crash, or
+        // matched against the log around it. An unreadable
+        // clock says so instead of printing 1970 as truth.
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stamp = if unix == 0 {
+            "unknown time".to_string()
+        } else {
+            format!("{}Z", crate::core::fmt::utc_stamp(unix))
+        };
         let text = format!(
-            "panic in thread '{}': {msg} at {loc}\n{}\n",
+            "{stamp} panic in thread '{}': {msg} at {loc}\n{}\n",
             thread.name().unwrap_or("?"),
             std::backtrace::Backtrace::force_capture()
         );

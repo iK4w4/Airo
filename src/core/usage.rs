@@ -202,7 +202,11 @@ impl Usage {
         // Future days (clock moved back, timezone change) are
         // kept, not deleted: they fall out of totals on their
         // own and become today again.
-        self.days.retain(|d| d.day + KEEP_DAYS as u32 > today);
+        // Saturating: a planted day near u32::MAX overflowed
+        // the addition (panic in debug, wrap-and-delete in
+        // release) instead of reading as the future day it is.
+        self.days
+            .retain(|d| d.day.saturating_add(KEEP_DAYS as u32) > today);
         for d in &mut self.days {
             let real = d.apps.iter().filter(|a| !a.path.is_empty()).count();
             if real <= APPS_PER_DAY {
@@ -260,22 +264,34 @@ impl Usage {
     /// cutting first made the tail unsearchable and inflated
     /// every shown share.
     pub fn ranked_apps(&self, query_lower: &str) -> (Vec<(String, String, u64, u64)>, u64) {
-        let mut agg: std::collections::HashMap<String, (String, u64, u64)> =
-            std::collections::HashMap::new();
+        // Borrowed keys and names while aggregating: this runs
+        // per Usage repaint, and cloning every row's path and
+        // name (1200 rows for a full window) to throw all but
+        // the distinct apps away was most of its 110 us
+        // (bench, Wave2 Lane F). Only the survivors clone.
+        // The sort below is total (path breaks every tie), so
+        // the map's iteration order cannot leak into the rows.
+        let rows: usize = self.days.iter().map(|d| d.apps.len()).sum();
+        // FxMap: per-repaint aggregation over capped rows
+        // (see core::hash for why not in the parsers).
+        let mut agg: crate::core::hash::FxMap<&str, (&str, u64, u64)> =
+            crate::core::hash::FxMap::with_capacity_and_hasher(rows, Default::default());
         for d in &self.days {
             for a in &d.apps {
                 let e = agg
-                    .entry(a.path.clone())
-                    .or_insert_with(|| (a.name.clone(), 0, 0));
+                    .entry(a.path.as_str())
+                    .or_insert((a.name.as_str(), 0, 0));
                 e.1 = e.1.saturating_add(a.down);
                 e.2 = e.2.saturating_add(a.up);
                 if !a.name.is_empty() {
-                    e.0 = a.name.clone();
+                    e.0 = a.name.as_str();
                 }
             }
         }
-        let mut v: Vec<(String, String, u64, u64)> =
-            agg.into_iter().map(|(p, (n, d, u))| (p, n, d, u)).collect();
+        let mut v: Vec<(String, String, u64, u64)> = agg
+            .into_iter()
+            .map(|(p, (n, d, u))| (p.to_string(), n.to_string(), d, u))
+            .collect();
         let grand: u64 = v.iter().fold(0u64, |t, (_, _, d, u)| {
             t.saturating_add(d.saturating_add(*u))
         });
@@ -297,8 +313,12 @@ impl Usage {
 /// Days since the Unix epoch for a local timestamp (seconds +
 /// offset in minutes), floored to the local day.
 pub fn local_day(unix_secs: u64, offset_min: i32) -> u32 {
-    let local = unix_secs as i64 + offset_min as i64 * 60;
-    local.div_euclid(86_400) as u32
+    // A clock set before the epoch (or unreadable, which
+    // callers report as 0) with a negative offset used to
+    // wrap to a day near u32::MAX, and today's bytes were
+    // charged to the far future. Day zero is the floor.
+    let local = (unix_secs.min(i64::MAX as u64) as i64).saturating_add(offset_min as i64 * 60);
+    local.div_euclid(86_400).clamp(0, u32::MAX as i64) as u32
 }
 
 /// (year, month) for a day count since 1970-01-01, by the
@@ -367,29 +387,41 @@ pub fn budget_line(used: u64, budget: u64) -> String {
 /// Paths are quoted and internal quotes doubled, so a comma in a
 /// folder name cannot shift a column.
 pub fn export_csv(u: &Usage) -> String {
-    let mut out = String::from("day,app,path,down_bytes,up_bytes,total_bytes\n");
-    let mut days = u.days.clone();
+    use std::fmt::Write as _;
+    // References sorted, one output string: cloning every day
+    // and app (paths and names included) just to order them
+    // was most of this export's 0.93 ms on a full window
+    // (bench, Wave2 Lane F). sort_by_key is stable either
+    // way, so tied rows keep their stored order as before.
+    let rows: usize = u.days.iter().map(|d| d.apps.len()).sum();
+    let mut out = String::with_capacity(48 + rows * 64);
+    out.push_str("day,app,path,down_bytes,up_bytes,total_bytes\n");
+    let mut days: Vec<&Day> = u.days.iter().collect();
     days.sort_by_key(|d| std::cmp::Reverse(d.day));
-    for d in &days {
+    for d in days {
         let label = day_label(d.day);
-        let mut apps = d.apps.clone();
+        let mut apps: Vec<&DayApp> = d.apps.iter().collect();
         apps.sort_by_key(|a| std::cmp::Reverse(a.down.saturating_add(a.up)));
-        for a in &apps {
-            out.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                label,
-                csv_field(&a.name),
-                csv_field(&a.path),
-                a.down,
-                a.up,
-                a.down.saturating_add(a.up)
-            ));
+        for a in apps {
+            out.push_str(&label);
+            out.push(',');
+            push_csv_field(&mut out, &a.name);
+            out.push(',');
+            push_csv_field(&mut out, &a.path);
+            let _ = writeln!(out, ",{},{},{}", a.down, a.up, a.down.saturating_add(a.up));
         }
     }
     out
 }
 
+#[cfg(test)]
 fn csv_field(s: &str) -> String {
+    let mut out = String::new();
+    push_csv_field(&mut out, s);
+    out
+}
+
+fn push_csv_field(out: &mut String, s: &str) {
     // A spreadsheet reads a cell starting with =, +, -, @ (or a
     // tab/CR/LF, or the full-width forms) as a formula, and an
     // app's file name can start with any of them. The leading
@@ -406,45 +438,58 @@ fn csv_field(s: &str) -> String {
             )
         })
         || s.starts_with(['\t', '\r', '\n']);
-    let body = if formula {
-        format!("'{s}")
+    // The apostrophe never triggers quoting and is never
+    // doubled, so the quote test reads `s` alone.
+    if s.contains([',', ';', '"', '\n', '\r']) {
+        out.push('"');
+        if formula {
+            out.push('\'');
+        }
+        for part in s.split('"') {
+            // split yields the pieces between quotes; joining
+            // with a doubled quote is replace('"', "\"\"").
+            out.push_str(part);
+            out.push_str("\"\"");
+        }
+        out.truncate(out.len() - 2);
+        out.push('"');
     } else {
-        s.to_string()
-    };
-    if body.contains([',', ';', '"', '\n', '\r']) {
-        format!("\"{}\"", body.replace('"', "\"\""))
-    } else {
-        body
+        if formula {
+            out.push('\'');
+        }
+        out.push_str(s);
     }
 }
 
 /// Text form beside the exe: one line per app per day, tab
 /// separated, path hex-encoded so nothing can break a line.
 pub fn serialize(u: &Usage) -> String {
-    let mut out = String::from("usage 1\n");
-    let mut days = u.days.clone();
+    use std::fmt::Write as _;
+    // References sorted, hex written in place: the deep clone
+    // of every day plus a format! per byte of hex made a full
+    // window's save 2.2 ms (bench, Wave2 Lane F).
+    let rows: usize = u.days.iter().map(|d| d.apps.len()).sum();
+    let mut out = String::with_capacity(8 + rows * 96);
+    out.push_str("usage 1\n");
+    let mut days: Vec<&Day> = u.days.iter().collect();
     days.sort_by_key(|d| d.day);
-    for d in &days {
+    for d in days {
         if d.wire_known {
-            out.push_str(&format!("wire {} {} {}\n", d.day, d.wire_down, d.wire_up));
+            let _ = writeln!(out, "wire {} {} {}", d.day, d.wire_down, d.wire_up);
         }
         for a in &d.apps {
+            let _ = write!(out, "{} ", d.day);
             // The folded "Other" row has no path; "-" is its
             // token, because an empty hex token does not parse
             // back and the row would vanish on reload.
-            let path_token = if a.path.is_empty() {
-                "-".to_string()
+            if a.path.is_empty() {
+                out.push('-');
             } else {
-                crate::core::codec::hex(&a.path)
-            };
-            out.push_str(&format!(
-                "{} {} {} {} {}\n",
-                d.day,
-                path_token,
-                a.down,
-                a.up,
-                crate::core::codec::hex(&a.name)
-            ));
+                crate::core::codec::push_hex(&mut out, &a.path);
+            }
+            let _ = write!(out, " {} {} ", a.down, a.up);
+            crate::core::codec::push_hex(&mut out, &a.name);
+            out.push('\n');
         }
     }
     for line in &u.unknown {
@@ -1048,6 +1093,22 @@ mod tests {
     }
 
     #[test]
+    fn a_planted_far_future_day_survives_trim() {
+        // The history file is planted-input territory: a day
+        // at u32::MAX is a future day, kept like any other,
+        // and trim must not overflow on it.
+        let mut u = Usage::default();
+        u.add(u32::MAX, "c:\\a.exe", "a.exe", 10, 0);
+        u.add(100, "c:\\a.exe", "a.exe", 10, 0);
+        u.trim(100);
+        assert_eq!(u.days.len(), 2);
+        assert_eq!(u.days[1].day, u32::MAX);
+        // A pre-epoch clock floors at day zero, never wraps.
+        assert_eq!(local_day(0, -300), 0);
+        assert_eq!(local_day(0, 0), 0);
+    }
+
+    #[test]
     fn day_label_is_iso() {
         assert_eq!(day_label(20_808), "2026-12-21");
         assert_eq!(day_label(0), "1970-01-01");
@@ -1221,5 +1282,166 @@ mod tests {
         let loaded = recover(Read::Bytes(text.into_bytes()));
         assert!(matches!(loaded, Loaded::Ok(_)), "{loaded:?}");
         assert!(!loaded.needs_backup());
+    }
+
+    // Deterministic mutation fuzz (Wave2 Lane F): the parsers
+    // read files/network text an elevated process must never
+    // crash on. A fixed-seed xorshift mutates a valid seed —
+    // replace, insert, delete, truncate, duplicate a line —
+    // and every result must parse without panicking and
+    // reach a serialize fixed point. No new dependency, and
+    // a failure reproduces from the seed alone.
+    fn mutate(seed: &str, rng: &mut u64) -> String {
+        fn next(rng: &mut u64) -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        }
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', '9', ' ', '\t', '\n', ':', '-', '_', '.', '/', '\\', '"', '{', '}', '[',
+            ']', ',', '=', '+', '\u{20ac}', '\u{0}', '\u{7f}',
+        ];
+        let mut chars: Vec<char> = seed.chars().collect();
+        for _ in 0..1 + next(rng) % 6 {
+            if chars.is_empty() {
+                break;
+            }
+            let at = (next(rng) as usize) % chars.len();
+            match next(rng) % 5 {
+                0 => chars[at] = ALPHABET[(next(rng) as usize) % ALPHABET.len()],
+                1 => chars.insert(at, ALPHABET[(next(rng) as usize) % ALPHABET.len()]),
+                2 => {
+                    chars.remove(at);
+                }
+                3 => chars.truncate(at),
+                _ => {
+                    // Duplicate the line holding `at`.
+                    let start = chars[..at]
+                        .iter()
+                        .rposition(|c| *c == '\n')
+                        .map_or(0, |i| i + 1);
+                    let end = chars[at..]
+                        .iter()
+                        .position(|c| *c == '\n')
+                        .map_or(chars.len(), |i| at + i + 1);
+                    let line: Vec<char> = chars[start..end].to_vec();
+                    for (k, c) in line.into_iter().enumerate() {
+                        chars.insert(end + k, c);
+                    }
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn mutated_history_never_panics_and_round_trips_to_a_fixed_point() {
+        let mut u = Usage::default();
+        u.add(20_000, "c:\\a.exe", "a.exe", 1_000_000, 200_000);
+        u.add(20_000, "c:\\b.exe", "b.exe", 500, 5);
+        u.add(20_001, "c:\\a.exe", "a.exe", 7, 8);
+        u.add_wire(20_001, 100, 10);
+        let seed = format!("{}future line\n", serialize(&u));
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for i in 0..4000 {
+            let text = mutate(&seed, &mut rng);
+            let once = serialize(&parse(&text));
+            let twice = serialize(&parse(&once));
+            assert_eq!(once, twice, "iteration {i}, input {text:?}");
+            let _ = recover(crate::core::config::Read::Bytes(text.into_bytes()));
+        }
+    }
+
+    #[test]
+    fn soak_random_add_trim_round_trip() {
+        fn next(rng: &mut u64) -> u64 {
+            let mut x = *rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        for seed in 1..=6u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut u = Usage::default();
+            let today = 20_500u32;
+            for step in 0..3_000 {
+                let day = today - 60 + (next(&mut rng) % 90) as u32;
+                match next(&mut rng) % 5 {
+                    0 => u.add_wire(day, next(&mut rng) % 1_000_000, next(&mut rng) % 1_000_000),
+                    1 => u.trim(today),
+                    _ => {
+                        let app = next(&mut rng) % 80;
+                        u.add(
+                            day,
+                            &format!("c:\\apps\\app{app}.exe"),
+                            &format!("app{app}.exe"),
+                            next(&mut rng) % 1_000_000,
+                            next(&mut rng) % 1_000_000,
+                        );
+                    }
+                }
+                if step % 500 == 499 {
+                    // Days sorted and unique, always.
+                    assert!(u.days.windows(2).all(|w| w[0].day < w[1].day));
+                    // Serialize/parse is a fixed point and
+                    // keeps the totals.
+                    let text = serialize(&u);
+                    let back = parse(&text);
+                    assert_eq!(serialize(&back), text, "seed {seed} step {step}");
+                    assert_eq!(back.total(), u.total());
+                    // Ranked apps sum to the grand total
+                    // they report (rows only, wire excluded
+                    // from both sides).
+                    let (ranked, grand) = u.ranked_apps("");
+                    let row_sum: u64 = u
+                        .days
+                        .iter()
+                        .flat_map(|d| d.apps.iter())
+                        .fold(0u64, |t, a| t.saturating_add(a.down).saturating_add(a.up));
+                    assert_eq!(grand, row_sum);
+                    assert_eq!(
+                        ranked
+                            .iter()
+                            .fold(0u64, |t, r| t.saturating_add(r.2).saturating_add(r.3)),
+                        grand
+                    );
+                    assert!(ranked.windows(2).all(|w| {
+                        w[0].2.saturating_add(w[0].3) >= w[1].2.saturating_add(w[1].3)
+                    }));
+                    assert!(u.month_total(today) <= u.total());
+                    // Trim caps detail and is idempotent.
+                    let mut t = u.clone();
+                    t.trim(today);
+                    assert!(t.days.iter().all(|d| d.apps.len() <= APPS_PER_DAY + 1));
+                    assert!(t.days.iter().all(|d| d.day + (KEEP_DAYS as u32) > today));
+                    let once = serialize(&t);
+                    t.trim(today);
+                    assert_eq!(serialize(&t), once, "trim not idempotent");
+                }
+            }
+        }
+        // Saturating totals at the extremes, no wrap.
+        let mut u = Usage::default();
+        u.add(20_000, "c:\\a.exe", "a.exe", u64::MAX, u64::MAX);
+        u.add(20_000, "c:\\a.exe", "a.exe", u64::MAX, 1);
+        u.add_wire(20_000, u64::MAX, u64::MAX);
+        assert_eq!(u.total(), u64::MAX);
+        let text = serialize(&u);
+        assert_eq!(serialize(&parse(&text)), text);
+        // Day math at the edges.
+        assert_eq!(local_day(0, -720), 0);
+        assert_eq!(local_day(86_400, 0), 1);
+        assert_eq!(local_day(u64::MAX, 720), u32::MAX);
+        assert_eq!(day_label(0), "1970-01-01");
+        assert_eq!(day_label(20_500).len(), 10);
+        let _ = day_label(u32::MAX); // must not panic
+        for day in [0u32, 1, 365, 20_500, 100_000] {
+            let (y, m) = year_month(day);
+            assert!((1..=12).contains(&m), "day {day} -> {y}-{m}");
+            assert!(day_label(day).starts_with(&format!("{y:04}-{m:02}-")));
+        }
     }
 }

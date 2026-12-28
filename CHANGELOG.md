@@ -1,5 +1,58 @@
 # Changelog
 
+## What's different since 0.5.2
+
+### Added
+
+- **Arrow keys move through the window**: Left and Right step along a row of controls, switch the view tabs, and walk the days in the Usage chart, while Up and Down move to the same control one row over in a list instead of only scrolling.
+- **Explanations work from the keyboard**: tiles, headings and other explained parts of the window are now Tab stops, so their tips show on keyboard focus exactly as they do on hover, with no mouse needed.
+- **Rules that cannot survive a restart say so**: a rule for an app on a network or relative path, or one past what the settings file can carry, now warns that it applies only until Airo closes instead of vanishing silently at the next launch.
+- **Crash entries carry the time**: each entry in the crash log is stamped like a normal log line, so a crash can be matched against the log around it instead of guessed at.
+- **Text fields edit like standard Windows fields**: search, rate and prompt fields now have a real caret with selection and clipboard shortcuts, so text can be placed, selected, copied and pasted in place; type-to-confirm still accepts typed letters only, never a paste.
+
+### Changed
+
+- **Usage day bars are readable**: the bars for past days were nearly invisible against the card and are now clearly visible while today still stands out, and the quietest hint text was lifted to the same readability standard on every surface.
+- **Large lists cost less**: saving settings and usage history, reading the update list, ranking the busiest apps and exporting usage all do far less repeated work, so big rule sets and a full month of history stay light.
+- **Damaged files are mutation-tested**: the settings, usage history and update data readers are now tested against thousands of mutated copies, and every one must read without crashing and settle into a stable form.
+- **Built on refreshed libraries, with matching notes**: the bundled library versions were brought current, and the readme and security notes were brought back in line with the keyboard, update recovery and folder behaviour described here.
+- **The core is soak-tested**: layout, packet reading, the limiter, settings, usage history, file recovery and update decisions now run through large generated grids and long random runs, and every case must keep its bounds, round-trip cleanly and never crash.
+
+### Fixed
+
+- **Installing an update can no longer make Airo vanish**: if the window closes for the install at the same moment the install gives up waiting, exactly one of the two wins, so Airo either installs and reopens or stays open with a retryable message, never neither.
+- **Airo comes to the front when it should**: a relaunched copy after an update, a second launch and a tray click now bring the window forward instead of only flashing the taskbar button or opening behind whatever was clicked meanwhile.
+- **The tray menu opens once, in the right place**: a keyboard-opened menu appears at the tray icon instead of wherever the mouse is parked, one right-click no longer opens it twice, and it still opens on shells that use the older tray event.
+- **The tray icon is loaded once**: repeated tray adds and removals no longer pile up system handles for the same icon.
+- **A failed adapter restart strands nothing**: when a Game Boost adapter tweak cannot restart the adapter, the original values are put back and the restart is tried again, and the restore point is kept whenever that cannot be proven clean, so the adapter is never left disabled or tweaked with no way back.
+- **A Limit holds for small packets too**: the fast lane for small packets and DNS no longer leaks past a full limit, so an app made of small packets cannot ignore a low cap.
+- **Healing restarts the adapter once**: restoring tweaks left over from a previous run no longer restarts the adapter a second time, and a heal that needed that second restart no longer repeats at every launch.
+- **Busy listeners cannot grow Airo without bound**: the connection-tracking tables are capped even when many connections share one listening port, the oldest claims make room first, and the protection that keeps a shared port from being credited to the wrong app is kept while they do.
+- **No duplicate power plans pile up**: a duplicate High performance plan left on record is reused or removed only when it is proven to be Airo's own, a failed apply never leaks a new one, and applying the tweak again while it is already on no longer tears the working tweak down.
+- **Tab follows focus below the fold**: Tab and Shift+Tab now walk every row in a list, scrolling the next row into view, instead of wrapping back to the header and leaving rows under the fold unreachable by keyboard.
+- **The focus ring hugs the exact control**: the ring now outlines the switch, name or label itself instead of running around a whole row, card or banner over its text, and a half-scrolled row no longer shows a sliced ring.
+- **An unknown folder is never guessed**: if Airo cannot learn its own folder, it reads, writes and deletes nothing in the working folder it happened to inherit, so a settings file planted there is never obeyed and saving stays blocked instead.
+- **Usage totals never wrap**: planted or damaged usage rows with enormous byte counts now stop at the largest value instead of wrapping round to a small total that hides them.
+- **Log lines cannot be forged**: error text carrying its own line breaks is flattened into the one stamped log line it belongs to, instead of creating extra lines that look like real entries.
+- **Diagnostics reports the folder as it is now**: whether the folder can be written to is rechecked for the report instead of repeating the answer from when Airo started.
+- **This round's fixes were cross-checked**: the changes above were rechecked against each other and the regressions that checking found were fixed before release, rather than shipped for the next round to find.
+- **An interrupted update hands over to the installed copy**: if the swap had already landed before a crash, launching the staged copy now marks the update landed and reopens the installed Airo instead of running as the staged copy with its start attempts never counted.
+- **Recovery checks the exe that actually landed**: putting the new or previous exe back during update recovery now verifies the file in place afterwards, and a file swapped in between the check and the move is refused and the previous exe restored instead of being launched unverified.
+- **An empty update lock clears quickly**: a lock left empty by a kill in the moment it was created is broken after a short wait instead of blocking recovery and installs for the full stale window while telling you to close copies that are already gone.
+- **Control packets and fragments cannot outrun a Limit**: handshakes, bare ACKs and split packets now queue under the same debt bound as data instead of piling up to the queue-room floor and flushing as seconds of budget at once, and one sent straight through for lack of queue room is charged its whole cost, so it cannot repeat at a multiple of the cap while other apps hold the room.
+- **Held packets are never sent stale**: a packet kept past its stale bound by a stall now drops instead of being flushed late with the whole queue, however long ago it came due.
+- **Oversize packets cannot borrow the DNS lane**: the fast lane takes DNS up to ordinary answer size only, so one jumbo packet to port 53 can no longer spend the lane's whole credit and leave later small packets queued behind bulk traffic.
+- **Packet headers are read only where they really are**: ports and payload are bounded by the packet's own length field instead of padding past it, a second IPv6 fragment header no longer seeds attribution for a datagram the system will drop, and a whole unfragmented IPv6 packet carrying a fragment header no longer lends its ports to a later fragment reusing its ID.
+- **App names survive a slow trace start**: the name lookup retries opening its trace a few times like the traffic measurement already did, instead of tearing the session down and restarting it for a momentary refusal.
+- **Blocking resets every open connection**: the connection reset now reads as many rows as the table really holds instead of stopping at a fixed count, so a blocked app with very many connections no longer keeps the ones past the cutoff alive while the reset reports success.
+- **Old delay evidence cannot cut the budget**: if delay probes go quiet for over ten seconds, the samples from before the gap are forgotten, so the first sample back cannot cut the background budget on a network that may no longer exist.
+- **Sharing the Focus budget cannot hang**: trimming oversized shares back to the budget is now bounded by the app count, so a share far past the budget can no longer leave the sampler decrementing it one step at a time.
+- **Focus returns to where you were**: closing the detail panel, the schedule editor or a prompt now puts keyboard focus back on the control that opened it, even when they were stacked, instead of dropping you at the header to Tab the whole way again.
+- **Panels fit a small window at high zoom**: the detail panel, schedule editor and prompts now compress their gaps and rows to the room they get, so nothing paints under the status bar or past the window edge when the window is clamped short.
+- **Tooltips stay inside the window**: a tip now wraps at the width its bubble can really have, long paths break instead of running off, and a tip too tall for the window ends with an ellipsis instead of painting past the bottom edge or cutting every line short.
+- **Usage rows never promise a dead click**: an app known only from history, with no live rules to show, no longer acts like a clickable detail row that silently does nothing, and its tip now says plainly that it has not been seen this session.
+- **Extreme values stop at the edge**: planted usage days and totals, window geometry at the screen edge and the share and total shown for a row now stop at the largest value instead of overflowing or wrapping round to a small number.
+
 ## What's different since 0.5.1
 
 ### Changed

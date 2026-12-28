@@ -8,7 +8,7 @@ use crate::model::{ConnRow, Snapshot};
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{Act, ListStop, UiState};
 use super::super::theme;
 
 pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
@@ -18,9 +18,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
     let rh = layout::conn_row_height(s);
     let cols = layout::conn_cols(body, s);
 
-    // Headings. Hovering one explains it in plain words;
-    // the region takes no clicks and no Tab stop, like the
-    // Latency tiles.
+    // Headings explain themselves in plain words, on hover
+    // and on Tab alike, like the Latency tiles. The ring
+    // hugs the measured label, not the whole column.
     let hh = sc(layout::LIST_HEAD_H);
     let y = body.y;
     let head_cols = [
@@ -29,14 +29,30 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         (cols.proto, false),
         (cols.age, true),
     ];
-    for ((col, right), (label, tip)) in head_cols.into_iter().zip(fmt::CONN_HEADINGS) {
+    for (hi, ((col, right), (label, tip))) in
+        head_cols.into_iter().zip(fmt::CONN_HEADINGS).enumerate()
+    {
         let r = Rect::new(col.x, y, col.w, hh);
         if right {
             p.text_right(r, label, p.fonts.small, theme::FAINT);
         } else {
             p.text(r, label, p.fonts.small, theme::FAINT);
         }
-        ui.push(r, Act::None);
+        let tw = p.text_width(label, p.fonts.small).min(r.w);
+        let ring =
+            Rect::new(if right { r.right() - tw } else { r.x }, 0, tw, sc(16)).center_in(r, sc(16));
+        ui.push_ring(
+            r,
+            Act::Info(
+                [
+                    "conn-heading-0",
+                    "conn-heading-1",
+                    "conn-heading-2",
+                    "conn-heading-3",
+                ][hi],
+            ),
+            ring,
+        );
         ui.tip(tip);
     }
     p.line(
@@ -112,6 +128,24 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
 
     let scroll = ui.scroll[1].clamp(0, layout::max_scroll(list.h, rh, rows.len()));
     ui.scroll[1] = scroll;
+    // Every row is a recorded Tab stop, painted or not, so
+    // Tab follows focus below the fold (see ListStop).
+    // With a filter on, the app names are not controls and
+    // record no stops, like their regions.
+    if ui.conn_filter.is_none() {
+        ui.list_clip = Some(list);
+        for (i, c) in rows.iter().enumerate() {
+            ui.list_stops.push(ListStop {
+                act: Act::ConnFilter(c.path.clone(), c.remote_ip.clone(), c.remote_port),
+                col: 0,
+                top: i as i32 * rh,
+                h: rh,
+                view_h: list.h,
+                max_scroll: layout::max_scroll(list.h, rh, rows.len()),
+                slot: 1,
+            });
+        }
+    }
     let (first, count) = layout::visible_range(list.h, rh, scroll, rows.len());
     let saved = p.save();
     p.clip(list);
@@ -166,7 +200,20 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
             },
         );
         if ui.conn_filter.is_none() {
-            ui.push_ctx(ar, Act::ConnFilter(c.path.clone()), Act::ConnMenu(i));
+            // The ring hugs the measured name, centered in
+            // the row, not the whole app column; the tip
+            // names the click and carries a long name whole.
+            let nw = p.text_width(name, p.fonts.text).min(ar.w);
+            let ring = Rect::new(ar.x, 0, nw, sc(20)).center_in(ar, sc(20));
+            ui.push_ring(
+                ar,
+                Act::ConnFilter(c.path.clone(), c.remote_ip.clone(), c.remote_port),
+                ring,
+            );
+            if let Some(r) = ui.regions.last_mut() {
+                r.ctx = Some(Act::ConnMenu(i));
+            }
+            ui.tip(format!("Show only {name}"));
         }
 
         // Remote: the host name when known, then the address.
@@ -214,6 +261,18 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
                 theme::MUTED,
             ),
         }
+        // A long host name ellipsizes in its column: the
+        // whole remote rides as the hover tip, and the
+        // right-click menu still answers here.
+        ui.push_ctx(
+            Rect::new(cols.remote.x, rr.y, cols.remote.w, rh),
+            Act::None,
+            Act::ConnMenu(i),
+        );
+        ui.tip(match &c.remote_name {
+            Some(n) => format!("{n} \u{b7} {addr}"),
+            None => addr.clone(),
+        });
         let proto = if c.state.is_empty() || c.state == "Established" {
             c.proto.to_string()
         } else {

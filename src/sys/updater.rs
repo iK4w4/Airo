@@ -2357,7 +2357,11 @@ fn recover_anchor(current: &Path, anchor: &Path) -> Option<Recovery> {
             if let Err(e) = write_journal_retry(&exe, &fresh) {
                 log_update(&exe, &format!("update recovery journal write failed: {e}"));
             }
-            Recovery::Run
+            // The exe in place is the installed copy; a launch
+            // as Airo-new.exe (copy-fallback leftover) or from
+            // the staging folder must hand over to it, not run
+            // as the staged copy with attempts never counted.
+            relaunch_or_run(exe)
         }
         RecoveryAction::InstallStaged => {
             // A dangling link at the exe path is stepped
@@ -2375,6 +2379,14 @@ fn recover_anchor(current: &Path, anchor: &Path) -> Option<Recovery> {
                         journal.staged_size,
                     )
                 });
+            // Verify the exe that actually landed, exactly as
+            // the install path does: the snapshot verified the
+            // staged copy, but a file swapped between that
+            // check and the rename must not land unverified
+            // and be marked landed.
+            let moved = moved.and_then(|()| {
+                verify_file(&exe, &journal.staged_sha256, journal.staged_size)
+            });
             match moved {
                 Ok(()) => {
                     if !lexists(&staged) {
@@ -2395,12 +2407,54 @@ fn recover_anchor(current: &Path, anchor: &Path) -> Option<Recovery> {
                     );
                     relaunch_or_run(exe)
                 }
-                Err(e) => Recovery::Stranded(format!(
-                    "Airo's update was interrupted and the new exe could not be put in place ({e}). The previous exe is at {} and the new one at {}; rename one of them to {} and open it.",
-                    old_exe_path(&exe).display(),
-                    staged.display(),
-                    exe.display()
-                )),
+                Err(e) => {
+                    // A wrong exe may sit at the exe path (the
+                    // landing verify just refused it): move it
+                    // back to the staged name when free, else
+                    // remove it, then put the previous exe back
+                    // when it is marked ours and plausible. The
+                    // version is not blocked: it never proved
+                    // anything either way.
+                    if on_disk(&exe) == OnDisk::PlainFile {
+                        if !lexists(&staged) {
+                            let _ = rename_retry(&exe, &staged);
+                        } else {
+                            let _ = std::fs::remove_file(&exe);
+                        }
+                    }
+                    if !lexists(&exe)
+                        && marker_is_ours(&exe)
+                        && old_exe_plausible(&exe)
+                        && rename_retry(&old_exe_path(&exe), &exe).is_ok()
+                    {
+                        let _ = std::fs::remove_file(old_marker_path(&exe));
+                        sync_parent_logged(&exe, "recovery restore");
+                        let mut fresh = journal.clone();
+                        fresh.pending = false;
+                        fresh.swap = swap_phase::PREPARED;
+                        fresh.attempts = 0;
+                        if let Err(e) = write_journal_retry(&exe, &fresh) {
+                            log_update(
+                                &exe,
+                                &format!("update recovery journal write failed: {e}"),
+                            );
+                        }
+                        log_update(
+                            &exe,
+                            &format!(
+                                "update recovery could not land the staged exe ({e}); previous exe restored"
+                            ),
+                        );
+                        relaunch_or_run(exe)
+                    } else {
+                        Recovery::Stranded(format!(
+                            "Airo's update was interrupted and the new exe could not be put in place ({e}). The previous exe is at {} and the new one at {}; rename one of them to {} and open it.",
+                            old_exe_path(&exe).display(),
+                            staged.display(),
+                            exe.display()
+                        ))
+                    }
+                }
             }
         }
         RecoveryAction::RestoreOld | RecoveryAction::RestoreOldBlocked => {
@@ -2408,6 +2462,18 @@ fn recover_anchor(current: &Path, anchor: &Path) -> Option<Recovery> {
                 let _ = std::fs::remove_file(&exe);
             }
             match rename_retry(&old_exe_path(&exe), &exe) {
+                Ok(()) if !plausible_exe_file(&exe) => {
+                    // The copy that landed is not the plausible
+                    // exe the snapshot judged (swapped between
+                    // check and rename): put it back under
+                    // `.old` and strand honestly, never relaunch
+                    // an unproven file as Airo.
+                    let _ = rename_retry(&exe, &old_exe_path(&exe));
+                    Recovery::Stranded(format!(
+                        "Airo's update was interrupted and the previous exe at {} is not a usable Airo exe. Download Airo.exe again into this folder; your settings beside it are untouched.",
+                        old_exe_path(&exe).display()
+                    ))
+                }
                 Ok(()) => {
                     let _ = std::fs::remove_file(old_marker_path(&exe));
                     sync_parent_logged(&exe, "recovery restore");
@@ -2623,6 +2689,16 @@ pub fn launch_gate() -> LaunchGate {
             match acquire_lock_retry(&exe) {
                 Some(_lock) => {
                     if let Some(mut fresh) = read_journal_at(&exe) {
+                        // Re-judge under the lock, like every
+                        // other gate branch: a newer pending
+                        // journal that landed between the first
+                        // read and the lock must not have its
+                        // pending state cleared by this branch.
+                        if launch_action(Some(&fresh), &exe.to_string_lossy(), current_version())
+                            != LaunchAction::ClearPendingAndRun
+                        {
+                            return LaunchGate::Run;
+                        }
                         if fresh.blocked_version.is_empty() {
                             if let Some(marker) = read_attempt_marker(&exe) {
                                 if marker.blocked {
@@ -2783,13 +2859,18 @@ pub fn launch_gate() -> LaunchGate {
 /// available — a truncated or replaced .old must never be
 /// swapped in as the exe and relaunched.
 fn old_exe_plausible(exe: &Path) -> bool {
-    let old = old_exe_path(exe);
-    if on_disk(&old) != OnDisk::PlainFile {
+    plausible_exe_file(&old_exe_path(exe))
+}
+
+/// The same plausibility proof for any path: a plain file
+/// inside the download size window with a real PE header.
+fn plausible_exe_file(path: &Path) -> bool {
+    if on_disk(path) != OnDisk::PlainFile {
         return false;
     }
     // Size and header from the checked handle, not a path
     // check a swap can race.
-    let Ok(mut file) = open_plain_file(&old) else {
+    let Ok(mut file) = open_plain_file(path) else {
         return false;
     };
     let Ok(meta) = file.metadata() else {
@@ -2903,6 +2984,11 @@ fn confirm_healthy_at(exe: &Path, version: &str) -> bool {
         // can be proven from it, and this copy is healthy.
         JournalRead::Corrupt => {
             cleanup_old(exe);
+            // The reader salvaged any blocked version to the
+            // marker; a block naming this healthy version was
+            // written ahead of a rollback that never happened
+            // and must not stay, exactly as in the Missing arm.
+            clear_blocked_marker_for(exe, version);
             return true;
         }
         // Unreadable right now (sharing, a link, permission):
@@ -3562,32 +3648,124 @@ mod tests {
         let exe = dir.join("Airo.exe");
         let path = beside(&exe, "airo-update.lock");
         let now = unix_now_secs();
+        // Own pid: a live holder by definition. A made-up pid
+        // is a dead holder and breaks at once by design, which
+        // is not what this test judges.
+        let pid = std::process::id();
         let set_mtime = |secs: u64| {
             let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
                 .unwrap();
         };
         // Fresh lock: never broken.
-        std::fs::write(&path, format!("123-{now}-0")).unwrap();
+        std::fs::write(&path, format!("{pid}-{now}-0")).unwrap();
         assert!(acquire_lock(&exe).is_none());
         // Plainly old lock: broken and taken; Drop removes
         // only our own lock.
-        std::fs::write(&path, format!("123-{}-0", now - 3600)).unwrap();
+        std::fs::write(&path, format!("{pid}-{}-0", now - 3600)).unwrap();
         set_mtime(now - 3600);
         let lock = acquire_lock(&exe).expect("stale lock broken");
         drop(lock);
         assert!(!path.exists(), "own lock removed on drop");
         // Future mtime with a plainly old token: broken.
-        std::fs::write(&path, format!("123-{}-0", now - 3600)).unwrap();
+        std::fs::write(&path, format!("{pid}-{}-0", now - 3600)).unwrap();
         set_mtime(now + 86_400);
         let lock = acquire_lock(&exe).expect("future-mtime stale lock broken");
         drop(lock);
         // Future mtime with a fresh token (live holder after
         // a clock step): left alone.
-        std::fs::write(&path, format!("123-{now}-0")).unwrap();
+        std::fs::write(&path, format!("{pid}-{now}-0")).unwrap();
         set_mtime(now + 86_400);
         assert!(acquire_lock(&exe).is_none());
         assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_mark_landed_relaunches_installed_exe() {
+        // Copy-fallback leftover: the swap landed at the exe
+        // path, Airo-new.exe still beside it, journal still
+        // swapping. Launching Airo-new.exe must hand over to
+        // the installed exe, not run as the staged copy with
+        // attempts never counted.
+        let dir = temp_dir("marklanded");
+        let exe = dir.join("Airo.exe");
+        let new_bytes = pe_bytes(600_000, 7);
+        std::fs::write(&exe, &new_bytes).unwrap();
+        std::fs::write(new_exe_path(&exe), &new_bytes).unwrap();
+        let mut journal = Journal::new(
+            exe.to_string_lossy().into_owned(),
+            "0.4.0".into(),
+            "0.5.0".into(),
+        );
+        journal.swap = swap_phase::SWAPPING;
+        journal.staged_path = new_exe_path(&exe).to_string_lossy().into_owned();
+        journal.staged_sha256 = crate::core::sha256::sha256_hex(&new_bytes);
+        journal.staged_size = new_bytes.len() as u64;
+        write_journal_at(&exe, &journal).unwrap();
+        let current = new_exe_path(&exe);
+        match recover_anchor(&current, &current) {
+            Some(Recovery::Relaunch(path)) => assert_eq!(path, exe),
+            _ => panic!("expected relaunch of installed exe"),
+        }
+        assert_eq!(
+            read_journal_at(&exe).map(|j| j.swap),
+            Some(swap_phase::LANDED)
+        );
+        // Launching the installed exe itself runs normally.
+        write_journal_at(&exe, &journal).unwrap();
+        assert!(matches!(recover_anchor(&exe, &exe), Some(Recovery::Run)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_lock_breaks_after_short_window() {
+        // Kill between lock create and token write: the empty
+        // file must not strand updates for the full stale
+        // window, but a just-created empty lock (holder mid
+        // write) is never broken.
+        let dir = temp_dir("emptylock");
+        let exe = dir.join("Airo.exe");
+        let path = beside(&exe, "airo-update.lock");
+        std::fs::write(&path, b"").unwrap();
+        assert!(acquire_lock(&exe).is_none(), "fresh empty lock held");
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(
+            std::time::UNIX_EPOCH
+                + Duration::from_secs(
+                    unix_now_secs() - crate::core::update::UPDATE_LOCK_EMPTY_STALE_SECS - 30,
+                ),
+        )
+        .unwrap();
+        drop(file);
+        let lock = acquire_lock(&exe).expect("aged empty lock broken");
+        drop(lock);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_corrupt_journal_clears_own_block_only() {
+        // A corrupt journal's salvaged block naming the
+        // healthy running version must not stay; a block
+        // naming another version is the only record and stays.
+        let dir = temp_dir("confirmcorrupt");
+        let exe = dir.join("Airo.exe");
+        std::fs::write(&exe, pe_bytes(600_000, 1)).unwrap();
+        std::fs::write(
+            journal_path(&exe),
+            "airo update journal\nexe zz\nblocked 0.5.0\n",
+        )
+        .unwrap();
+        assert!(confirm_healthy_at(&exe, "0.5.0"));
+        assert_eq!(blocked_version_at(&exe), "", "own block cleared");
+        std::fs::write(
+            journal_path(&exe),
+            "airo update journal\nexe zz\nblocked 0.4.9\n",
+        )
+        .unwrap();
+        assert!(confirm_healthy_at(&exe, "0.5.0"));
+        assert_eq!(blocked_version_at(&exe), "0.4.9", "other block kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

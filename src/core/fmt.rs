@@ -128,6 +128,9 @@ pub fn dns_answer_ip(entry: &str) -> Option<String> {
 /// sigma and friends order exactly as before.
 pub fn cmp_lower(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
+        // Measured (Wave2 Lane F): a hand byte loop and the
+        // mapped iterator tie on a 500-name sort; keep the
+        // iterator form.
         a.bytes()
             .map(|c| c.to_ascii_lowercase())
             .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
@@ -156,6 +159,9 @@ pub fn contains_lower(haystack: &str, needle: &str) -> bool {
         if n.len() > h.len() {
             return false;
         }
+        // Measured (Wave2 Lane F): candidate-scan and direct
+        // loops both lose to windows()+zip here; the compiler
+        // already turns this into the tight loop.
         h.windows(n.len())
             .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
     } else {
@@ -589,6 +595,43 @@ mod tests {
             ("\u{130}", "i"),
             ("\u{c4}pfel", "apple"),
         ] {
+            assert_eq!(
+                cmp_lower(a, b),
+                a.to_lowercase().cmp(&b.to_lowercase()),
+                "{a} vs {b}"
+            );
+        }
+    }
+    #[test]
+    fn contains_lower_matches_the_oracle_on_overlaps_and_edges() {
+        // The candidate-scan rewrite must agree with the
+        // allocating oracle wherever the needle is already
+        // lowercased: overlapping repeats, a match ending at
+        // the last byte, single-byte and whole-string needles.
+        for (hay, needle) in [
+            ("aaaa", "aaa"),
+            ("AaAa", "aaa"),
+            ("abcABC", "abc"),
+            ("xyz", "z"),
+            ("xyz", "xyz"),
+            ("XYZ", "xyz"),
+            ("aabaa", "aba"),
+            ("steam.exe", "exe"),
+            ("steam.exe", ".exe."),
+            ("C:\\A\\B.EXE", "b.exe"),
+            ("", "a"),
+            ("a", ""),
+            ("", ""),
+            ("\\u{c4}pfel.exe", "pfel"),
+        ] {
+            assert_eq!(
+                contains_lower(hay, needle),
+                hay.to_lowercase().contains(needle),
+                "{hay:?} contains {needle:?}"
+            );
+        }
+        // cmp_lower prefix/length edges against the oracle.
+        for (a, b) in [("app", "app.exe"), ("APP", "app"), ("", ""), ("b", "A")] {
             assert_eq!(
                 cmp_lower(a, b),
                 a.to_lowercase().cmp(&b.to_lowercase()),

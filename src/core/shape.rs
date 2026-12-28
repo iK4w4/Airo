@@ -9,6 +9,14 @@
 /// useless to TCP anyway.
 pub const MAX_WAIT_NS: u64 = 1_500_000_000;
 
+/// One full priority-lane burst expressed at the cap: the
+/// bucket holds one second of lane credit and the lane
+/// refills at a quarter of the cap (capped at 64 KB/s), so
+/// spending the whole bucket costs at most a quarter
+/// second of cap. `Pacer::charge_immediate` lets the
+/// clock run this far past the queue tolerance.
+pub const LANE_BURST_NS: u64 = 250_000_000;
+
 /// Bytes a packet is charged against a cap. Even a tiny
 /// packet occupies the link for a minimum Ethernet frame
 /// (64 bytes) plus preamble and inter-frame gap (20 more),
@@ -38,7 +46,7 @@ pub fn queue_limit(cap: u64) -> usize {
 /// holding its full room is not this packet's problem. (The
 /// engine's global held cap still bounds all apps together.)
 pub fn queue_fits(held_this_way: usize, len: usize, cap: u64) -> bool {
-    held_this_way + len <= queue_limit(cap)
+    held_this_way.saturating_add(len) <= queue_limit(cap)
 }
 
 /// Clone is the churn tombstone: the engine keeps a removed
@@ -73,17 +81,32 @@ impl Pacer {
         // offset instead left a raised limit waiting out the
         // old rate's debt (up to the 1.5 s cap) and let a
         // lowered limit release its backlog at the old pace.
-        let eff = self
-            .t
-            .clamp(now_ns.saturating_sub(self.burst_ns()), now_ns + MAX_WAIT_NS);
+        // The clamp keeps lane excess (charge_immediate runs
+        // the clock past MAX_WAIT_NS): clamping to MAX_WAIT_NS
+        // forgave that excess on every cap change, and the
+        // Guard moves caps while the lane is spending.
+        let eff = self.t.clamp(
+            now_ns.saturating_sub(self.burst_ns()),
+            now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS),
+        );
         let old = self.rate;
         self.rate = r;
         self.burst = burst_for(r);
         self.t = if eff >= now_ns {
-            now_ns + rescaled_wait(eff - now_ns, old, r).min(MAX_WAIT_NS)
+            // Excess is preserved, never created: a plain
+            // queue debt still caps at MAX_WAIT_NS rescaled.
+            let cap = if eff > now_ns.saturating_add(MAX_WAIT_NS) {
+                MAX_WAIT_NS + LANE_BURST_NS
+            } else {
+                MAX_WAIT_NS
+            };
+            now_ns.saturating_add(rescaled_wait(eff - now_ns, old, r).min(cap))
         } else {
             let credit = (now_ns - eff) as u128 * old as u128 / r as u128;
-            now_ns.saturating_sub((credit as u64).min(self.burst_ns()))
+            // Min before the cast: a credit past u64 range
+            // truncated to a small value and handed back
+            // burst credit the clock never earned.
+            now_ns.saturating_sub(credit.min(self.burst_ns() as u128) as u64)
         };
     }
 
@@ -97,9 +120,41 @@ impl Pacer {
         // Debt is capped: under sustained overload arrivals must
         // not push due times seconds ahead, or held packets die
         // of old age and throughput collapses below the cap.
-        self.t =
-            (self.t.max(now_ns.saturating_sub(self.burst_ns())) + cost).min(now_ns + MAX_WAIT_NS);
+        // The cap preserves lane excess already on the clock
+        // (charge_immediate): a queued control packet landing
+        // on that excess used to erase it whole, forgiving the
+        // lane burst delay() was never asked to charge. Data
+        // alone still cannot create excess past MAX_WAIT_NS.
+        let base = self.t.max(now_ns.saturating_sub(self.burst_ns()));
+        let cap = now_ns
+            .saturating_add(MAX_WAIT_NS)
+            .max(base.min(now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS)));
+        self.t = base.saturating_add(cost).min(cap);
         wait
+    }
+
+    /// Charge a packet that leaves NOW past a full debt: a
+    /// priority-lane packet, or a control packet with no
+    /// queue room. `delay` caps the clock at MAX_WAIT_NS, so
+    /// when bulk traffic already held the debt at the cap, a
+    /// whole lane burst (one second of lane credit, a
+    /// quarter second of the cap) was charged against a
+    /// clock that could not move and forgiven: data kept
+    /// releasing at the full cap and the lane rode on top,
+    /// up to a quarter over the limit, every second. An
+    /// immediate send may therefore push the clock one lane
+    /// burst past the queue tolerance; `admits` then holds
+    /// new data back until that excess decays, which is
+    /// exactly the lane bytes being paid for. The excess is
+    /// bounded, so a sustained flood still cannot park the
+    /// app under unbounded debt.
+    pub fn charge_immediate(&mut self, now_ns: u64, len: u64) {
+        let cost = len.saturating_mul(1_000_000_000) / self.rate;
+        self.t = self
+            .t
+            .max(now_ns.saturating_sub(self.burst_ns()))
+            .saturating_add(cost)
+            .min(now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS));
     }
 
     /// Whether one more packet may join the queue. The debt
@@ -114,6 +169,27 @@ impl Pacer {
     /// its retransmit is paced when the debt has room.
     pub fn admits(&self, now_ns: u64) -> bool {
         self.wait(now_ns) < MAX_WAIT_NS
+    }
+
+    /// Whether a packet may leave NOW on `charge_immediate`
+    /// with its whole cost charged: the wait already owed
+    /// plus this packet's cost must fit the clock's cap.
+    /// Gating an immediate send on `admits` alone left a
+    /// leak the lane never had (its bucket bounds the
+    /// repeat): a control packet or seeded fragment with
+    /// no queue room sent at a wait just under MAX_WAIT_NS,
+    /// the capped clock absorbed only the 250 ms past it,
+    /// and the next one sent as soon as the wait decayed
+    /// back under the tolerance -- a 1,500 B fragment at a
+    /// 5 KB/s cap repeating every 50 ms, six times the
+    /// cap, for as long as other apps held the global
+    /// queue room. Fitting the cost in the headroom makes
+    /// the repeat spacing the packet's full cost again; a
+    /// packet too big for the headroom drops and its
+    /// retransmit paces normally.
+    pub fn admits_immediate(&self, now_ns: u64, len: u64) -> bool {
+        let cost = len.saturating_mul(1_000_000_000) / self.rate;
+        self.wait(now_ns).saturating_add(cost) <= MAX_WAIT_NS + LANE_BURST_NS
     }
 
     /// The wait `delay` would return, without charging.
@@ -133,7 +209,9 @@ impl Pacer {
 pub fn rescaled_wait(wait_ns: u64, old_rate: u64, new_rate: u64) -> u64 {
     let num = wait_ns as u128 * old_rate.max(1) as u128;
     let den = new_rate.max(1) as u128;
-    num.div_ceil(den) as u64
+    // Saturate, never truncate: the cast wrapped a huge
+    // debt to a near-zero wait, forgiving it whole.
+    num.div_ceil(den).min(u64::MAX as u128) as u64
 }
 
 /// A held packet's due time after a rate change: the same
@@ -147,7 +225,7 @@ pub fn rescaled_due(now_ns: u64, due_ns: u64, old_rate: u64, new_rate: u64) -> u
     if due_ns <= now_ns {
         return due_ns;
     }
-    now_ns + rescaled_wait(due_ns - now_ns, old_rate, new_rate).min(MAX_WAIT_NS)
+    now_ns.saturating_add(rescaled_wait(due_ns - now_ns, old_rate, new_rate).min(MAX_WAIT_NS))
 }
 
 /// Priority lane for small packets and DNS: a token bucket
@@ -381,7 +459,12 @@ pub fn quantize_shares(raw: &[u64], budget: u64) -> Vec<u64> {
     }
     let step = (budget / 200).max(1).min((budget / (4 * n as u64)).max(1));
     let units_total = (budget / step).max(1);
-    let mut units: Vec<u64> = raw.iter().map(|v| v / step).collect();
+    // No share needs more units than the whole budget:
+    // capping there keeps the trim below bounded by the
+    // app count. Uncapped, a raw share far past the
+    // budget (the trim exists for exactly that) left
+    // billions of units to decrement one at a time.
+    let mut units: Vec<u64> = raw.iter().map(|v| (v / step).min(units_total)).collect();
     // Largest remainder first; ties keep input order.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(raw[i] % step));
@@ -689,6 +772,17 @@ mod tests {
     }
 
     #[test]
+    fn quantize_trims_a_raw_share_far_past_the_budget() {
+        // Raw shares summing past the budget trim from
+        // the smallest remainders, keeping the floor: the
+        // huge share keeps 99 of 100, the 1 B/s share its
+        // one step. Uncapped units made this loop
+        // decrement billions of times.
+        assert_eq!(quantize_shares(&[u64::MAX / 2, 1], 100), vec![99, 1]);
+        assert_eq!(quantize_shares(&[1_000, 1_000], 100), vec![50, 50]);
+    }
+
+    #[test]
     fn a_rate_change_rescales_the_byte_debt_not_the_clock() {
         let now = 5_000_000_000u64;
         // 10 KB/s, burst credit 120 ms: charging 16,200 B puts
@@ -840,6 +934,87 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_burst_past_a_full_debt_is_charged_not_forgiven() {
+        // Cap 256 KB/s: the lane bucket holds 64 KB, a
+        // quarter second of the cap. Bulk traffic holds the
+        // pacer debt at the 1.5 s cap; the lane then spends
+        // its whole bucket at once. Charged through delay()
+        // the burst hit the debt cap and vanished, so data
+        // kept the full cap and the lane rode a quarter
+        // over it every second.
+        let now = 5_000_000_000u64;
+        let mut p = Pacer::new(256_000);
+        p.delay(now, 1_000_000);
+        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        assert!(!p.admits(now));
+        p.charge_immediate(now, 64_000);
+        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
+        // New data is held back for exactly the burst: at
+        // +250 ms the wait is back at the tolerance (still
+        // refusing), one nanosecond later it admits.
+        assert!(!p.admits(now + LANE_BURST_NS));
+        assert!(p.admits(now + LANE_BURST_NS + 1));
+        // The excess is bounded: charging again at the same
+        // instant cannot park the clock further out.
+        p.charge_immediate(now, 64_000);
+        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
+        // A queued packet landing on the excess (a control
+        // packet, or the one data packet an empty queue
+        // admits) must not erase it: delay()'s debt cap used
+        // to pull the clock back to MAX_WAIT_NS whole.
+        assert_eq!(p.delay(now, 1_500), MAX_WAIT_NS + LANE_BURST_NS);
+        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
+        // Nor may a cap change: the Guard moves caps while
+        // the lane spends, and set_rate clamped the excess
+        // away. Same bytes at twice the rate clear in half
+        // the time, excess included.
+        p.set_rate(512_000, now);
+        assert_eq!(p.wait(now), (MAX_WAIT_NS + LANE_BURST_NS) / 2);
+        // Below a full debt an immediate charge is exact,
+        // like delay: 25,600 B at 256 KB/s is 100 ms, and
+        // the 2,560 B burst credit (10 ms) offsets it.
+        let mut p = Pacer::new(256_000);
+        p.charge_immediate(now, 25_600);
+        assert_eq!(p.wait(now), 90_000_000);
+    }
+
+    #[test]
+    fn a_no_room_immediate_send_must_fit_its_whole_cost() {
+        // Cap 5 KB/s: a 1,500 B fragment costs 300 ms.
+        // Gated on the wait alone it sent at a wait just
+        // under the 1.5 s tolerance, the capped clock
+        // absorbed 250 ms of the cost, and it repeated
+        // every 50 ms -- six times the cap -- while other
+        // apps held the global queue room.
+        let now = 5_000_000_000u64;
+        let mut p = Pacer::new(5_000);
+        p.delay(now, 1_000_000);
+        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        // At the tolerance, and just under it, the whole
+        // cost does not fit the 1.75 s clock cap.
+        assert!(!p.admits_immediate(now, 1_500));
+        assert!(p.admits(now + 1));
+        assert!(!p.admits_immediate(now + 1, 1_500));
+        // It fits exactly when the wait has decayed to
+        // 1.45 s (1.45 + 0.30 = 1.75), not a nanosecond
+        // sooner, and charging it lands on the cap.
+        assert!(!p.admits_immediate(now + 49_999_999, 1_500));
+        assert!(p.admits_immediate(now + 50_000_000, 1_500));
+        p.charge_immediate(now + 50_000_000, 1_500);
+        assert_eq!(p.wait(now + 50_000_000), MAX_WAIT_NS + LANE_BURST_NS);
+        // The repeat now waits the packet's full 300 ms
+        // cost, so the sustained rate is the cap exactly.
+        assert!(!p.admits_immediate(now + 349_999_999, 1_500));
+        assert!(p.admits_immediate(now + 350_000_000, 1_500));
+        // An ordinary handshake still fits at any admitted
+        // wait: 100 B at 1 KB/s costs 100 ms, inside the
+        // 250 ms headroom past the tolerance.
+        let mut p = Pacer::new(1_000);
+        p.delay(now, 1_000_000);
+        assert!(p.admits_immediate(now + 1, 100));
+    }
+
+    #[test]
     fn each_direction_spends_its_own_lane_credit() {
         // Cap 40 KB/s each way: each lane holds 10,000 B.
         // Draining the download lane used to drain the one
@@ -945,5 +1120,252 @@ mod tests {
         }
         assert_eq!(pacer.wait(t0), 4_800_000);
         assert_eq!(pacer.wait(t0 + 4_800_000), 0);
+    }
+
+    fn soak_rng(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[test]
+    fn soak_pacer_lane_ops_keep_the_debt_bounded() {
+        // Random op soup over rate/length/time grids incl.
+        // clock steps backward and absurd lengths: the wait
+        // a caller can ever observe stays inside the debt
+        // cap plus one lane burst, and admits agrees.
+        let rates = [
+            0u64,
+            1,
+            100,
+            10_000,
+            100_000,
+            10_000_000,
+            1_000_000_000,
+            u64::MAX,
+        ];
+        let lens = [0u64, 1, 84, 1500, 65_535, 1_000_000, u64::MAX];
+        for seed in 1..=8u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut pacer = Pacer::new(rates[(seed as usize) % rates.len()]);
+            let mut lanes = Lanes::new(100_000, 0);
+            let mut now = 1_000_000_000u64;
+            for _ in 0..30_000 {
+                match soak_rng(&mut rng) % 6 {
+                    0 => {
+                        now = now.saturating_add(soak_rng(&mut rng) % 2_000_000_000);
+                    }
+                    1 => {
+                        // Long idle / suspend: the monotonic
+                        // clock jumps forward, never back.
+                        now = now.saturating_add(soak_rng(&mut rng) % 60_000_000_000);
+                    }
+                    2 => pacer.set_rate(rates[(soak_rng(&mut rng) % 8) as usize], now),
+                    3 => {
+                        let len = lens[(soak_rng(&mut rng) % 7) as usize];
+                        let before = pacer.wait(now);
+                        assert_eq!(pacer.delay(now, len), before);
+                    }
+                    4 => {
+                        let len = lens[(soak_rng(&mut rng) % 7) as usize];
+                        pacer.charge_immediate(now, len);
+                    }
+                    _ => {
+                        let len = lens[(soak_rng(&mut rng) % 7) as usize];
+                        let _ = lanes.try_take(soak_rng(&mut rng).is_multiple_of(2), now, len);
+                        if soak_rng(&mut rng).is_multiple_of(16) {
+                            lanes.set_cap(rates[(soak_rng(&mut rng) % 8) as usize], now);
+                        }
+                    }
+                }
+                let wait = pacer.wait(now);
+                assert!(
+                    wait <= MAX_WAIT_NS + LANE_BURST_NS,
+                    "wait {wait} past cap+lane at now {now}"
+                );
+                assert_eq!(pacer.admits(now), wait < MAX_WAIT_NS);
+            }
+        }
+    }
+
+    #[test]
+    fn soak_pacer_long_run_never_beats_the_rate() {
+        // Send only when the wait has elapsed; over any run
+        // the bytes sent fit burst + rate * elapsed (+ one
+        // packet of slack for the final charge). Rates
+        // where one packet costs near MAX_WAIT_NS are
+        // excluded: there the debt cap forgives part of
+        // every charge by design (see delay), so the
+        // long-run rate legitimately beats the cap.
+        for rate in [50_000u64, 100_000, 5_000_000, 1_000_000_000] {
+            let mut rng = rate | 1;
+            let mut pacer = Pacer::new(rate);
+            let start = 10_000_000_000u64;
+            let mut now = start;
+            let mut sent = 0u64;
+            for _ in 0..20_000 {
+                let len = 84 + soak_rng(&mut rng) % 1417;
+                now += pacer.delay(now, len);
+                sent += len;
+                let elapsed_ns = now - start;
+                // Burst credit plus the packet just charged
+                // (sent at its due time, paid after) plus
+                // the debt cap's forgiveness on one packet.
+                let allowed = 2 * burst_for(rate)
+                    + (rate as u128 * elapsed_ns as u128 / 1_000_000_000) as u64
+                    + 2 * 1500;
+                assert!(
+                    sent <= allowed,
+                    "rate {rate}: sent {sent} > allowed {allowed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn soak_lane_long_run_never_beats_its_refill() {
+        // One-byte takes as fast as offered: successes fit
+        // the starting bucket plus refill over the window.
+        for cap in [0u64, 400, 10_000, 100_000, 10_000_000] {
+            let rate = lane_rate(cap);
+            let mut lane = Lane::new(cap, 0);
+            let mut taken = 0u64;
+            // 10 simulated seconds, a take offered every ms.
+            for ms in 0..10_000u64 {
+                if lane.try_take(ms * 1_000_000, 1) {
+                    taken += 1;
+                }
+            }
+            let allowed = rate + rate * 10 + 1; // bucket + 10 s refill
+            assert!(taken <= allowed, "cap {cap}: took {taken} > {allowed}");
+            if rate == 0 {
+                assert_eq!(taken, 0, "zero cap lane must stay shut");
+            }
+        }
+        // Directions meter separately under load.
+        let mut lanes = Lanes::new(40_000, 0);
+        while lanes.try_take(true, 0, 84) {}
+        assert!(
+            lanes.try_take(false, 0, 84),
+            "down lane spent by up traffic"
+        );
+    }
+
+    #[test]
+    fn soak_split_and_quantize_grids() {
+        let mut rng = 0x0bad_5eed_0bad_5eedu64;
+        for _ in 0..4_000 {
+            let n = (soak_rng(&mut rng) % 65) as usize;
+            let demands: Vec<u64> = (0..n)
+                .map(|_| match soak_rng(&mut rng) % 5 {
+                    0 => 0,
+                    1 => soak_rng(&mut rng) % 1_000,
+                    2 => soak_rng(&mut rng) % 10_000_000,
+                    3 => u64::MAX,
+                    _ => soak_rng(&mut rng),
+                })
+                .collect();
+            let budget = match soak_rng(&mut rng) % 5 {
+                0 => 0,
+                1 => soak_rng(&mut rng) % 100,
+                2 => soak_rng(&mut rng) % 10_000_000,
+                3 => u64::MAX,
+                _ => soak_rng(&mut rng),
+            };
+            let shares = split_budget(&demands, budget);
+            assert_eq!(shares.len(), n);
+            if n > 0 {
+                assert_eq!(
+                    shares.iter().map(|&s| s as u128).sum::<u128>(),
+                    budget as u128,
+                    "split sum: demands {demands:?} budget {budget}"
+                );
+            }
+            if budget as usize >= n && n > 0 {
+                assert!(shares.iter().all(|&s| s >= 1), "zero share: {shares:?}");
+            }
+            // Permuting demands permutes shares as a multiset.
+            let mut perm: Vec<u64> = demands.clone();
+            perm.reverse();
+            let mut a = shares.clone();
+            let mut b = split_budget(&perm, budget);
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "split not permutation-stable: {demands:?} {budget}");
+
+            let q = quantize_shares(&shares, budget);
+            assert_eq!(q.len(), n);
+            if budget == 0 || n == 0 {
+                assert!(q.iter().all(|&s| s == 0));
+                continue;
+            }
+            let step = (budget / 200).max(1).min((budget / (4 * n as u64)).max(1));
+            assert!(
+                q.iter().all(|&s| s % step == 0),
+                "off-step share: {q:?} step {step}"
+            );
+            assert_eq!(
+                q.iter().map(|&s| s as u128).sum::<u128>(),
+                (budget / step * step) as u128,
+                "quantize sum: {q:?} budget {budget} step {step}"
+            );
+            if budget / step >= n as u64 {
+                assert!(q.iter().all(|&s| s >= step), "zero quantized share: {q:?}");
+            }
+            assert_eq!(quantize_shares(&q, budget), q, "quantize not idempotent");
+            // Raw shares far past the budget trim to the same
+            // total instead of looping or overflowing.
+            let huge = vec![u64::MAX; n];
+            let qh = quantize_shares(&huge, budget);
+            assert_eq!(
+                qh.iter().map(|&s| s as u128).sum::<u128>(),
+                (budget / step * step) as u128
+            );
+        }
+    }
+
+    #[test]
+    fn soak_rescale_and_queue_extremes() {
+        // Monotonicity + saturation at the extremes: a
+        // rescale must never wrap a huge debt into a small
+        // wait (that forgives the whole debt).
+        assert_eq!(rescaled_wait(u64::MAX, u64::MAX, 1), u64::MAX);
+        assert_eq!(
+            rescaled_wait(1_000_000_000, 100_000, 100_000),
+            1_000_000_000
+        );
+        let mut rng = 42u64;
+        for _ in 0..10_000 {
+            let wait = soak_rng(&mut rng) % 4_000_000_000;
+            let old = 1 + soak_rng(&mut rng) % 10_000_000;
+            let new = 1 + soak_rng(&mut rng) % 10_000_000;
+            let r = rescaled_wait(wait, old, new);
+            // Same byte debt: r * new covers wait * old,
+            // and one ns less would not (ceil, not floor).
+            assert!((r as u128) * (new as u128) >= (wait as u128) * (old as u128));
+            if r > 0 {
+                assert!(((r - 1) as u128) * (new as u128) < (wait as u128) * (old as u128));
+            }
+            assert!(rescaled_wait(wait + 1, old, new) >= r);
+            assert!(rescaled_wait(wait, old, new + 1) <= r);
+            let due = rescaled_due(1_000, 1_000 + wait, old, new);
+            assert!(due <= 1_000 + MAX_WAIT_NS);
+            assert_eq!(rescaled_due(1_000, 999, old, new), 999);
+        }
+        // Queue room: monotone in cap, exact at the bounds,
+        // no overflow however much is already held.
+        assert_eq!(queue_limit(0), 64 * 1024);
+        assert_eq!(queue_limit(u64::MAX), 2 * 1024 * 1024);
+        assert!(!queue_fits(usize::MAX, 1, u64::MAX));
+        assert!(queue_fits(0, queue_limit(100_000), 100_000));
+        assert!(!queue_fits(0, queue_limit(100_000) + 1, 100_000));
+        let mut prev = 0;
+        for cap in [0u64, 1, 1_000, 100_000, 1_000_000, 100_000_000, u64::MAX] {
+            assert!(queue_limit(cap) >= prev);
+            prev = queue_limit(cap);
+        }
     }
 }

@@ -10,7 +10,7 @@ use crate::model::{Grade, LatencySnap, Snapshot};
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{block_top, Act, UiState};
+use super::super::state::{block_top, Act, ListStop, UiState};
 use super::super::theme;
 
 fn grade_color(g: Grade) -> COLORREF {
@@ -117,29 +117,40 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         p.text_center(br, l.effective_grade().label(), p.fonts.title, gc);
         let vx = br.right() + sc(14);
         let vw = (hero.right() - sc(22) - vx).max(0);
+        let verdict = verdict(l);
         p.text(
             Rect::new(vx, br.y, vw, br.h),
-            verdict(l),
+            verdict,
             p.fonts.text,
             theme::MUTED,
         );
+        // An ellipsized verdict keeps its full text one
+        // hover — or one Tab — away.
+        if p.text_width(verdict, p.fonts.text) > vw {
+            ui.push(Rect::new(vx, br.y, vw, br.h), Act::Info("latency-verdict"));
+            ui.tip(verdict);
+        }
     } else {
         let vx = num_r.right() + sc(16);
+        let vw = (hero.right() - sc(22) - vx).max(0);
+        let waiting = if no_replies(l) {
+            "No replies \u{2014} check your connection (test pings may be blocked)"
+        } else {
+            "Waiting for replies from the test servers\u{2026}"
+        };
         p.text(
-            Rect::new(
-                vx,
-                hero.y + badge_y,
-                (hero.right() - sc(22) - vx).max(0),
-                sc(28),
-            ),
-            if no_replies(l) {
-                "No replies \u{2014} check your connection (test pings may be blocked)"
-            } else {
-                "Waiting for replies from the test servers\u{2026}"
-            },
+            Rect::new(vx, hero.y + badge_y, vw, sc(28)),
+            waiting,
             p.fonts.text,
             theme::WARN,
         );
+        if p.text_width(waiting, p.fonts.text) > vw {
+            ui.push(
+                Rect::new(vx, hero.y + badge_y, vw, sc(28)),
+                Act::Info("latency-verdict"),
+            );
+            ui.tip(waiting);
+        }
     }
 
     // Stats row: five equal tiles.
@@ -212,9 +223,21 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         let (tx, tw) = layout::bar_slot(inner, n, i as i32, gap, 0);
         let r = Rect::new(tx, ty, tw, th);
         p.round(r, sc(10), theme::SURFACE, Some(theme::BORDER));
-        // Hovering a tile explains it in plain words; the
-        // region takes no clicks and no Tab stop.
-        ui.push(r, Act::None);
+        // A tile explains itself in plain words, on hover
+        // and on Tab alike: the meaning lives only in the
+        // tooltip, so hover alone left it keyboard-dead.
+        ui.push(
+            r,
+            Act::Info(
+                [
+                    "latency-tile-0",
+                    "latency-tile-1",
+                    "latency-tile-2",
+                    "latency-tile-3",
+                    "latency-tile-4",
+                ][i],
+            ),
+        );
         ui.tip(fmt::LATENCY_TILES[i].1);
         // Label and value centered as one block (16 + 2 gap
         // + 26) in the 64px tile: separate scaled offsets
@@ -267,6 +290,19 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         if engine_ok {
             chrome::switch_labeled(p, ui, gr, "Latency Guard", l.guard_on, Act::Guard);
             ui.tip("While Focus is on, trims the background budget whenever their traffic raises your ping, and gives it back when the line is clean.");
+            // In a clamped window the Guard sits below the
+            // fold: record it as a list stop so Tab scrolls
+            // it into view instead of wrapping past it.
+            ui.list_clip = Some(body);
+            ui.list_stops.push(ListStop {
+                act: Act::Guard,
+                col: 0,
+                top: by - top,
+                h: bottom_h,
+                view_h: inner_h,
+                max_scroll: (total - inner_h).max(0),
+                slot: 2,
+            });
         } else {
             let sr = Rect::new(
                 gr.right() - sc(36),
@@ -281,7 +317,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
                 p.fonts.text,
                 theme::MUTED,
             );
-            ui.push(gr, Act::None);
+            // The explanation is a Tab stop too, like the
+            // tiles: hover alone left it keyboard-dead.
+            ui.push_ring(gr, Act::Info("guard-off"), sr);
             ui.tip("Rate controls are off, so the Guard cannot trim anything right now.");
         }
         let status = if !engine_ok {
@@ -304,17 +342,17 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect) {
         } else {
             "Watching \u{2014} the line is clean".to_string()
         };
-        p.text(
-            Rect::new(
-                gr.right() + sc(16),
-                by,
-                (inner.right() - gr.right() - sc(16)).max(0),
-                bottom_h,
-            ),
-            &status,
-            p.fonts.small,
-            theme::MUTED,
+        let status_r = Rect::new(
+            gr.right() + sc(16),
+            by,
+            (inner.right() - gr.right() - sc(16)).max(0),
+            bottom_h,
         );
+        p.text(status_r, &status, p.fonts.small, theme::MUTED);
+        if p.text_width(&status, p.fonts.small) > status_r.w {
+            ui.push(status_r, Act::Info("guard-status"));
+            ui.tip(status);
+        }
     }
 
     // Graph card fills what is left, or its readable

@@ -103,6 +103,7 @@ pub fn recover(read: Read) -> Loaded {
         return Loaded::Ok(state);
     }
     let recognised = !state.modes.is_empty()
+        || !state.limits.is_empty()
         || !state.blocked.is_empty()
         || !state.profiles.is_empty()
         || !state.schedules.is_empty()
@@ -871,6 +872,20 @@ mod tests {
     }
 
     #[test]
+    fn a_config_of_only_per_app_rates_is_recognised() {
+        // A hand-trimmed config holding nothing but per-app
+        // Limit rates is a real config: it used to read as
+        // corrupt (limits were missing from the recognised
+        // check), so a .bak was made and a damage note shown
+        // for a file that parsed exactly as written.
+        let text = "limit 633a5c612e657865 250\n";
+        let l = recover(Read::Bytes(text.as_bytes().to_vec()));
+        assert!(matches!(l, Loaded::Ok(_)), "{l:?}");
+        assert!(!l.needs_backup());
+        assert_eq!(l.state().limits["c:\\a.exe"], 250);
+    }
+
+    #[test]
     fn non_utf8_is_corrupt_and_needs_a_backup() {
         let l = recover(Read::Bytes(vec![0xff, 0xfe, 0x00, 0x80]));
         assert!(l.needs_backup());
@@ -1502,5 +1517,127 @@ mod tests {
         assert!(!fallback_copy_newer(0, 0, None, t(2)));
         assert!(!fallback_copy_newer(0, 0, t(1), None));
         assert!(!fallback_copy_newer(0, 0, None, None));
+    }
+
+    #[test]
+    fn kept_lines_are_written_back_once_each() {
+        assert_eq!(
+            with_kept_lines("a\nb\n", &["b".into(), "c".into(), "c".into()]),
+            "a\nb\nc\n"
+        );
+        assert_eq!(with_kept_lines("a", &["b".into()]), "a\nb\n");
+        assert_eq!(with_kept_lines("", &["b".into()]), "b\n");
+        assert_eq!(with_kept_lines("a\n", &[]), "a\n");
+    }
+
+    #[test]
+    fn soak_recover_classification_grid() {
+        // Every read outcome classifies exactly once, with
+        // backup/save-blocked agreeing with the variant.
+        let cases: Vec<(Read, &str)> = vec![
+            (Read::Missing, "missing"),
+            (Read::Failed, "unreadable"),
+            (Read::Bytes(Vec::new()), "ok"),
+            (Read::Bytes(b"  \n\n\t\n".to_vec()), "ok"),
+            (Read::Bytes(vec![0xff, 0xfe, 0x00]), "corrupt"),
+            (
+                Read::Bytes(b"total junk here\nmore junk\n".to_vec()),
+                "corrupt",
+            ),
+            (Read::Bytes(b"airo 2\nset tray 1\n".to_vec()), "ok"),
+            (
+                Read::Bytes(b"airo 2\nset tray 1\nfuture key 9\n".to_vec()),
+                "partial",
+            ),
+        ];
+        for (read, expect) in cases {
+            let loaded = recover(read);
+            let kind = match &loaded {
+                Loaded::Missing => "missing",
+                Loaded::Ok(_) => "ok",
+                Loaded::Partial(_, _) => "partial",
+                Loaded::Corrupt(_, _) => "corrupt",
+                Loaded::Unreadable(_, _) => "unreadable",
+            };
+            assert_eq!(kind, expect);
+            assert_eq!(loaded.needs_backup(), kind == "corrupt");
+            assert_eq!(loaded.save_blocked(), kind == "unreadable");
+            assert_eq!(
+                loaded.note().is_some(),
+                matches!(kind, "corrupt" | "unreadable")
+            );
+            let _ = loaded.state();
+        }
+        // A valid config plus any number of unknown lines
+        // is Partial with that exact count, and the kept
+        // lines survive a save/load cycle verbatim.
+        for n in [1usize, 2, 17, 500] {
+            let mut text = String::from("airo 2\nset tray 0\n");
+            for i in 0..n {
+                text.push_str(&format!("future key {i}\n"));
+            }
+            match recover(Read::Bytes(text.clone().into_bytes())) {
+                Loaded::Partial(state, count) => {
+                    assert_eq!(count, n);
+                    let kept = unknown_lines(&text);
+                    assert_eq!(kept.len(), n);
+                    let saved = crate::core::settings::serialize_with(&state, &kept);
+                    assert_eq!(unknown_lines(&saved), kept);
+                }
+                other => panic!("expected Partial, got {other:?}"),
+            }
+        }
+        // Truth tables for the two save gates.
+        for here in [Read::Missing, Read::Bytes(vec![]), Read::Failed] {
+            for there in [Read::Missing, Read::Bytes(vec![]), Read::Failed] {
+                assert_eq!(
+                    restore_save_blocked(&here, &there),
+                    matches!(here, Read::Failed) || matches!(there, Read::Failed)
+                );
+            }
+        }
+        for needs in [false, true] {
+            for made in [false, true] {
+                assert_eq!(backup_failure_blocks_save(needs, made), needs && !made);
+            }
+        }
+    }
+
+    #[test]
+    fn soak_with_kept_lines_dedups_and_is_idempotent() {
+        fn next(rng: &mut u64) -> u64 {
+            let mut x = *rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        let mut rng = 99u64;
+        for _ in 0..2_000 {
+            let pool: Vec<String> = (0..8).map(|i| format!("line {i}")).collect();
+            let mut new_text = String::new();
+            for _ in 0..next(&mut rng) % 6 {
+                new_text.push_str(&pool[(next(&mut rng) % 8) as usize]);
+                new_text.push('\n');
+            }
+            if next(&mut rng).is_multiple_of(2) {
+                new_text.pop(); // no trailing newline
+            }
+            let kept: Vec<String> = (0..next(&mut rng) % 10)
+                .map(|_| pool[(next(&mut rng) % 8) as usize].clone())
+                .collect();
+            let once = with_kept_lines(&new_text, &kept);
+            // Every kept line present exactly once more than
+            // it already was; applying again changes nothing.
+            assert_eq!(with_kept_lines(&once, &kept), once);
+            for line in &kept {
+                assert!(once.lines().any(|l| l == line), "kept line lost: {line}");
+            }
+            assert!(once.starts_with(&new_text) || new_text.is_empty());
+        }
+        assert_eq!(with_kept_lines("", &[]), "");
+        assert_eq!(with_kept_lines("a", &["b".into()]), "a\nb\n");
+        assert_eq!(with_kept_lines("a\n", &["a".into()]), "a\n");
     }
 }

@@ -143,6 +143,16 @@ pub struct UpdateUi {
     pub resume_phase: Option<UpdatePhase>,
 }
 
+/// High bit of `install_close_gen` once the window handler
+/// has claimed the install close (CAS token -> token|bit).
+/// The abort path claims by CAS token -> 0 instead, so
+/// exactly one of {window closes, install aborts} wins: a
+/// close landing just after the abort watch timed out used
+/// to race the abort's staged-discard/phase-Failed, and
+/// main then shut down with nothing staged, no install and
+/// no relaunch — the app simply vanished.
+pub const INSTALL_CLOSE_CLAIMED: u64 = 1 << 63;
+
 pub struct App {
     pub store: Arc<persist::Store>,
     pub state: Arc<Mutex<State>>,
@@ -215,9 +225,11 @@ pub struct App {
     pub update_gen: std::sync::atomic::AtomicU64,
     /// Install-close token: nonzero while the update thread
     /// has asked the window to close for the swap. WM_CLOSE
-    /// carrying this token closes for real; a stale token
-    /// (close aborted) is ignored, and nothing stops before
-    /// the close is confirmed.
+    /// carrying this token claims it (INSTALL_CLOSE_CLAIMED)
+    /// and closes for real; the abort path claims it back
+    /// to 0, and whichever CAS lands first decides. A stale
+    /// token (close aborted) is ignored, and nothing stops
+    /// before the close is confirmed.
     pub install_close_gen: std::sync::atomic::AtomicU64,
     /// The window is gone (WM_DESTROY seen).
     pub window_gone: AtomicBool,
@@ -1281,27 +1293,31 @@ pub fn save_and_restore(app: &App) -> Vec<String> {
     failures
 }
 
-/// Rules the config file will not carry: serialize drops
-/// over-length paths and profile names, and parse keeps
-/// over-cardinality excess verbatim but unenforced. Either
-/// way the rule applies now and is gone (or inert) after a
-/// restart, which used to happen silently. Counted here, at
-/// the one save choke point, so persist_state can say so.
+/// Rules the config file will not carry as live rules:
+/// serialize drops over-length paths and profile names,
+/// parse keeps over-cardinality excess verbatim but
+/// unenforced, and a UNC or relative path (an app running
+/// from a network share reports one) is written but kept
+/// verbatim and unenforced at parse — rule_path is that
+/// exact predicate, length cap included. Either way the
+/// rule applies now and is gone (or inert) after a restart,
+/// which used to happen silently. Counted here, at the one
+/// save choke point, so persist_state can say so.
 fn over_cap_dropped(st: &State) -> usize {
     use crate::core::settings::{
-        MAX_PATH_LEN, MAX_PROFILES, MAX_PROFILE_ENTRIES, MAX_PROFILE_NAME_LEN, MAX_RULES,
+        rule_path, MAX_PROFILES, MAX_PROFILE_ENTRIES, MAX_PROFILE_NAME_LEN, MAX_RULES,
         MAX_SCHEDULES,
     };
-    let long = |path: &str| path.len() > MAX_PATH_LEN;
+    let dead = |path: &str| !rule_path(path);
     let mut n = 0usize;
     n += st
         .modes
         .iter()
-        .filter(|(p, m)| **m != Mode::Free && long(p))
+        .filter(|(p, m)| **m != Mode::Free && dead(p))
         .count();
-    n += st.limits.keys().filter(|p| long(p)).count();
-    n += st.blocked.keys().filter(|p| long(p)).count();
-    n += st.schedules.iter().filter(|sc| long(&sc.path)).count();
+    n += st.limits.keys().filter(|p| dead(p)).count();
+    n += st.blocked.keys().filter(|p| dead(p)).count();
+    n += st.schedules.iter().filter(|sc| dead(&sc.path)).count();
     n += st.modes.len().saturating_sub(MAX_RULES);
     n += st.limits.len().saturating_sub(MAX_RULES);
     n += st.blocked.len().saturating_sub(MAX_RULES);
@@ -1315,12 +1331,12 @@ fn over_cap_dropped(st: &State) -> usize {
         n += p
             .modes
             .iter()
-            .filter(|(path, m)| *m != Mode::Free && long(path))
+            .filter(|(path, m)| *m != Mode::Free && dead(path))
             .count();
-        n += p.blocked.iter().filter(|path| long(path)).count();
-        n += p.limits.iter().filter(|(path, _)| long(path)).count();
+        n += p.blocked.iter().filter(|path| dead(path)).count();
+        n += p.limits.iter().filter(|(path, _)| dead(path)).count();
         if let Some(schedules) = &p.schedules {
-            n += schedules.iter().filter(|sc| long(&sc.path)).count();
+            n += schedules.iter().filter(|sc| dead(&sc.path)).count();
             n += schedules.len().saturating_sub(MAX_PROFILE_ENTRIES);
         }
         n += p.modes.len().saturating_sub(MAX_PROFILE_ENTRIES);
@@ -1359,16 +1375,16 @@ pub fn persist_state(app: &App) {
         return;
     }
     let st = crate::sys::lock(&app.state).clone();
-    // Over-cap rules are dropped by serialize/parse caps;
-    // say so once per changed count instead of letting the
-    // rule vanish on restart without a word.
+    // Rules serialize/parse will not carry live (over-cap,
+    // UNC, relative); say so once per changed count instead
+    // of letting the rule vanish on restart without a word.
     let dropped = over_cap_dropped(&st);
     if dropped != app.overcap_warned.swap(dropped, Ordering::Relaxed) && dropped > 0 {
         app.store.log_line(&format!(
-            "{dropped} rule(s) over the config size caps will not be saved"
+            "{dropped} rule(s) cannot be saved as live rules (over the config caps, or a UNC/relative path)"
         ));
         *crate::sys::lock(&app.notice) = Some(format!(
-            "{dropped} rule(s) are too large to save and will not survive a restart. They apply until Airo closes."
+            "{dropped} rule(s) cannot be kept after a restart (too large to save, or a network/relative path). They apply until Airo closes."
         ));
     }
     match persist::save_config(&app.store, &st) {
@@ -1793,8 +1809,20 @@ impl App {
     /// half-stopped app or installing at a later quit.
     fn close_for_install(self: &Arc<Self>, gen: u64) {
         let hwnd = self.hwnd.load(Ordering::Relaxed);
-        let abort = |app: &Arc<Self>, why: &str| {
-            app.install_close_gen.store(0, Ordering::Relaxed);
+        // `claim` once the token is stored: aborting must win
+        // the CAS against the window handler, or the close
+        // already landed and main's shutdown owns the staged
+        // update — discarding it here left main with nothing
+        // to install and nothing to relaunch.
+        let abort = |app: &Arc<Self>, why: &str, claim: bool| {
+            if claim
+                && app
+                    .install_close_gen
+                    .compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
             if let Some(staged) = crate::sys::lock(&app.update_staged).take() {
                 updater::discard_staged(&staged);
             }
@@ -1812,8 +1840,14 @@ impl App {
                 retryable: true,
             };
         };
-        if hwnd == 0 || self.window_gone.load(Ordering::Relaxed) {
-            abort(self, "the window is already gone");
+        if hwnd == 0 {
+            abort(self, "the window is already gone", false);
+            return;
+        }
+        if self.window_gone.load(Ordering::Relaxed) {
+            // The window closed on its own (quit during
+            // Installing): main's shutdown owns the staged
+            // update exactly as if our close had landed.
             return;
         }
         self.install_close_gen.store(gen, Ordering::Relaxed);
@@ -1826,7 +1860,7 @@ impl App {
             )
         };
         if posted == 0 {
-            abort(self, "the close request could not be posted");
+            abort(self, "the close request could not be posted", true);
             return;
         }
         // Bounded watch: the close must land promptly.
@@ -1837,7 +1871,7 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !self.window_gone.load(Ordering::Relaxed) {
-            abort(self, "the window did not close");
+            abort(self, "the window did not close", true);
         }
     }
 
@@ -2110,8 +2144,23 @@ fn run_update_worker(app: &Arc<App>, gen: u64, body: impl FnOnce()) {
     }
     let rescued = {
         let mut ui = crate::sys::lock(&app.update);
-        if matches!(ui.phase, UpdatePhase::Installing { .. })
-            && app.window_gone.load(Ordering::Relaxed)
+        // Installing with the close claimed by the window
+        // (or the window already gone) is main's shutdown:
+        // rescuing here would discard the staged update
+        // under it. Installing with the token still ours is
+        // claimed back to 0 first, so a queued close message
+        // is ignored and the window stays for the retry.
+        let close_claimed =
+            app.install_close_gen.load(Ordering::Relaxed) & INSTALL_CLOSE_CLAIMED != 0;
+        let installing = matches!(ui.phase, UpdatePhase::Installing { .. });
+        if installing
+            && (close_claimed
+                || app.window_gone.load(Ordering::Relaxed)
+                || (app.install_close_gen.load(Ordering::Relaxed) == gen
+                    && app
+                        .install_close_gen
+                        .compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_err()))
         {
             None
         } else {
@@ -2436,6 +2485,15 @@ mod tests {
         let long2 = format!("c:\\{}.exe", "b".repeat(MAX_PATH_LEN));
         st.modes.insert(long2, Mode::Free);
         assert_eq!(over_cap_dropped(&st), 2);
+        // UNC and relative paths apply live but parse keeps
+        // them verbatim and unenforced after a restart:
+        // counted, so the warning covers them too. The
+        // verbatim drive form stays a live rule.
+        st.blocked.insert(r"\\server\share\app.exe".into(), ());
+        st.modes.insert("relative.exe".into(), Mode::Limit);
+        st.limits.insert(r"c:relative.exe".into(), 100);
+        st.modes.insert(r"\\?\c:\ok2.exe".into(), Mode::Boost);
+        assert_eq!(over_cap_dropped(&st), 5);
     }
 
     #[test]

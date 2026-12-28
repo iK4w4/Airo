@@ -445,11 +445,31 @@ fn consume(shared: &Names) -> u32 {
     logfile.Anonymous2 = EVENT_TRACE_LOGFILEW_1 {
         EventRecordCallback: Some(on_event),
     };
-    let trace = unsafe { OpenTraceW(&mut logfile) };
+    // OpenTrace can refuse a session that has only just
+    // started; the traffic session retries the open a few
+    // times before giving up, and this one used to stop
+    // the whole session and restart it after the backoff
+    // for the same transient refusal. Retry in place,
+    // unless Airo is stopping.
+    let mut trace = unsafe { OpenTraceW(&mut logfile) };
+    let mut code = if trace.Value == u64::MAX {
+        unsafe { windows_sys::Win32::Foundation::GetLastError() }
+    } else {
+        0
+    };
+    for _ in 0..4 {
+        if trace.Value != u64::MAX || shared.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        trace = unsafe { OpenTraceW(&mut logfile) };
+        if trace.Value == u64::MAX {
+            code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        }
+    }
     if trace.Value == u64::MAX {
         // Same rule as the traffic session: no consumer,
         // no lingering session. The caller stops it.
-        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         shared.fail("consumer open", code);
         return code;
     }

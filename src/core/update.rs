@@ -911,21 +911,27 @@ impl<'a> JsonParser<'a> {
                 }
                 0x00..=0x1f => return None,
                 _ => {
-                    // One UTF-8 scalar, copied whole. The input
-                    // is a &str, so the sequence is valid; its
-                    // length comes from the lead byte.
-                    let len = if b < 0x80 {
-                        1
-                    } else if b >> 5 == 0b110 {
-                        2
-                    } else if b >> 4 == 0b1110 {
-                        3
-                    } else {
-                        4
-                    };
-                    let end = self.at.checked_add(len)?;
-                    out.push_str(std::str::from_utf8(self.bytes.get(self.at..end)?).ok()?);
-                    self.at = end;
+                    // A plain run, copied whole: everything up
+                    // to the next quote, escape or control byte.
+                    // Those three are ASCII, and an ASCII byte
+                    // never occurs inside a multi-byte scalar,
+                    // so the run always starts and ends on a
+                    // char boundary of the &str input. Copying
+                    // one scalar at a time cost ~20 ns a byte
+                    // on a release list (bench, Wave2 Lane F);
+                    // the cap check below still runs before
+                    // any later byte is accepted, so a string
+                    // past JSON_MAX_STRING refuses exactly as
+                    // the per-char loop refused it.
+                    let start = self.at;
+                    while self
+                        .bytes
+                        .get(self.at)
+                        .is_some_and(|c| !matches!(c, b'"' | b'\\' | 0x00..=0x1f))
+                    {
+                        self.at += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.bytes[start..self.at]).ok()?);
                 }
             }
             if out.len() > JSON_MAX_STRING {
@@ -2027,7 +2033,11 @@ pub fn paths_equal(a: &str, b: &str) -> bool {
             .unwrap_or(p.trim())
             .replace('/', "\\")
             .trim_end_matches('\\')
-            .to_ascii_lowercase()
+            // Unicode lowercase, not ASCII: NTFS folds
+            // non-ASCII case too, and an exe under a
+            // non-ASCII folder must match its journal
+            // however the path was cased.
+            .to_lowercase()
     }
     !a.trim().is_empty() && norm(a) == norm(b)
 }
@@ -2231,6 +2241,15 @@ pub fn salvage_attempt_blocked(text: &str) -> Option<String> {
 /// well inside this.
 pub const UPDATE_LOCK_STALE_SECS: u64 = 180;
 
+/// Seconds an empty lock file may sit before it counts as a
+/// crashed holder's. The holder writes its token immediately
+/// after creating the file, so an empty lock older than this
+/// is a kill in that window (or a token write that failed):
+/// without this it stranded recovery and installs behind the
+/// full stale window, with a message telling the user to
+/// close copies that were already gone.
+pub const UPDATE_LOCK_EMPTY_STALE_SECS: u64 = 30;
+
 /// Is the update lock a crashed holder's, safe to break?
 /// Plain age past the stale window is. A modification time
 /// in the future never ages, so it used to strand every
@@ -2246,6 +2265,9 @@ pub fn update_lock_stale(now_secs: u64, mtime_secs: Option<u64>, token: &str) ->
         return false;
     };
     if mtime <= now_secs {
+        if token.trim().is_empty() {
+            return now_secs - mtime > UPDATE_LOCK_EMPTY_STALE_SECS;
+        }
         return now_secs - mtime > UPDATE_LOCK_STALE_SECS;
     }
     if mtime - now_secs <= UPDATE_LOCK_STALE_SECS {
@@ -3958,6 +3980,21 @@ mod tests {
             "junk"
         ));
         assert!(!update_lock_stale(now, None, "1-1-0"));
+        // Empty lock (kill between create and token write):
+        // stale after the short window, never at once, and a
+        // future stamp still protects it.
+        assert!(!update_lock_stale(now, Some(now), ""));
+        assert!(!update_lock_stale(
+            now,
+            Some(now - UPDATE_LOCK_EMPTY_STALE_SECS),
+            ""
+        ));
+        assert!(update_lock_stale(
+            now,
+            Some(now - UPDATE_LOCK_EMPTY_STALE_SECS - 1),
+            ""
+        ));
+        assert!(!update_lock_stale(now, Some(now + 86_400), ""));
         // Future mtime, plainly: stale only when the token's
         // own time is plainly past.
         assert!(update_lock_stale(
@@ -4314,6 +4351,328 @@ mod tests {
                 .unwrap_or_else(|| panic!("size {size} offer dropped"));
             assert_eq!(parsed.release.asset.as_ref().unwrap().size, size);
             assert!(checksum_preflight(&parsed.release).is_err(), "size {size}");
+        }
+    }
+
+    // Deterministic mutation fuzz (Wave2 Lane F): the parsers
+    // read files/network text an elevated process must never
+    // crash on. A fixed-seed xorshift mutates a valid seed —
+    // replace, insert, delete, truncate, duplicate a line —
+    // and every result must parse without panicking and
+    // reach a serialize fixed point. No new dependency, and
+    // a failure reproduces from the seed alone.
+    fn mutate(seed: &str, rng: &mut u64) -> String {
+        fn next(rng: &mut u64) -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        }
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', '9', ' ', '\t', '\n', ':', '-', '_', '.', '/', '\\', '"', '{', '}', '[',
+            ']', ',', '=', '+', '\u{20ac}', '\u{0}', '\u{7f}',
+        ];
+        let mut chars: Vec<char> = seed.chars().collect();
+        for _ in 0..1 + next(rng) % 6 {
+            if chars.is_empty() {
+                break;
+            }
+            let at = (next(rng) as usize) % chars.len();
+            match next(rng) % 5 {
+                0 => chars[at] = ALPHABET[(next(rng) as usize) % ALPHABET.len()],
+                1 => chars.insert(at, ALPHABET[(next(rng) as usize) % ALPHABET.len()]),
+                2 => {
+                    chars.remove(at);
+                }
+                3 => chars.truncate(at),
+                _ => {
+                    // Duplicate the line holding `at`.
+                    let start = chars[..at]
+                        .iter()
+                        .rposition(|c| *c == '\n')
+                        .map_or(0, |i| i + 1);
+                    let end = chars[at..]
+                        .iter()
+                        .position(|c| *c == '\n')
+                        .map_or(chars.len(), |i| at + i + 1);
+                    let line: Vec<char> = chars[start..end].to_vec();
+                    for (k, c) in line.into_iter().enumerate() {
+                        chars.insert(end + k, c);
+                    }
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn mutated_release_json_and_journal_never_panic() {
+        let digest = "a".repeat(64);
+        let seed = format!(
+            "[{{\"tag_name\":\"v0.6.0\",\"draft\":false,\"prerelease\":false,\
+              \"html_url\":\"https://github.com/iK4w4/Airo/releases/tag/v0.6.0\",\
+              \"body\":\"notes \\u00e9 \\\"quoted\\\" sha256:{digest}\",\
+              \"assets\":[{{\"name\":\"Airo.exe\",\"size\":1234567,\
+              \"browser_download_url\":\"https://github.com/iK4w4/Airo/releases/download/v0.6.0/Airo.exe\",\
+              \"digest\":\"sha256:{digest}\"}}]}}]"
+        );
+        let journal = Journal::new("c:\\tools\\Airo.exe".into(), "0.5.2".into(), "0.6.0".into());
+        let journal_seed = journal.serialize();
+        let mut rng = 0x0bad_5eed_0bad_5eedu64;
+        for i in 0..4000 {
+            let text = mutate(&seed, &mut rng);
+            if let Ok(release) = parse_release_list_json_kind(&text, "0.5.2", "", "", false) {
+                let _ = checksum_preflight(&release);
+                let _ = update_offered(&release, "0.5.2");
+                let _ = parse_notes(&release.notes);
+            }
+            let _ = parse_release_json(&text);
+            let jtext = mutate(&journal_seed, &mut rng);
+            if let Some(j) = Journal::parse(&jtext) {
+                assert_eq!(
+                    Journal::parse(&j.serialize()),
+                    Some(j),
+                    "iteration {i}, input {jtext:?}"
+                );
+            }
+            // The marker parsers over the same mutated text.
+            if let Some(m) = parse_attempt_marker(&jtext) {
+                assert_eq!(parse_attempt_marker(&serialize_attempt_marker(&m)), Some(m));
+            }
+            if let Some(m) = parse_new_exe_marker(&jtext) {
+                assert_eq!(parse_new_exe_marker(&serialize_new_exe_marker(&m)), Some(m));
+            }
+            let _ = parse_waiting_offer(&jtext);
+            let _ = salvage_blocked_version(&jtext);
+            let _ = version_cmp(&jtext, "0.5.2");
+        }
+    }
+
+    #[test]
+    fn version_cmp_is_antisymmetric_and_canonical_equal() {
+        // Property over a version grid, not single examples:
+        // cmp(a,b) is always the reverse of cmp(b,a), equal
+        // spellings of one version compare Equal, and
+        // is_newer agrees with the comparison.
+        let versions = [
+            "0.5.2",
+            "v0.5.2",
+            "0.5.2.0",
+            "0.5.10",
+            "0.6.0",
+            "0.6.0-beta.1",
+            "0.6.0-beta.2",
+            "0.6.0-rc.1",
+            "1.0.0",
+            "0.5.2+build",
+            "2.0",
+            "0.0.1",
+        ];
+        for a in versions {
+            for b in versions {
+                let ab = version_cmp(a, b);
+                assert_eq!(ab, version_cmp(b, a).map(|o| o.reverse()), "{a} vs {b}");
+                assert_eq!(
+                    is_newer(a, b),
+                    ab == Some(std::cmp::Ordering::Greater),
+                    "is_newer {a} over {b}"
+                );
+            }
+            assert_eq!(version_cmp(a, a), Some(std::cmp::Ordering::Equal));
+        }
+        assert!(versions_equal("0.5.2", "v0.5.2.0"));
+        assert!(!versions_equal("0.5.2", "0.5.2-beta"));
+    }
+
+    #[test]
+    fn soak_verdict_matrix_matches_the_documented_order() {
+        // Full cross product: release relation x draft x
+        // prerelease flag x blocked x dismissed x manual,
+        // against stable and prerelease currents. The oracle
+        // is the documented rule, restated: Offer iff
+        // strictly newer, not draft, prerelease only to a
+        // prerelease copy, blocked only stops automatic
+        // checks, dismissed stops everything.
+        let currents = ["0.5.2", "0.5.2-beta.1"];
+        let releases = [
+            "0.5.1",        // older
+            "0.5.2",        // equal
+            "v0.5.2.0",     // equal, other spelling
+            "0.5.2+build",  // equal, build metadata
+            "0.5.3",        // newer
+            "0.6.0-beta.1", // newer prerelease
+            "0.5.2-beta.2", // newer than beta.1, older than stable
+            "not-a-version",
+            "",
+        ];
+        for current in currents {
+            for version in releases {
+                for draft in [false, true] {
+                    for prerelease in [false, true] {
+                        let release = Release {
+                            version: version.into(),
+                            notes: String::new(),
+                            html_url: String::new(),
+                            asset: None,
+                            draft,
+                            prerelease,
+                            checksum_error: None,
+                        };
+                        let newer = is_newer(version, current);
+                        let pre = release_is_prerelease(&release);
+                        let pre_ok = !pre || is_prerelease_version(current);
+                        assert_eq!(
+                            update_offered(&release, current),
+                            newer && !draft && pre_ok,
+                            "offered: {version} over {current} draft {draft} pre {prerelease}"
+                        );
+                        for blocked in ["", version, "0.9.9"] {
+                            for dismissed in ["", version, "0.9.9"] {
+                                for manual in [false, true] {
+                                    let expect_offer = newer
+                                        && !draft
+                                        && pre_ok
+                                        && (manual || !versions_equal(version, blocked))
+                                        && !versions_equal(version, dismissed);
+                                    let verdict = check_verdict_kind(
+                                        &release, current, blocked, dismissed, manual,
+                                    );
+                                    assert_eq!(
+                                        verdict == CheckVerdict::Offer,
+                                        expect_offer,
+                                        "verdict: {version} over {current} draft {draft} \
+                                         pre {prerelease} blocked {blocked:?} \
+                                         dismissed {dismissed:?} manual {manual}"
+                                    );
+                                    // Install guard is the same
+                                    // decision, with the suffix.
+                                    match install_guard_kind(
+                                        &release, current, blocked, dismissed, manual,
+                                    ) {
+                                        Ok(()) => assert!(expect_offer),
+                                        Err(m) => {
+                                            assert!(!expect_offer);
+                                            assert!(m.ends_with("Nothing was installed."), "{m}");
+                                        }
+                                    }
+                                    if !manual {
+                                        assert_eq!(
+                                            check_verdict(&release, current, blocked, dismissed),
+                                            verdict
+                                        );
+                                    }
+                                    // Dismissal is never
+                                    // overridden, blocked only
+                                    // by manual: flipping manual
+                                    // can only turn a blocked
+                                    // refusal into an offer.
+                                    if manual && verdict == CheckVerdict::Offer {
+                                        let auto = check_verdict_kind(
+                                            &release, current, blocked, dismissed, false,
+                                        );
+                                        assert!(
+                                            auto == CheckVerdict::Offer
+                                                || versions_equal(version, blocked),
+                                            "manual offered what auto refused unblocked"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Banner/badge agree with dismissal under every
+        // spelling of the same version.
+        for dismissed in ["0.6.0", "v0.6.0.0", "0.6.0+build"] {
+            assert!(!update_badge_visible(Some("0.6.0"), dismissed));
+            assert!(!update_banner_visible(
+                Some("0.6.0"),
+                dismissed,
+                "",
+                true,
+                true
+            ));
+        }
+        assert!(update_badge_visible(Some("0.6.0"), "0.6.1"));
+        assert!(!update_badge_visible(None, ""));
+        assert!(!update_banner_visible(
+            Some("0.6.0"),
+            "",
+            "v0.6.0",
+            true,
+            true
+        ));
+        assert!(!update_banner_visible(Some("0.6.0"), "", "", false, false));
+        assert!(update_banner_visible(Some("0.6.0"), "", "", false, true));
+    }
+
+    #[test]
+    fn soak_journal_round_trip_grid() {
+        // Every field combination that serialize can emit
+        // parses back to itself (sha already lowercase, as
+        // the parser normalizes it), and applies_to binds
+        // exactly to its exe under path respellings.
+        let paths = [
+            "c:\\tools\\Airo.exe",
+            "C:\\Program Files\\Airo\\Airo.exe",
+            "c:\\t\\üñïçödé Airo.exe",
+            "d:/x/Airo.exe",
+        ];
+        for exe in paths {
+            for attempts in [0u32, 1, 3, u32::MAX] {
+                for confirmed in [false, true] {
+                    for pending in [false, true] {
+                        for swap in [
+                            swap_phase::PREPARED,
+                            swap_phase::SWAPPING,
+                            swap_phase::LANDED,
+                        ] {
+                            let mut j = Journal::new(exe.into(), "0.5.2".into(), "0.6.0".into());
+                            j.attempts = attempts;
+                            j.confirmed = confirmed;
+                            j.pending = pending;
+                            j.swap = swap;
+                            j.blocked_version = "0.5.9".into();
+                            j.staged_path = "c:\\tools\\Airo.new.exe".into();
+                            j.staged_sha256 = "ab".repeat(32);
+                            j.staged_size = u64::MAX;
+                            j.staged_at = u64::MAX;
+                            let text = j.serialize();
+                            assert_eq!(Journal::parse(&text), Some(j.clone()), "{text}");
+                            // CRLF line endings parse the same.
+                            assert_eq!(
+                                Journal::parse(&text.replace('\n', "\r\n")),
+                                Some(j.clone())
+                            );
+                            assert!(j.applies_to(exe));
+                            assert!(j.applies_to(&exe.to_uppercase()));
+                            assert!(!j.applies_to("c:\\other\\Airo.exe"));
+                            assert!(!j.applies_to(""));
+                        }
+                    }
+                }
+            }
+        }
+        // Uppercase sha normalizes once, then is a fixed point.
+        let mut j = Journal::new("c:\\Airo.exe".into(), "0.5.2".into(), "0.6.0".into());
+        j.staged_sha256 = "AB".repeat(32);
+        let parsed = Journal::parse(&j.serialize()).unwrap();
+        assert_eq!(parsed.staged_sha256, "ab".repeat(32));
+        assert_eq!(Journal::parse(&parsed.serialize()), Some(parsed));
+        // Any single-line corruption of a valid journal
+        // either fails to parse or round-trips exactly.
+        let seed = Journal::new("c:\\Airo.exe".into(), "0.5.2".into(), "0.6.0".into()).serialize();
+        for at in 0..seed.len() {
+            for val in [b'0', b'9', b' ', b'\n', b'x', 0x7f] {
+                let mut bytes = seed.clone().into_bytes();
+                bytes[at] = val;
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(j) = Journal::parse(&text) {
+                    assert_eq!(Journal::parse(&j.serialize()), Some(j), "at {at} val {val}");
+                }
+            }
         }
     }
 }

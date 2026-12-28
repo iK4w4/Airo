@@ -29,13 +29,25 @@ used against other people's machines before a fix is out.
   be read is kept beside the new one as `airo.cfg.bak` or
   `airo-usage.txt.bak`. These files contain app names and file
   paths from your PC. Anyone who can read that folder can read
-  them, and anyone who can write to it can change them.
+  them, and anyone who can write to it can change them. Two
+  things can also live under `%LOCALAPPDATA%\Airo\` instead:
+  the Game Boost restore points (`airo-tweaks.bak`, when the
+  exe folder is read-only) and the extracted packet driver
+  (`engine\`, when beside the exe will not take it) — the
+  known-folder path Windows reports is used, never an
+  environment variable, and a junction planted at that folder
+  is never followed. If Airo cannot learn its own folder, it
+  reads, writes and deletes nothing in the working folder it
+  inherited: a settings file planted there is never obeyed,
+  and settings saving stays blocked instead.
 - Auto-update (on by default, switchable in the ⋯ menu) makes
   exactly two kinds of request, both plain HTTPS on port 443 to
   an exact host allowlist — `api.github.com`, `github.com`,
   `objects.githubusercontent.com` and
   `release-assets.githubusercontent.com` — and every redirect is
-  checked against the same list before it is followed. The check
+  checked against the same list before it is followed. Like
+  other Windows apps, the request goes through your Windows
+  proxy settings when you have a proxy configured. The check
   asks GitHub for this repository's public release list, naming
   only Airo and its version. Nothing downloads until you click
   **Install**; then the plain `Airo.exe` release asset is
@@ -51,8 +63,11 @@ used against other people's machines before a fix is out.
   copy has started cleanly; if it cannot, Airo rolls back to the
   previous exe and keeps the failed one aside as
   `Airo.exe.failed`. An unreadable journal is kept aside as
-  `airo-update.txt.corrupt`, and `airo-update.lock` exists only
-  while an update step runs. A waiting offer is remembered in
+  `airo-update.txt.corrupt`, and `airo-update.lock` exists while an update step runs; one
+  left behind by a killed step is broken once its holder is
+  proven gone — an empty lock, from a kill in the moment it
+  was created, after a short wait instead of the full stale
+  window. A waiting offer is remembered in
   `airo-update.offer`, failed starts fall back to
   `airo-update.attempts` if the journal cannot be written, and
   `airo-update.new.marker` proves a staged exe is Airo's own. The journal records the exe's own

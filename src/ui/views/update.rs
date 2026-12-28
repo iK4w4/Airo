@@ -160,15 +160,18 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, phase: &UpdatePhase, scroll
 
     p.text(lay.title, &title, p.fonts.title, theme::TEXT);
     p.text_wrap(lay.subtitle, &subtitle, p.fonts.small, theme::FAINT);
+    // Ellipsized subtitle / error text keeps its full
+    // wording one hover — or one Tab — away, as an
+    // informational stop after the dialog's buttons.
     if lay.subtitle.h > 0 && lay.subtitle.h < subtitle_h {
-        ui.push(lay.subtitle, Act::None);
+        ui.push(lay.subtitle, Act::Info("update-subtitle"));
         ui.tip(subtitle.clone());
     }
     if let Some(message) = &error_message {
         if lay.error.h > 0 {
             p.text_wrap(lay.error, message, p.fonts.small, theme::BAD);
             if lay.error.h < error_h {
-                ui.push(lay.error, Act::None);
+                ui.push(lay.error, Act::Info("update-error"));
                 ui.tip(message.clone());
             }
         }

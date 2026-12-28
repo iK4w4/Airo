@@ -161,7 +161,7 @@ pub fn cap_fair<T>(rows: Vec<T>, cap: usize, key: impl Fn(&T) -> &str) -> Vec<T>
     if rows.len() <= cap {
         return rows;
     }
-    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen: crate::core::hash::FxMap<&str, usize> = crate::core::hash::FxMap::default();
     let mut rank: Vec<usize> = Vec::with_capacity(rows.len());
     for r in &rows {
         let n = seen.entry(key(r)).or_insert(0);
@@ -191,8 +191,10 @@ pub fn hold_order<T>(rows: &mut [T], frozen: &[String], key: impl Fn(&T) -> &str
     if rows.len() < 2 || frozen.is_empty() {
         return;
     }
-    let mut pos: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(frozen.len());
+    // FxMap: rebuilt per repaint over capped snapshot rows;
+    // SipHash was half the cost (see core::hash).
+    let mut pos: crate::core::hash::FxMap<&str, usize> =
+        crate::core::hash::FxMap::with_capacity_and_hasher(frozen.len(), Default::default());
     for (i, p) in frozen.iter().enumerate() {
         // First occurrence wins, as a linear position() did.
         pos.entry(p.as_str()).or_insert(i);

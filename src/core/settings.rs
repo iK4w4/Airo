@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 
 use crate::core::attrib::is_rule_path;
-use crate::core::codec::{dehex, hex};
+#[cfg(test)]
+use crate::core::codec::hex;
+use crate::core::codec::{dehex, push_hex};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Mode {
@@ -532,69 +534,82 @@ pub fn serialize(s: &State) -> String {
 /// is applied at write time and noted here; profile names
 /// are refused earlier, in save_profile and the prompt.
 pub fn serialize_with(s: &State, unknown: &[String]) -> String {
+    use std::fmt::Write as _;
     let path_ok = |path: &str| path.len() <= MAX_PATH_LEN;
     let name_ok = |name: &str| name.len() <= MAX_PROFILE_NAME_LEN;
-    let mut out = String::from("airo 2\n");
+    // Written in place with write!/push_hex and sorted by
+    // reference: a format! allocation per line, a hex String
+    // per path and a deep clone of every profile made a
+    // 100-rule save 380 us, then 62 us after the hex table
+    // (bench, Wave2 Lane F). The bytes are unchanged.
+    let mut out =
+        String::with_capacity(512 + (s.modes.len() + s.limits.len() + s.blocked.len()) * 96);
+    out.push_str("airo 2\n");
     let st = &s.settings;
-    out.push_str(&format!("set tray {}\n", st.tray as u8));
-    out.push_str(&format!("set limit_kb {}\n", st.limit_kb));
-    out.push_str(&format!("set focus {}\n", st.focus as u8));
-    out.push_str(&format!("set guard {}\n", st.guard as u8));
-    out.push_str(&format!("set zoom {}\n", st.zoom));
-    out.push_str(&format!("set autoboost {}\n", st.autoboost as u8));
-    out.push_str(&format!("set budget_mb {}\n", st.budget_mb));
+    let _ = writeln!(out, "set tray {}", st.tray as u8);
+    let _ = writeln!(out, "set limit_kb {}", st.limit_kb);
+    let _ = writeln!(out, "set focus {}", st.focus as u8);
+    let _ = writeln!(out, "set guard {}", st.guard as u8);
+    let _ = writeln!(out, "set zoom {}", st.zoom);
+    let _ = writeln!(out, "set autoboost {}", st.autoboost as u8);
+    let _ = writeln!(out, "set budget_mb {}", st.budget_mb);
     if !st.profile.is_empty() && name_ok(&st.profile) {
-        out.push_str(&format!("set profile {}\n", hex(&st.profile)));
+        out.push_str("set profile ");
+        push_hex(&mut out, &st.profile);
+        out.push('\n');
     }
-    out.push_str(&format!(
-        "set sort {} {}\n",
-        st.sort.word(),
-        st.sort_desc as u8
-    ));
-    out.push_str(&format!("set update_check {}\n", st.update_check as u8));
+    let _ = writeln!(out, "set sort {} {}", st.sort.word(), st.sort_desc as u8);
+    let _ = writeln!(out, "set update_check {}", st.update_check as u8);
     // Canonical on disk: 0.4.1.0 and 0.4.1 are one version,
     // and the file says so. A value that does not parse is
     // written verbatim rather than silently dropped.
     let canonical =
         |v: &str| crate::core::update::canonical_version(v).unwrap_or_else(|| v.to_string());
-    if !st.update_dismissed.is_empty() && canonical(&st.update_dismissed).len() <= 256 {
-        out.push_str(&format!(
-            "set update_dismissed {}\n",
-            hex(&canonical(&st.update_dismissed))
-        ));
+    for (key, value) in [
+        ("update_dismissed", &st.update_dismissed),
+        ("update_later", &st.update_later),
+    ] {
+        if !value.is_empty() {
+            let value = canonical(value);
+            if value.len() <= 256 {
+                let _ = write!(out, "set {key} ");
+                push_hex(&mut out, &value);
+                out.push('\n');
+            }
+        }
     }
-    if !st.update_later.is_empty() && canonical(&st.update_later).len() <= 256 {
-        out.push_str(&format!(
-            "set update_later {}\n",
-            hex(&canonical(&st.update_later))
-        ));
-    }
-    out.push_str(&format!("set update_last_check {}\n", st.update_last_check));
+    let _ = writeln!(out, "set update_last_check {}", st.update_last_check);
     let mut modes: Vec<_> = s.modes.iter().collect();
     modes.sort();
     for (path, mode) in modes {
         if *mode == Mode::Free || !path_ok(path) {
             continue;
         }
-        out.push_str(&format!("mode {} {}\n", hex(path), mode.word()));
+        out.push_str("mode ");
+        push_hex(&mut out, path);
+        let _ = writeln!(out, " {}", mode.word());
     }
     let mut limits: Vec<_> = s.limits.iter().collect();
     limits.sort();
     for (path, kb) in limits {
         if path_ok(path) {
-            out.push_str(&format!("limit {} {kb}\n", hex(path)));
+            out.push_str("limit ");
+            push_hex(&mut out, path);
+            let _ = writeln!(out, " {kb}");
         }
     }
     let mut blocked: Vec<_> = s.blocked.keys().collect();
     blocked.sort();
     for path in blocked {
         if path_ok(path) {
-            out.push_str(&format!("block {}\n", hex(path)));
+            out.push_str("block ");
+            push_hex(&mut out, path);
+            out.push('\n');
         }
     }
-    let mut profiles = s.profiles.clone();
+    let mut profiles: Vec<&Profile> = s.profiles.iter().collect();
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
-    for p in &profiles {
+    for p in profiles {
         if !name_ok(&p.name) {
             continue;
         }
@@ -615,86 +630,101 @@ pub fn serialize_with(s: &State, unknown: &[String]) -> String {
             // An empty profile is still a profile ("no rules");
             // without a marker line it would vanish on reload
             // while settings.profile still names it.
-            out.push_str(&format!("profile {} empty\n", hex(&p.name)));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            out.push_str(" empty\n");
         }
         for (path, mode) in &p.modes {
             if *mode == Mode::Free || !path_ok(path) {
                 continue;
             }
-            out.push_str(&format!(
-                "profile {} mode {} {}\n",
-                hex(&p.name),
-                hex(path),
-                mode.word()
-            ));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            out.push_str(" mode ");
+            push_hex(&mut out, path);
+            let _ = writeln!(out, " {}", mode.word());
         }
         for path in &p.blocked {
             if path_ok(path) {
-                out.push_str(&format!("profile {} block {}\n", hex(&p.name), hex(path)));
+                out.push_str("profile ");
+                push_hex(&mut out, &p.name);
+                out.push_str(" block ");
+                push_hex(&mut out, path);
+                out.push('\n');
             }
         }
         for (path, kb) in &p.limits {
             if path_ok(path) {
-                out.push_str(&format!(
-                    "profile {} limit {} {}\n",
-                    hex(&p.name),
-                    hex(path),
-                    kb
-                ));
+                out.push_str("profile ");
+                push_hex(&mut out, &p.name);
+                out.push_str(" limit ");
+                push_hex(&mut out, path);
+                let _ = writeln!(out, " {kb}");
             }
         }
         if let Some(kb) = p.limit_kb {
-            out.push_str(&format!("profile {} rate {}\n", hex(&p.name), kb));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            let _ = writeln!(out, " rate {kb}");
         }
         if let Some(on) = p.focus {
-            out.push_str(&format!("profile {} focus {}\n", hex(&p.name), on as u8));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            let _ = writeln!(out, " focus {}", on as u8);
         }
         if let Some(on) = p.guard {
-            out.push_str(&format!("profile {} guard {}\n", hex(&p.name), on as u8));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            let _ = writeln!(out, " guard {}", on as u8);
         }
         if let Some(on) = p.autoboost {
-            out.push_str(&format!(
-                "profile {} autoboost {}\n",
-                hex(&p.name),
-                on as u8
-            ));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            let _ = writeln!(out, " autoboost {}", on as u8);
         }
         if let Some(schedules) = &p.schedules {
             // The marker separates "captured, none" from a
             // profile written before schedules were captured.
-            out.push_str(&format!("profile {} schedules\n", hex(&p.name)));
+            out.push_str("profile ");
+            push_hex(&mut out, &p.name);
+            out.push_str(" schedules\n");
             for sc in schedules {
                 if !path_ok(&sc.path) {
                     continue;
                 }
-                out.push_str(&format!(
-                    "profile {} sched {} {} {} {} {} {}\n",
-                    hex(&p.name),
-                    hex(&sc.path),
+                out.push_str("profile ");
+                push_hex(&mut out, &p.name);
+                out.push_str(" sched ");
+                push_hex(&mut out, &sc.path);
+                let _ = writeln!(
+                    out,
+                    " {} {} {} {} {}",
                     sc.mode.word(),
                     sc.start_min,
                     sc.end_min,
                     sc.days,
                     sc.enabled as u8
-                ));
+                );
             }
         }
     }
-    let mut scheds = s.schedules.clone();
+    let mut scheds: Vec<&Schedule> = s.schedules.iter().collect();
     scheds.sort_by(|a, b| a.path.cmp(&b.path).then(a.start_min.cmp(&b.start_min)));
-    for sc in &scheds {
+    for sc in scheds {
         if !path_ok(&sc.path) {
             continue;
         }
-        out.push_str(&format!(
-            "sched {} {} {} {} {} {}\n",
-            hex(&sc.path),
+        out.push_str("sched ");
+        push_hex(&mut out, &sc.path);
+        let _ = writeln!(
+            out,
+            " {} {} {} {} {}",
             sc.mode.word(),
             sc.start_min,
             sc.end_min,
             sc.days,
             sc.enabled as u8
-        ));
+        );
     }
     for line in unknown {
         out.push_str(line);
@@ -731,7 +761,11 @@ pub const MAX_UNKNOWN_LINES: usize = 32_768;
 /// in a file unelevated software can write, so a UNC line is
 /// kept verbatim and not enforced, exactly like a relative
 /// one. The \\?\ drive form is local and stays enforced.
-fn rule_path(path: &str) -> bool {
+/// Public for the save choke point: a live rule this
+/// predicate refuses (a UNC or relative path a running app
+/// reported) applies now and goes inert after a restart,
+/// and that must be said, not silent.
+pub fn rule_path(path: &str) -> bool {
     path.len() <= MAX_PATH_LEN
         && is_rule_path(path)
         && !(path.starts_with("\\\\") && !path.starts_with("\\\\?\\"))
@@ -2260,5 +2294,289 @@ mod tests {
         let (s, unknown) = parse_full(&format!("profile {} empty\n", hex(&name)));
         assert_eq!(s.profiles.len(), 1);
         assert!(unknown.is_empty());
+    }
+
+    // Deterministic mutation fuzz (Wave2 Lane F): the parsers
+    // read files/network text an elevated process must never
+    // crash on. A fixed-seed xorshift mutates a valid seed —
+    // replace, insert, delete, truncate, duplicate a line —
+    // and every result must parse without panicking and
+    // reach a serialize fixed point. No new dependency, and
+    // a failure reproduces from the seed alone.
+    fn mutate(seed: &str, rng: &mut u64) -> String {
+        fn next(rng: &mut u64) -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        }
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', '9', ' ', '\t', '\n', ':', '-', '_', '.', '/', '\\', '"', '{', '}', '[',
+            ']', ',', '=', '+', '\u{20ac}', '\u{0}', '\u{7f}',
+        ];
+        let mut chars: Vec<char> = seed.chars().collect();
+        for _ in 0..1 + next(rng) % 6 {
+            if chars.is_empty() {
+                break;
+            }
+            let at = (next(rng) as usize) % chars.len();
+            match next(rng) % 5 {
+                0 => chars[at] = ALPHABET[(next(rng) as usize) % ALPHABET.len()],
+                1 => chars.insert(at, ALPHABET[(next(rng) as usize) % ALPHABET.len()]),
+                2 => {
+                    chars.remove(at);
+                }
+                3 => chars.truncate(at),
+                _ => {
+                    // Duplicate the line holding `at`.
+                    let start = chars[..at]
+                        .iter()
+                        .rposition(|c| *c == '\n')
+                        .map_or(0, |i| i + 1);
+                    let end = chars[at..]
+                        .iter()
+                        .position(|c| *c == '\n')
+                        .map_or(chars.len(), |i| at + i + 1);
+                    let line: Vec<char> = chars[start..end].to_vec();
+                    for (k, c) in line.into_iter().enumerate() {
+                        chars.insert(end + k, c);
+                    }
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn mutated_config_never_panics_and_round_trips_to_a_fixed_point() {
+        let mut s = State::default();
+        s.modes.insert("c:\\a.exe".into(), Mode::Boost);
+        s.modes.insert("c:\\b.exe".into(), Mode::Limit);
+        s.limits.insert("c:\\b.exe".into(), 250);
+        s.blocked.insert("c:\\z.exe".into(), ());
+        s.settings.profile = "Gaming".into();
+        let seed = format!("{}future key value\n", serialize(&s));
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..4000 {
+            let text = mutate(&seed, &mut rng);
+            let (state, unknown) = parse_full(&text);
+            let once = serialize_with(&state, &unknown);
+            let (state2, unknown2) = parse_full(&once);
+            let twice = serialize_with(&state2, &unknown2);
+            assert_eq!(once, twice, "iteration {i}, input {text:?}");
+            // The recovery wrapper over the same bytes too.
+            let _ =
+                crate::core::config::recover(crate::core::config::Read::Bytes(text.into_bytes()));
+        }
+    }
+
+    #[test]
+    fn soak_generated_states_round_trip_exactly() {
+        // Random sane states across every field: serialize
+        // then parse must give the same state and no
+        // unknown lines (the exact-shape contract).
+        fn next(rng: &mut u64) -> u64 {
+            let mut x = *rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        let sorts = [
+            SortKey::Name,
+            SortKey::Down,
+            SortKey::Up,
+            SortKey::Session,
+            SortKey::Total,
+        ];
+        for seed in 1..=6u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            for iter in 0..300 {
+                let mut s = State::default();
+                let st = &mut s.settings;
+                st.tray = next(&mut rng).is_multiple_of(2);
+                st.limit_kb = 10 + (next(&mut rng) % 99_991) as u32;
+                st.focus = next(&mut rng).is_multiple_of(2);
+                st.guard = next(&mut rng).is_multiple_of(2);
+                st.zoom = 80 + (next(&mut rng) % 121) as u32;
+                st.autoboost = next(&mut rng).is_multiple_of(2);
+                st.budget_mb = (next(&mut rng) % 1_000_000) as u32;
+                st.sort = sorts[(next(&mut rng) % 5) as usize];
+                st.sort_desc = next(&mut rng).is_multiple_of(2);
+                st.update_check = next(&mut rng).is_multiple_of(2);
+                st.update_dismissed = if next(&mut rng).is_multiple_of(2) {
+                    format!("0.{}.{}", next(&mut rng) % 20, next(&mut rng) % 20)
+                } else {
+                    String::new()
+                };
+                st.update_later = if next(&mut rng).is_multiple_of(2) {
+                    format!("1.{}.0-beta.{}", next(&mut rng) % 20, next(&mut rng) % 9)
+                } else {
+                    String::new()
+                };
+                st.update_last_check = next(&mut rng) % 2_000_000_000;
+                let n_apps = (next(&mut rng) % 12) as usize;
+                for i in 0..n_apps {
+                    let path = format!("c:\\apps\\app{i}.exe");
+                    match next(&mut rng) % 4 {
+                        0 => {
+                            s.modes.insert(path, Mode::Boost);
+                        }
+                        1 => {
+                            s.modes.insert(path.clone(), Mode::Limit);
+                            s.limits.insert(path, 10 + (next(&mut rng) % 10_000) as u32);
+                        }
+                        2 => {
+                            s.blocked.insert(path, ());
+                        }
+                        _ => {}
+                    }
+                }
+                let n_sched = (next(&mut rng) % 4) as usize;
+                for i in 0..n_sched {
+                    // start == end is deliberately not a
+                    // canonical schedule: parse keeps such a
+                    // line verbatim instead of enforcing an
+                    // empty window.
+                    let start_min = (next(&mut rng) % 1440) as u16;
+                    let mut end_min = (next(&mut rng) % 1441) as u16;
+                    if end_min == start_min {
+                        end_min = (end_min + 1) % 1441;
+                    }
+                    s.schedules.push(Schedule {
+                        path: format!("c:\\apps\\sched{i}.exe"),
+                        mode: if next(&mut rng).is_multiple_of(2) {
+                            Mode::Boost
+                        } else {
+                            Mode::Limit
+                        },
+                        start_min,
+                        end_min,
+                        days: (next(&mut rng) % 128) as u8,
+                        enabled: next(&mut rng).is_multiple_of(2),
+                    });
+                }
+                s.schedules
+                    .sort_by(|a, b| a.path.cmp(&b.path).then(a.start_min.cmp(&b.start_min)));
+                let n_prof = (next(&mut rng) % 4) as usize;
+                for i in 0..n_prof {
+                    let mut p = Profile {
+                        name: format!("Profile {i} ü"),
+                        ..Profile::default()
+                    };
+                    if next(&mut rng).is_multiple_of(2) {
+                        p.modes.push((format!("c:\\p{i}\\a.exe"), Mode::Boost));
+                        p.blocked.push(format!("c:\\p{i}\\b.exe"));
+                        p.limits.push((
+                            format!("c:\\p{i}\\c.exe"),
+                            10 + (next(&mut rng) % 5000) as u32,
+                        ));
+                    }
+                    p.limit_kb = (next(&mut rng).is_multiple_of(2))
+                        .then(|| 10 + (next(&mut rng) % 99_991) as u32);
+                    p.focus = (next(&mut rng).is_multiple_of(2))
+                        .then(|| next(&mut rng).is_multiple_of(2));
+                    p.guard = (next(&mut rng).is_multiple_of(2))
+                        .then(|| next(&mut rng).is_multiple_of(2));
+                    p.autoboost = (next(&mut rng).is_multiple_of(2))
+                        .then(|| next(&mut rng).is_multiple_of(2));
+                    p.schedules = match next(&mut rng) % 3 {
+                        0 => None,
+                        1 => Some(Vec::new()),
+                        _ => Some(vec![Schedule {
+                            path: format!("c:\\p{i}\\s.exe"),
+                            mode: Mode::Limit,
+                            start_min: 60,
+                            end_min: 120,
+                            days: 0x1f,
+                            enabled: true,
+                        }]),
+                    };
+                    s.profiles.push(p);
+                }
+                if n_prof > 0 && next(&mut rng).is_multiple_of(2) {
+                    s.settings.profile = s.profiles[0].name.clone();
+                }
+                let text = serialize(&s);
+                let (back, unknown) = parse_full(&text);
+                assert!(
+                    unknown.is_empty(),
+                    "seed {seed} iter {iter}: {unknown:?}\n{text}"
+                );
+                assert_eq!(back, s, "seed {seed} iter {iter}\n{text}");
+                // Schedule activity is a pure function of the
+                // minute grid: never panics, wrap windows
+                // belong to their start day.
+                for sc in &s.schedules {
+                    for wd in 0..9u8 {
+                        for minute in [0u16, 59, 720, 1439, 1440, u16::MAX] {
+                            let _ = sc.active(wd, minute);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_mutated_rich_config_fixed_point_more_seeds() {
+        // The existing mutation soak, widened: a seed with
+        // profiles, schedules and unknown lines, four more
+        // RNG seeds, and the recovery verdict checked
+        // against the parse it wraps.
+        let mut s = State::default();
+        s.modes.insert("c:\\a.exe".into(), Mode::Boost);
+        s.limits.insert("c:\\b.exe".into(), 250);
+        s.blocked.insert("c:\\z.exe".into(), ());
+        s.settings.profile = "Gaming".into();
+        s.profiles.push(Profile {
+            name: "Gaming".into(),
+            modes: vec![("c:\\a.exe".into(), Mode::Boost)],
+            limit_kb: Some(500),
+            schedules: Some(vec![Schedule {
+                path: "c:\\a.exe".into(),
+                mode: Mode::Limit,
+                start_min: 1320,
+                end_min: 360,
+                days: 0x60,
+                enabled: true,
+            }]),
+            ..Profile::default()
+        });
+        s.schedules.push(Schedule {
+            path: "c:\\b.exe".into(),
+            mode: Mode::Boost,
+            start_min: 540,
+            end_min: 1020,
+            days: 0x1f,
+            enabled: false,
+        });
+        let seed = format!("{}future key value\n", serialize(&s));
+        for seed_no in 1..=4u64 {
+            let mut rng = seed_no.wrapping_mul(0x1234_5678_9abc_def1) | 1;
+            for i in 0..4_000 {
+                let text = mutate(&seed, &mut rng);
+                let (state, unknown) = parse_full(&text);
+                let once = serialize_with(&state, &unknown);
+                let (state2, unknown2) = parse_full(&once);
+                assert_eq!(
+                    serialize_with(&state2, &unknown2),
+                    once,
+                    "seed {seed_no} iteration {i}, input {text:?}"
+                );
+                let loaded = crate::core::config::recover(crate::core::config::Read::Bytes(
+                    text.clone().into_bytes(),
+                ));
+                // Recovery never blocks a save on bytes it
+                // could read, and a Partial count is the
+                // unknown-line count.
+                assert!(!loaded.save_blocked());
+                if let crate::core::config::Loaded::Partial(_, n) = loaded {
+                    assert_eq!(n, unknown.len(), "seed {seed_no} iteration {i}");
+                    assert!(!loaded.needs_backup());
+                }
+            }
+        }
     }
 }

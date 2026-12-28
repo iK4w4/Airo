@@ -79,7 +79,21 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         if ihl < 20 || p.len() < ihl {
             return None;
         }
-        let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+        // The length field bounds the packet, the buffer
+        // bounds the length field: bytes past the claimed
+        // total are link padding the stack ignores, and
+        // ports read from padding attribute (and seed the
+        // fragment cache) for a datagram that does not
+        // carry them; a claimed total past the buffer
+        // inflated payload the same way. Zero means the
+        // field was never filled in (offload), so the
+        // buffer is the only length there is.
+        let claimed = u16::from_be_bytes([p[2], p[3]]) as usize;
+        let total = if claimed == 0 {
+            p.len()
+        } else {
+            claimed.min(p.len())
+        };
         let frag = u16::from_be_bytes([p[6], p[7]]);
         // Only a nonzero fragment OFFSET means "not the first
         // fragment". The More-Fragments bit is set on a first
@@ -106,8 +120,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                 // passing it. An unfragmented packet this
                 // short stays unparseable and passes.
                 None if fragmented && (proto == 6 || proto == 17) => {
-                    let (sp, dp, has) = partial_ports(p, ihl);
-                    let fl = if proto == 6 && p.len() > ihl + 13 {
+                    let (sp, dp, has) = partial_ports(p, ihl, total);
+                    let fl = if proto == 6 && total > ihl + 13 {
                         p[ihl + 13]
                     } else {
                         0
@@ -142,28 +156,52 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             return None;
         }
         let plen = u16::from_be_bytes([p[4], p[5]]) as usize;
+        // Same length rule as v4: extension headers and
+        // ports must lie inside the claimed payload, not
+        // in padding past it. Zero is a jumbogram or an
+        // unfilled field; the buffer bounds it either way.
+        let total = if plen == 0 {
+            p.len()
+        } else {
+            (40 + plen).min(p.len())
+        };
         let mut next = p[6];
         let mut off = 40usize;
         let mut frag_id = 0u32;
         let mut fragmented = false;
+        let mut seen_frag = false;
         // Extension header chain.
         loop {
             match next {
                 0 | 43 | 60 => {
-                    if p.len() < off + 2 {
+                    if total < off + 2 {
                         return None;
                     }
                     next = p[off];
                     off += (p[off + 1] as usize + 1) * 8;
                 }
                 44 => {
-                    if p.len() < off + 8 {
+                    // One fragment header per packet: a
+                    // second is malformed, and walking it
+                    // overwrote the first header's ID (or
+                    // turned a first fragment into a later
+                    // one), seeding the fragment cache for
+                    // a datagram the stack will drop. Pass
+                    // it unparsed; the stack drops it too.
+                    if seen_frag || total < off + 8 {
                         return None;
                     }
+                    seen_frag = true;
                     next = p[off];
                     let frag = u16::from_be_bytes([p[off + 2], p[off + 3]]);
                     frag_id = u32::from_be_bytes([p[off + 4], p[off + 5], p[off + 6], p[off + 7]]);
-                    fragmented = true;
+                    // Offset zero with More-Fragments clear
+                    // is an atomic fragment: a whole
+                    // datagram, not a piece of one. It
+                    // must not seed the fragment cache, or
+                    // a later fragment reusing its ID
+                    // borrows this packet's ports.
+                    fragmented = frag & 0xfff9 != 0;
                     if frag & 0xfff8 != 0 {
                         let mut src = [0u8; 16];
                         let mut dst = [0u8; 16];
@@ -177,7 +215,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                             sport: 0,
                             dport: 0,
                             tcp_flags: 0,
-                            payload: plen.saturating_sub(off - 40),
+                            payload: total.saturating_sub(off + 8),
                             tos_off: 0, // traffic class spans bytes 0..1
                             cksum_off: 0,
                             ihl: 40,
@@ -191,7 +229,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                     off += 8;
                 }
                 51 => {
-                    if p.len() < off + 2 {
+                    if total < off + 2 {
                         return None;
                     }
                     next = p[off];
@@ -199,7 +237,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                 }
                 _ => break,
             }
-            if off > p.len() {
+            if off > total {
                 return None;
             }
         }
@@ -207,13 +245,12 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         let mut dst = [0u8; 16];
         src.copy_from_slice(&p[8..24]);
         dst.copy_from_slice(&p[24..40]);
-        let total = (40 + plen).min(p.len());
         let (sport, dport, tcp_flags, payload, has_ports) = match transport(p, off, next, total) {
             Some((sp, dp, fl, pl)) => (sp, dp, fl, pl, true),
             // Same tiny-first-fragment rule as v4.
             None if fragmented && (next == 6 || next == 17) => {
-                let (sp, dp, has) = partial_ports(p, off);
-                let fl = if next == 6 && p.len() > off + 13 {
+                let (sp, dp, has) = partial_ports(p, off, total);
+                let fl = if next == 6 && total > off + 13 {
                     p[off + 13]
                 } else {
                     0
@@ -247,8 +284,8 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
 
 /// Ports from a transport header cut short: readable
 /// exactly when four bytes are present.
-fn partial_ports(p: &[u8], off: usize) -> (u16, u16, bool) {
-    if p.len() >= off + 4 {
+fn partial_ports(p: &[u8], off: usize, total: usize) -> (u16, u16, bool) {
+    if total >= off + 4 {
         (
             u16::from_be_bytes([p[off], p[off + 1]]),
             u16::from_be_bytes([p[off + 2], p[off + 3]]),
@@ -262,7 +299,7 @@ fn partial_ports(p: &[u8], off: usize) -> (u16, u16, bool) {
 fn transport(p: &[u8], off: usize, proto: u8, total: usize) -> Option<(u16, u16, u8, usize)> {
     match proto {
         6 => {
-            if p.len() < off + 20 {
+            if total < off + 20 {
                 return None;
             }
             let sport = u16::from_be_bytes([p[off], p[off + 1]]);
@@ -279,7 +316,7 @@ fn transport(p: &[u8], off: usize, proto: u8, total: usize) -> Option<(u16, u16,
             Some((sport, dport, flags, payload))
         }
         17 => {
-            if p.len() < off + 8 {
+            if total < off + 8 {
                 return None;
             }
             let sport = u16::from_be_bytes([p[off], p[off + 1]]);
@@ -293,7 +330,10 @@ fn transport(p: &[u8], off: usize, proto: u8, total: usize) -> Option<(u16, u16,
 /// Set DSCP EF on the packet and fix the IPv4 header checksum.
 pub fn mark_ef(p: &mut [u8], info: &Pkt) {
     if !info.v6 {
-        if p.len() < info.ihl {
+        // Parsed packets always carry a sane ihl; a
+        // hand-built Pkt must not panic the marker (the
+        // checksum loop reads pairs up to ihl).
+        if info.ihl < 20 || !info.ihl.is_multiple_of(2) || p.len() < info.ihl {
             return;
         }
         p[1] = (p[1] & 0x03) | (46 << 2);
@@ -564,8 +604,283 @@ mod tests {
     }
 
     #[test]
+    fn the_length_field_bounds_the_packet_not_the_buffer() {
+        // Claimed total past the buffer: payload is what
+        // arrived, not what the field claims.
+        let mut b = v4_tcp(100);
+        b[2..4].copy_from_slice(&60_000u16.to_be_bytes());
+        assert_eq!(parse(&b).unwrap().payload, 100);
+        // Claimed total inside the transport header, with
+        // a full header sitting in the padding past it:
+        // the ports are padding the stack ignores, so the
+        // packet names nobody and stays unparseable.
+        let mut b = v4_tcp(100);
+        b[2..4].copy_from_slice(&24u16.to_be_bytes());
+        assert!(parse(&b).is_none());
+        // As a first fragment claiming only two transport
+        // bytes: portless, so the engine poisons it
+        // instead of seeding the cache from padding ports.
+        b[2..4].copy_from_slice(&22u16.to_be_bytes());
+        b[6] = 0x20;
+        let k = parse(&b).unwrap();
+        assert!(k.first_fragment && !k.has_ports);
+        // Four claimed transport bytes still name ports.
+        let mut b = v4_tcp(0);
+        b[2..4].copy_from_slice(&24u16.to_be_bytes());
+        b[6] = 0x20;
+        let k = parse(&b).unwrap();
+        assert!(k.has_ports && (k.sport, k.dport) == (1234, 80));
+        // Zero total is an unfilled field (offload): the
+        // buffer is the length, ports and payload real.
+        let mut b = v4_tcp(100);
+        b[2..4].copy_from_slice(&0u16.to_be_bytes());
+        let k = parse(&b).unwrap();
+        assert_eq!((k.sport, k.payload), (1234, 100));
+        // v6: payload length zero with a header in the
+        // buffer still parses from the buffer; a claimed
+        // length cutting the header off does not read
+        // ports from past it.
+        let mut p = vec![0u8; 40 + 20 + 10];
+        p[0] = 0x60;
+        p[6] = 6;
+        p[40..42].copy_from_slice(&5555u16.to_be_bytes());
+        p[42..44].copy_from_slice(&443u16.to_be_bytes());
+        p[52] = 0x50;
+        assert_eq!(parse(&p).unwrap().sport, 5555);
+        p[4..6].copy_from_slice(&4u16.to_be_bytes());
+        assert!(parse(&p).is_none());
+    }
+
+    #[test]
+    fn a_second_fragment_header_and_an_atomic_fragment_seed_nothing() {
+        // Two fragment headers: malformed. Walking the
+        // second overwrote the ID and seeded the cache
+        // for a datagram the stack drops.
+        let mut p = vec![0u8; 40 + 8 + 8 + 20];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&36u16.to_be_bytes());
+        p[6] = 44;
+        p[40] = 44; // next: another fragment header
+        p[43] = 0x01; // offset zero, M set
+        p[48] = 6; // next: tcp
+        p[51] = 0x01;
+        assert!(parse(&p).is_none());
+        // Atomic fragment (offset zero, M clear): a whole
+        // datagram. Ports parse, but it is not fragmented,
+        // so nothing seeds and no later fragment can
+        // borrow its ports by reusing the ID.
+        let mut p = vec![0u8; 40 + 8 + 20];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&28u16.to_be_bytes());
+        p[6] = 44;
+        p[40] = 6;
+        p[43] = 0x00;
+        p[48..50].copy_from_slice(&5555u16.to_be_bytes());
+        p[50..52].copy_from_slice(&443u16.to_be_bytes());
+        p[60] = 0x50;
+        let k = parse(&p).unwrap();
+        assert!(!k.fragmented && !k.first_fragment && k.has_ports);
+        assert_eq!((k.sport, k.dport), (5555, 443));
+    }
+
+    #[test]
     fn truncated_rejected() {
         assert!(parse(&[0u8; 5]).is_none());
         assert!(parse(&[]).is_none());
+    }
+
+    fn soak_rng(state: &mut u64) -> u64 {
+        // xorshift64*, deterministic across hosts.
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[test]
+    fn soak_random_buffers_never_panic_and_keep_invariants() {
+        // Many seeds, buffers biased toward v4/v6 headers so
+        // the walkers actually run instead of rejecting at
+        // the version nibble.
+        for seed in 1..=16u64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            for _ in 0..20_000 {
+                let len = (soak_rng(&mut rng) % 320) as usize;
+                let mut p = vec![0u8; len];
+                for b in p.iter_mut() {
+                    *b = soak_rng(&mut rng) as u8;
+                }
+                if len > 0 {
+                    match soak_rng(&mut rng) % 4 {
+                        0 => p[0] = 0x40 | (p[0] & 0x0f),
+                        1 => p[0] = 0x45,
+                        2 => p[0] = 0x60 | (p[0] & 0x0f),
+                        _ => {}
+                    }
+                }
+                if len > 9 && soak_rng(&mut rng).is_multiple_of(2) {
+                    p[9] = [6, 17, 1, 44][(soak_rng(&mut rng) % 4) as usize];
+                }
+                if len > 6 && soak_rng(&mut rng).is_multiple_of(2) {
+                    p[6] = [6, 17, 0, 43, 44, 51, 60][(soak_rng(&mut rng) % 7) as usize];
+                }
+                let Some(k) = parse(&p) else { continue };
+                assert!(!k.frag_poisoned, "parse never poisons: {p:02x?}");
+                assert!(k.payload <= p.len(), "payload past buffer: {k:?}");
+                if k.has_ports {
+                    assert!(k.proto == 6 || k.proto == 17, "ports for {k:?}");
+                } else {
+                    assert_eq!((k.sport, k.dport), (0, 0), "portless names ports: {k:?}");
+                }
+                if k.first_fragment {
+                    assert!(k.fragmented, "first but not fragmented: {k:?}");
+                }
+                if k.v6 {
+                    assert!(k.ihl >= 40 && k.cksum_off == 0, "{k:?}");
+                    assert_eq!(&k.src[..], &p[8..24]);
+                    assert_eq!(&k.dst[..], &p[24..40]);
+                } else {
+                    assert!((20..=60).contains(&k.ihl) && k.ihl % 4 == 0, "{k:?}");
+                    assert_eq!((k.tos_off, k.cksum_off), (1, 10));
+                    assert_eq!(&k.src[..4], &p[12..16]);
+                    assert_eq!(&k.dst[..4], &p[16..20]);
+                    assert!(k.src[4..].iter().all(|&b| b == 0));
+                    assert!(k.dst[4..].iter().all(|&b| b == 0));
+                    assert!(k.frag_id <= u16::MAX as u32);
+                }
+                // Marking a parsed packet: EF set, ECN kept,
+                // identity unchanged, second mark a no-op,
+                // v4 header checksum verifies.
+                let mut q = p.clone();
+                let ecn_before = if k.v6 {
+                    (q[1] >> 4) & 0x03
+                } else {
+                    q[1] & 0x03
+                };
+                mark_ef(&mut q, &k);
+                let (dscp, ecn) = if k.v6 {
+                    let tc = ((q[0] & 0x0f) << 4) | (q[1] >> 4);
+                    (tc >> 2, tc & 0x03)
+                } else {
+                    (q[1] >> 2, q[1] & 0x03)
+                };
+                assert_eq!((dscp, ecn), (46, ecn_before), "mark on {p:02x?}");
+                if !k.v6 {
+                    let mut sum = 0u32;
+                    for i in (0..k.ihl).step_by(2) {
+                        sum += u16::from_be_bytes([q[i], q[i + 1]]) as u32;
+                    }
+                    while sum >> 16 != 0 {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    assert_eq!(sum as u16, 0xffff, "checksum after mark: {q:02x?}");
+                }
+                assert_eq!(parse(&q), Some(k), "mark changed identity: {p:02x?}");
+                let once = q.clone();
+                mark_ef(&mut q, &k);
+                assert_eq!(q, once, "mark not idempotent");
+                // unmapped is a fixed point after one pass.
+                let (v6a, aa) = unmapped(k.v6, k.src);
+                assert_eq!(unmapped(v6a, aa), (v6a, aa));
+                if !v6a {
+                    assert!(aa[4..].iter().all(|&b| b == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_padding_past_the_claimed_length_changes_nothing() {
+        // Structured grid: every frag-bit pattern x proto x
+        // claimed length, then random padding appended past
+        // the claim must not move any parsed fact.
+        let mut rng = 0x51ab_cdef_1234_5678u64;
+        for proto in [6u8, 17, 1, 47] {
+            for frag in [0u16, 0x4000, 0x2000, 0x2001, 0x00b9, 0x1fff, 0x8000, 0xffff] {
+                for claimed in [0u16, 20, 24, 28, 40, 60, 140, 65_535] {
+                    let mut p = v4_tcp(100);
+                    p[9] = proto;
+                    p[6..8].copy_from_slice(&frag.to_be_bytes());
+                    p[2..4].copy_from_slice(&claimed.to_be_bytes());
+                    let before = parse(&p);
+                    if claimed == 0 || claimed as usize >= p.len() {
+                        continue; // buffer is the length here
+                    }
+                    let mut q = p.clone();
+                    for _ in 0..64 {
+                        q.push(soak_rng(&mut rng) as u8);
+                    }
+                    assert_eq!(
+                        parse(&q),
+                        before,
+                        "v4 padding moved parse: proto {proto} frag {frag:#x} claimed {claimed}"
+                    );
+                }
+            }
+        }
+        for next in [6u8, 17, 0, 43, 44, 51, 60, 59] {
+            for plen in [0u16, 4, 8, 16, 28, 38, 65_535] {
+                let mut p = vec![0u8; 40 + 38];
+                p[0] = 0x60;
+                p[4..6].copy_from_slice(&plen.to_be_bytes());
+                p[6] = next;
+                for (i, b) in p.iter_mut().enumerate().skip(40) {
+                    *b = (i * 37 % 251) as u8;
+                }
+                p[40] = 6;
+                p[52] = 0x50;
+                let before = parse(&p);
+                if plen == 0 || 40 + plen as usize >= p.len() {
+                    continue;
+                }
+                let mut q = p.clone();
+                for _ in 0..64 {
+                    q.push(soak_rng(&mut rng) as u8);
+                }
+                assert_eq!(
+                    parse(&q),
+                    before,
+                    "v6 padding moved parse: next {next} plen {plen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn soak_every_truncation_of_valid_packets_is_safe() {
+        // All prefixes of valid v4/v6/fragment packets, and
+        // all single-byte corruptions of their headers.
+        let mut frag = v4_tcp(50);
+        frag[6] = 0x20;
+        let mut v6 = vec![0u8; 40 + 8 + 20 + 30];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&58u16.to_be_bytes());
+        v6[6] = 44;
+        v6[40] = 6;
+        v6[43] = 0x01;
+        v6[60] = 0x50;
+        for base in [v4_tcp(50), frag, v6] {
+            for cut in 0..=base.len() {
+                if let Some(k) = parse(&base[..cut]) {
+                    assert!(k.payload <= cut);
+                    let mut q = base[..cut].to_vec();
+                    mark_ef(&mut q, &k); // must not panic
+                }
+            }
+            for at in 0..40.min(base.len()) {
+                for val in [0u8, 1, 0x45, 0x60, 0xff] {
+                    let mut p = base.clone();
+                    p[at] = val;
+                    if let Some(k) = parse(&p) {
+                        assert!(k.payload <= p.len());
+                        let mut q = p.clone();
+                        mark_ef(&mut q, &k);
+                        assert_eq!(parse(&q), Some(k));
+                    }
+                }
+            }
+        }
     }
 }

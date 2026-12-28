@@ -448,43 +448,15 @@ impl Tweaks {
                 .log_line("some tweak restore-point lines could not be read; kept as they were");
         }
         if any {
-            // Adapter settings only take effect when the driver
-            // restarts; find the adapters the snapshots belong to
-            // so the healed values apply now, not at next boot.
-            let mut guids: Vec<String> = Vec::new();
-            for id in [TweakId::NicPower, TweakId::IntMod] {
-                for s in self.snaps.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    if let Some(g) =
-                        super::nic::read(&s.key, "NetCfgInstanceId").and_then(|v| v.as_sz())
-                    {
-                        if !guids.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
-                            guids.push(g);
-                        }
-                    }
-                }
-            }
-            // Keep copies: if an adapter restart fails, the
-            // registry is healed but the running driver holds
-            // the tweak — the restore points must stay on disk
-            // for the next launch, not be erased here.
-            let saved_snaps = self.snaps.clone();
+            // restore() itself restarts every adapter its
+            // snapshots belong to and puts the restore points
+            // back when that restart fails. A second restart
+            // pass here only disconnected the adapter again;
+            // worse, when restore's restart failed and this
+            // one succeeded, the reinserted points stayed on
+            // disk and the heal repeated at every launch.
             for id in TWEAK_IDS {
                 let _ = self.restore(id, None);
-            }
-            let mut restart_failed = false;
-            for g in &guids {
-                if let Err(e) = super::nic::restart(g) {
-                    restart_failed = true;
-                    self.store
-                        .log_line(&format!("adapter restart after heal failed: {e}"));
-                }
-            }
-            if restart_failed {
-                for id in [TweakId::NicPower, TweakId::IntMod] {
-                    if let Some(snaps) = saved_snaps.get(&id) {
-                        self.snaps.entry(id).or_insert_with(|| snaps.clone());
-                    }
-                }
             }
             self.persist();
             self.store
@@ -749,7 +721,30 @@ impl Tweaks {
             }
         }
         if let Err(e) = super::nic::restart(guid) {
-            return Err(fail(self, e));
+            // A failed restart is not a clean rollback: the
+            // disable may have landed and the enable failed
+            // (adapter left disabled), or the driver may
+            // already hold the tweaked values. Rolling the
+            // registry back without restarting again could
+            // erase the restore point over both. Restart
+            // once more after the rollback, and only drop a
+            // fresh restore point when the rollback and that
+            // restart both prove clean — the settle-failure
+            // path below already worked this way.
+            let clean = rollback(&snaps);
+            match super::nic::restart(guid) {
+                Ok(()) if clean && fresh => {
+                    self.snaps.remove(&id);
+                    self.persist();
+                }
+                Ok(()) => {}
+                Err(re) => {
+                    return Err(format!(
+                        "{e}; rollback restart also failed: {re}; restore point kept"
+                    ));
+                }
+            }
+            return Err(e);
         }
         // Drivers can rewrite properties at init: settle, verify,
         // rewrite if needed, and verify after the last rewrite
@@ -1046,6 +1041,34 @@ impl Tweaks {
                             let proven = name
                                 .as_deref()
                                 .is_some_and(|n| crate::core::config::plan_dup_name_ok(&d, n));
+                            // A proven duplicate can be the
+                            // active plan with no original on
+                            // record (switched to by hand after
+                            // an earlier delete was refused).
+                            // Restore could then never finish:
+                            // Windows refuses to delete the
+                            // active scheme, and there was no
+                            // original to switch back to. Land
+                            // on Balanced first, exactly as
+                            // when the original is gone, then
+                            // delete the duplicate below.
+                            if proven
+                                && self.plan_orig.is_none()
+                                && active_scheme().as_ref() == Some(&d)
+                            {
+                                let rc = PowerSetActiveScheme(std::ptr::null_mut(), &BALANCED);
+                                if rc != 0
+                                    || active_scheme().as_ref() != Some(&guid_bytes(&BALANCED))
+                                {
+                                    dup_err = Some(format!(
+                                        "the duplicate power plan is still the active plan and Balanced could not be set ({rc}); left in place"
+                                    ));
+                                } else {
+                                    self.store.log_line(
+                                        "the duplicate power plan was active with no original on record; switched to Balanced",
+                                    );
+                                }
+                            }
                             if proven && active_scheme().as_ref() != Some(&d) {
                                 let (cleared, rc) = delete_dup(&g);
                                 if cleared {
@@ -1061,14 +1084,17 @@ impl Tweaks {
                                 }
                             } else if proven {
                                 // Proven Airo's but still the
-                                // active plan (no original on
-                                // record to switch back to):
-                                // deleting the active scheme is
-                                // refused by Windows anyway.
-                                dup_err = Some(
-                                    "the duplicate power plan is still the active plan; left in place"
-                                        .into(),
-                                );
+                                // active plan: deleting the
+                                // active scheme is refused by
+                                // Windows anyway. Keep the more
+                                // specific Balanced failure above
+                                // when there is one.
+                                if dup_err.is_none() {
+                                    dup_err = Some(
+                                        "the duplicate power plan is still the active plan; left in place"
+                                            .into(),
+                                    );
+                                }
                             } else {
                                 self.store.log_line(
                                     "recorded duplicate power plan could not be proven Airo's; left in place",
@@ -1117,8 +1143,14 @@ impl Tweaks {
                 // device and the original keeps the tweak in its
                 // running driver.
                 let mut guids: Vec<String> = Vec::new();
-                if let Some(g) = adapter_guid {
-                    guids.push(g.to_string());
+                // No snapshots means nothing was restored, so
+                // restarting the passed adapter only drops
+                // the connection for nothing (a toggle-off
+                // after a cleanly failed apply reached here).
+                if !snaps.is_empty() {
+                    if let Some(g) = adapter_guid {
+                        guids.push(g.to_string());
+                    }
                 }
                 for s in &snaps {
                     if let Some(g) =

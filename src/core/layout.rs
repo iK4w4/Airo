@@ -14,10 +14,12 @@ impl Rect {
         Self { x, y, w, h }
     }
     pub fn right(&self) -> i32 {
-        self.x + self.w
+        // Saturating: a rect at the i32 edge (a rescued
+        // window rect can carry one) must not panic paint.
+        self.x.saturating_add(self.w)
     }
     pub fn bottom(&self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
@@ -32,11 +34,16 @@ impl Rect {
         let y = self.y.max(o.y);
         let r = self.right().min(o.right());
         let b = self.bottom().min(o.bottom());
-        Rect::new(x, y, (r - x).max(0), (b - y).max(0))
+        Rect::new(x, y, r.saturating_sub(x).max(0), b.saturating_sub(y).max(0))
     }
     /// The same box, vertically centered in `row` at height `h`.
     pub fn center_in(&self, row: Rect, h: i32) -> Rect {
-        Rect::new(self.x, row.y + (row.h - h) / 2, self.w, h)
+        Rect::new(
+            self.x,
+            row.y.saturating_add(row.h.saturating_sub(h) / 2),
+            self.w,
+            h,
+        )
     }
     /// This box shrunk to `content_h` and vertically centered
     /// in itself. Content at least as tall as the box (or a
@@ -46,7 +53,12 @@ impl Rect {
         if content_h <= 0 || content_h >= self.h {
             return *self;
         }
-        Rect::new(self.x, self.y + (self.h - content_h) / 2, self.w, content_h)
+        Rect::new(
+            self.x,
+            self.y.saturating_add(self.h.saturating_sub(content_h) / 2),
+            self.w,
+            content_h,
+        )
     }
 }
 
@@ -81,7 +93,7 @@ pub fn title_strip_visible(win: Rect, works: &[Rect]) -> bool {
             && work.h > 0
             && win.intersect(*work).w >= TITLE_STRIP_MIN_W
             && win.y >= work.y
-            && win.y + strip_h <= work.bottom()
+            && win.y.saturating_add(strip_h) <= work.bottom()
     })
 }
 
@@ -114,7 +126,12 @@ pub fn maximized_on_screen(win: Rect, works: &[Rect]) -> bool {
 pub fn centered_window_rect(w: i32, h: i32, work: Rect) -> Rect {
     let w = w.min(work.w).max(0);
     let h = h.min(work.h).max(0);
-    Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h)
+    Rect::new(
+        work.x.saturating_add(work.w.saturating_sub(w) / 2),
+        work.y.saturating_add(work.h.saturating_sub(h) / 2),
+        w,
+        h,
+    )
 }
 
 /// Rescue a window rect against the monitors' work areas
@@ -168,7 +185,9 @@ pub fn clamp_window_rect(win: Rect, works: &[Rect]) -> Rect {
                 let dy = (i64::from(work.y) - cy)
                     .max(cy - i64::from(work.bottom()))
                     .max(0);
-                dx * dx + dy * dy
+                // Saturating: dx/dy can span the i32 range,
+                // whose square overflows i64.
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
             })
             .copied()
     } else {
@@ -195,8 +214,10 @@ pub fn clamp_window_rect(win: Rect, works: &[Rect]) -> Rect {
     let w = win.w.min(work.w);
     let h = win.h.min(work.h);
     Rect::new(
-        win.x.clamp(work.x, work.right() - w),
-        win.y.clamp(work.y, work.bottom() - h),
+        win.x
+            .clamp(work.x, work.right().saturating_sub(w).max(work.x)),
+        win.y
+            .clamp(work.y, work.bottom().saturating_sub(h).max(work.y)),
         w,
         h,
     )
@@ -210,14 +231,81 @@ pub fn is_context_menu_key(vk: u32, shift: bool) -> bool {
 }
 
 /// Keys a dialog answers itself, the standard Windows set:
-/// Tab / Shift+Tab move through its controls, Enter / Space
-/// press the focused one. Esc is the caller's (it closes the
-/// dialog), and a Ctrl chord is not a dialog key — Ctrl+Tab
-/// switching views behind an open dialog would strand it.
-/// Everything else (arrows, letters, F-keys) stays inert
-/// while the dialog is up, so the list behind it never moves.
+/// Tab / Shift+Tab move through its controls, Left / Right
+/// move through a row of them (the schedule editor's days
+/// and mode buttons), Enter / Space press the focused one.
+/// Esc is the caller's (it closes the dialog), and a Ctrl
+/// chord is not a dialog key — Ctrl+Tab switching views
+/// behind an open dialog would strand it. Everything else
+/// (Up / Down, letters, F-keys) stays inert while the
+/// dialog is up, so the list behind it never moves.
 pub fn is_dialog_key(vk: u32, ctrl: bool) -> bool {
-    !ctrl && matches!(vk, 0x09 | 0x0D | 0x20)
+    !ctrl && matches!(vk, 0x09 | 0x0D | 0x20 | 0x25 | 0x27)
+}
+
+/// The scroll offset that brings a row fully into its
+/// viewport with the smallest move: a row already whole
+/// keeps the offset, a row below the fold scrolls up just
+/// until its bottom lands on the viewport's bottom, a row
+/// above scrolls down until its top lands on the top. A
+/// row taller than the viewport aligns its top (its
+/// controls sit at the top of every row here). Tab uses
+/// this to follow focus below the fold instead of wrapping
+/// past every row that is not painted yet.
+pub fn reveal_scroll(scroll: i32, view_h: i32, top: i32, h: i32, max_scroll: i32) -> i32 {
+    let max_scroll = max_scroll.max(0);
+    if view_h <= 0 || h <= 0 {
+        return scroll.clamp(0, max_scroll);
+    }
+    let next = if h >= view_h || top < scroll {
+        top
+    } else if top.saturating_add(h) > scroll.saturating_add(view_h) {
+        top.saturating_add(h).saturating_sub(view_h)
+    } else {
+        scroll
+    };
+    next.clamp(0, max_scroll)
+}
+
+/// Widest a tooltip bubble may be in this client area: the
+/// usual sc(320), but never wider than the window. The
+/// wrap must use this width too — wrapping at sc(320) and
+/// only then clamping the bubble to a narrower window
+/// ellipsized every line of the tip at high zoom in a
+/// clamped window, exactly where the tip mattered.
+pub fn tip_max_w(client_w: i32, s: f32) -> i32 {
+    sc(320, s).min(client_w.saturating_sub(sc(8, s)).max(sc(80, s)))
+}
+
+/// Where a tooltip bubble of `w` x `h` sits for `anchor`:
+/// below it, flipping above when the bottom would clip,
+/// and always inside the client area (a scaled margin
+/// where the bubble fits at all). The anchor is the
+/// pointer as a zero-size rect, or the focused control's
+/// rect: flipping above a keyboard anchor must clear the
+/// control itself, not cover it. A long tip in a clamped
+/// window used to pin its top to the client top and paint
+/// its last lines past the bottom edge, unreadable.
+pub fn tip_rect(client: Rect, anchor: Rect, w: i32, h: i32, s: f32) -> Rect {
+    let margin = sc(4, s);
+    let pointer = anchor.w <= 0 && anchor.h <= 0;
+    let mut x = anchor.x + if pointer { sc(12, s) } else { 0 };
+    if x + w > client.right() - margin {
+        x = client.right() - margin - w;
+    }
+    x = x.max(client.x + margin.min((client.w - w).max(0)));
+    let below = anchor.bottom() + if pointer { sc(22, s) } else { sc(6, s) };
+    let y = if below + h <= client.bottom() - margin {
+        below
+    } else {
+        let above = anchor.y - if pointer { sc(10, s) } else { sc(6, s) } - h;
+        if above >= client.y + margin {
+            above
+        } else {
+            (client.bottom() - margin - h).max(client.y)
+        }
+    };
+    Rect::new(x, y, w, h)
 }
 
 /// Whether this key-down may press the focused control.
@@ -299,28 +387,6 @@ pub fn pasted_text(clip: &str, room: usize, digits_only: bool) -> String {
         .collect()
 }
 
-/// Ctrl+Backspace in a single-line editor: delete the word
-/// before the caret (always at the end here), the standard
-/// Windows text-box gesture. Trailing spaces go with the
-/// word they follow; a run of punctuation is its own word,
-/// so "foo.bar" loses "bar", then ".", then "foo". The
-/// space before the word stays, ready for the next word.
-pub fn delete_previous_word(text: &mut String) {
-    let trimmed = text.trim_end_matches(|c: char| c.is_whitespace());
-    let Some(last) = trimmed.chars().next_back() else {
-        text.clear();
-        return;
-    };
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let keep = trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, c)| word(*c) != word(last))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    text.truncate(keep);
-}
-
 pub const HEADER_H: i32 = 56;
 pub const TOOLBAR_H: i32 = 52;
 pub const STATUS_H: i32 = 30;
@@ -334,6 +400,12 @@ pub const MIN_W: i32 = 760;
 pub const MIN_H: i32 = 500;
 
 fn sc(v: i32, s: f32) -> i32 {
+    // A scale is a DPI ratio, always positive and finite;
+    // anything else measures as zero instead of feeding a
+    // negative bound into a clamp (which panics).
+    if !s.is_finite() || s <= 0.0 {
+        return 0;
+    }
     (v as f32 * s).round() as i32
 }
 
@@ -351,7 +423,7 @@ pub fn frame(w: i32, h: i32, s: f32, toolbar: bool) -> Frame {
     let tb = if toolbar { sc(TOOLBAR_H, s) } else { 0 };
     let toolbar = Rect::new(0, header.bottom(), w, tb);
     let sh = sc(STATUS_H, s);
-    let status = Rect::new(0, (h - sh).max(toolbar.bottom()), w, sh);
+    let status = Rect::new(0, h.saturating_sub(sh).max(toolbar.bottom()), w, sh);
     let body = Rect::new(0, toolbar.bottom(), w, (status.y - toolbar.bottom()).max(0));
     Frame {
         header,
@@ -550,10 +622,15 @@ pub fn bar_slot(plot: Rect, n: i32, i: i32, gap: i32, min_w: i32) -> (i32, i32) 
     if n <= 0 || plot.w <= 0 || i < 0 || i >= n {
         return (plot.x, 0);
     }
-    let step = |k: i32| plot.x + k * (plot.w + gap) / n;
-    let x = step(i);
-    let w = (step(i + 1) - x - gap).max(min_w).min(plot.right() - x);
-    (x, w.max(0))
+    // i64 slots: k * (w + gap) overflows i32 on a wide
+    // plot, and a gap wider than the plot pushed later
+    // bars' x past the right edge entirely.
+    let step = |k: i32| plot.x as i64 + k as i64 * (plot.w as i64 + gap as i64) / n as i64;
+    let x = step(i).clamp(plot.x as i64, plot.right() as i64) as i32;
+    let w = (step(i + 1) - step(i) - gap as i64)
+        .max(min_w as i64)
+        .min(plot.right() as i64 - x as i64);
+    (x, w.max(0) as i32)
 }
 
 /// Height of the Diagnostics drift card: title, subtitle,
@@ -569,7 +646,9 @@ pub fn drift_card_h(s: f32, rows: i32) -> i32 {
     if rows <= 0 {
         sc(54, s)
     } else {
-        sc(52, s) + rows * sc(18, s) + sc(2, s)
+        sc(52, s)
+            .saturating_add(rows.saturating_mul(sc(18, s)))
+            .saturating_add(sc(2, s))
     }
 }
 
@@ -581,13 +660,13 @@ pub fn drift_card_h(s: f32, rows: i32) -> i32 {
 /// below than above or beside it. The bounding rect keeps
 /// the odd diameter, so every margin is the inset exactly.
 pub fn switch_knob(track: Rect, inset: i32, on: bool) -> Rect {
-    let d = (track.h - inset * 2).max(0);
+    let d = track.h.saturating_sub(inset.saturating_mul(2)).max(0);
     let x = if on {
-        track.right() - inset - d
+        track.right().saturating_sub(inset).saturating_sub(d)
     } else {
-        track.x + inset
+        track.x.saturating_add(inset)
     };
-    Rect::new(x, track.y + inset, d, d)
+    Rect::new(x, track.y.saturating_add(inset), d, d)
 }
 
 /// Tops of a Game Boost card's title and hint, measured
@@ -711,7 +790,11 @@ pub fn usage_flow(
 pub fn diag_drift_shown(inner_h: i32, s: f32, drift_len: usize) -> usize {
     // Header (30) + its gap (4), the gap under the card
     // (10), and at least a few report lines (48).
-    let avail = inner_h - sc(30, s) - sc(4, s) - sc(10, s) - sc(48, s);
+    let avail = inner_h
+        .saturating_sub(sc(30, s))
+        .saturating_sub(sc(4, s))
+        .saturating_sub(sc(10, s))
+        .saturating_sub(sc(48, s));
     let mut shown = drift_len.min(6);
     loop {
         let rows = shown as i32 + i32::from(drift_len > shown);
@@ -734,27 +817,29 @@ pub fn tab_widths(label_ws: &[i32], avail: i32, max_pad: i32) -> Vec<i32> {
     if n == 0 || avail <= 0 {
         return vec![0; label_ws.len()];
     }
-    let labels: i32 = label_ws.iter().sum();
+    // i64 sums: measured labels near i32::MAX overflowed
+    // the i32 total before any branch could shrink them.
+    let labels: i64 = label_ws.iter().map(|&w| w as i64).sum();
     if labels <= 0 {
         return vec![avail / n; label_ws.len()];
     }
-    if labels + n * max_pad <= avail {
-        return label_ws.iter().map(|w| w + max_pad).collect();
+    if labels + n as i64 * max_pad as i64 <= avail as i64 {
+        return label_ws.iter().map(|w| w.saturating_add(max_pad)).collect();
     }
-    let pad = ((avail - labels) / n).clamp(0, max_pad);
-    if labels + pad * n <= avail && pad > 0 {
-        return label_ws.iter().map(|w| w + pad).collect();
+    let pad = ((avail as i64 - labels) / n as i64).clamp(0, max_pad as i64) as i32;
+    if labels + pad as i64 * n as i64 <= avail as i64 && pad > 0 {
+        return label_ws.iter().map(|w| w.saturating_add(pad)).collect();
     }
-    if labels <= avail {
+    if labels <= avail as i64 {
         // Labels fit with no pad to spare: exact widths,
         // the odd pixels stay as a gap before the menu.
         return label_ws.to_vec();
     }
     let mut widths: Vec<i32> = label_ws
         .iter()
-        .map(|w| (w * avail / labels).max(0))
+        .map(|w| (*w as i64 * avail as i64 / labels).clamp(0, avail as i64) as i32)
         .collect();
-    let mut left = avail - widths.iter().sum::<i32>();
+    let mut left = avail as i64 - widths.iter().map(|&w| w as i64).sum::<i64>();
     let mut i = 0;
     while left > 0 && !widths.is_empty() {
         let idx = i % widths.len();
@@ -763,6 +848,68 @@ pub fn tab_widths(label_ws: &[i32], avail: i32, max_pad: i32) -> Vec<i32> {
         i += 1;
     }
     widths
+}
+
+/// Widths for one row of controls inside `avail`: natural
+/// widths when they fit, the shrunk set (tighter padding)
+/// when only those fit, then a proportional share of what
+/// is left — gaps yield first, down to a quarter of the
+/// usual gap, so controls never merge into one strip.
+/// The row never sums past `avail`: a clamped panel (200%
+/// in a small work area) used to paint its last buttons
+/// past the panel edge, where the mouse could not reach
+/// them and the focus ring clipped to a slice. Labels
+/// ellipsize inside their share instead.
+pub fn fit_row_widths(natural: &[i32], shrunk: &[i32], avail: i32, gap: i32) -> (Vec<i32>, i32) {
+    let n = natural.len();
+    if n == 0 || avail <= 0 {
+        return (vec![0; n], 0);
+    }
+    let gaps = |gap: i32| gap as i64 * (n.saturating_sub(1) as i64);
+    let row =
+        |widths: &[i32], gap: i32| widths.iter().map(|&w| w.max(0) as i64).sum::<i64>() + gaps(gap);
+    if row(natural, gap) <= avail as i64 {
+        return (natural.to_vec(), gap);
+    }
+    let base: &[i32] = if shrunk.len() == n { shrunk } else { natural };
+    if row(base, gap) <= avail as i64 {
+        return (base.to_vec(), gap);
+    }
+    // Gaps yield to a quarter, never to nothing while any
+    // width remains: merged buttons read as one control.
+    let mut gap = gap.max(0);
+    let floor = (gap / 4).max(1).min(gap);
+    while gap > floor && row(base, gap) > avail as i64 {
+        gap -= 1;
+    }
+    let room = (avail as i64 - gaps(gap)).max(0);
+    let total: i64 = base.iter().map(|&w| w.max(0) as i64).sum();
+    if total <= 0 {
+        let each = room / n as i64;
+        let mut widths = vec![each as i32; n];
+        let mut left = room - each * n as i64;
+        let mut i = 0;
+        while left > 0 {
+            widths[i % n] += 1;
+            left -= 1;
+            i += 1;
+        }
+        return (widths, gap);
+    }
+    let mut widths: Vec<i32> = base
+        .iter()
+        .map(|&w| (w.max(0) as i64 * room / total) as i32)
+        .collect();
+    // Leftover pixels go one each from the left, so the
+    // row ends exactly on the room it was given.
+    let mut left = room - widths.iter().map(|&w| w as i64).sum::<i64>();
+    let mut i = 0;
+    while left > 0 {
+        widths[i % n] += 1;
+        left -= 1;
+        i += 1;
+    }
+    (widths, gap)
 }
 
 /// Toolbar search width for the room actually left: the
@@ -778,7 +925,12 @@ pub fn search_width(avail: i32, s: f32) -> i32 {
 /// 180. A long profile name ellipsizes in the chip instead
 /// of starving the search box beside it.
 pub fn profile_chip_cap(right: i32, left: i32, s: f32) -> i32 {
-    (right - sc(24, s) - sc(160, s) - sc(10, s) - left).clamp(0, sc(180, s))
+    right
+        .saturating_sub(sc(24, s))
+        .saturating_sub(sc(160, s))
+        .saturating_sub(sc(10, s))
+        .saturating_sub(left)
+        .clamp(0, sc(180, s))
 }
 
 /// One Page Up / Page Down step in a scrolling text box:
@@ -789,7 +941,7 @@ pub fn page_step(view_h: i32, line_h: i32) -> i32 {
     if view_h <= 0 || line_h <= 0 {
         return line_h.max(0);
     }
-    (view_h - line_h).max(line_h)
+    view_h.saturating_sub(line_h).max(line_h)
 }
 
 pub fn row_height(s: f32) -> i32 {
@@ -806,13 +958,17 @@ pub fn visible_range(body_h: i32, rh: i32, scroll: i32, count: usize) -> (usize,
         return (0, 0);
     }
     let first = (scroll / rh).max(0) as usize;
-    let n = ((body_h + rh - 1) / rh + 1) as usize;
+    let n = ((body_h as i64 + rh as i64 - 1) / rh as i64 + 1).max(0) as usize;
     (first.min(count), n.min(count.saturating_sub(first)))
 }
 
 /// Max scroll offset in pixels.
 pub fn max_scroll(body_h: i32, rh: i32, count: usize) -> i32 {
-    ((count as i32).saturating_mul(rh) - body_h).max(0)
+    i32::try_from(count)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(rh)
+        .saturating_sub(body_h)
+        .max(0)
 }
 
 #[cfg(test)]
@@ -1134,18 +1290,98 @@ mod tests {
 
     #[test]
     fn a_dialog_answers_tab_enter_and_space_only() {
-        // The standard dialog keys, plain.
-        for vk in [0x09, 0x0D, 0x20] {
+        // The standard dialog keys, plain: Tab, Enter, Space
+        // and Left / Right along a row of controls.
+        for vk in [0x09, 0x0D, 0x20, 0x25, 0x27] {
             assert!(is_dialog_key(vk, false), "{vk:#x}");
             // With Ctrl they are app chords (Ctrl+Tab cycles
             // views), never dialog keys.
             assert!(!is_dialog_key(vk, true), "ctrl {vk:#x}");
         }
-        // Esc closes (the caller), arrows scroll the list
+        // Esc closes (the caller), Up / Down scroll the list
         // behind, letters search, F10 opens menus: none of
         // them reach into a dialog.
         for vk in [0x1B, 0x26, 0x28, 0x21, 0x22, 0x24, 0x23, 0x46, 0x79, 0x5D] {
             assert!(!is_dialog_key(vk, false), "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn tab_scroll_follow_reveals_the_row_with_the_smallest_move() {
+        // Viewport 400 tall showing content 480..880, rows 48.
+        // A row already whole: no move, at either edge exactly.
+        assert_eq!(reveal_scroll(480, 400, 480, 48, 2000), 480);
+        assert_eq!(reveal_scroll(480, 400, 832, 48, 2000), 480);
+        // The next row below the fold (880..928): scroll just
+        // until its bottom lands on the viewport bottom.
+        assert_eq!(reveal_scroll(480, 400, 880, 48, 2000), 528);
+        // A half-sliced row at the bottom is revealed whole.
+        assert_eq!(reveal_scroll(500, 400, 880, 48, 2000), 528);
+        // A row above the fold: its top lands on the top.
+        assert_eq!(reveal_scroll(480, 400, 432, 48, 2000), 432);
+        assert_eq!(reveal_scroll(480, 400, 0, 48, 2000), 0);
+        // The last row cannot scroll past the end, and a row
+        // taller than the viewport aligns its top.
+        assert_eq!(reveal_scroll(0, 400, 2400, 48, 2048), 2048);
+        assert_eq!(reveal_scroll(0, 100, 300, 160, 2000), 300);
+        // Degenerate viewports keep a clamped offset.
+        assert_eq!(reveal_scroll(50, 0, 300, 48, 2000), 50);
+        // A stale offset past the end still lands on the row.
+        assert_eq!(reveal_scroll(5000, 400, 300, 48, 2000), 300);
+        // Every scale: revealing row k from the top lands its
+        // bottom exactly on the viewport bottom, never past.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let (view_h, rh) = (sc(400, s), sc(48, s));
+            let top = rh * 20;
+            let got = reveal_scroll(0, view_h, top, rh, rh * 40);
+            assert_eq!(got + view_h, top + rh, "scale {s}");
+            assert_eq!(reveal_scroll(got, view_h, top, rh, rh * 40), got);
+        }
+    }
+
+    #[test]
+    fn a_tooltip_never_wraps_wider_than_its_window() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // Room to spare: the usual cap, exact.
+            assert_eq!(tip_max_w(sc(900, s), s), sc(320, s), "scale {s}");
+            // A clamped 1024px work area at 200%: the bubble
+            // fits the window with its margin, wrap included.
+            let w = tip_max_w(1024, s);
+            assert!(w <= 1024 - sc(8, s) || w == sc(320, s), "scale {s}");
+            assert!(w <= sc(320, s), "scale {s}");
+        }
+        // Extreme zoom in the clamped window: sc(320) at
+        // scale 4 is 1280 in a 1024 window — the old wrap
+        // ellipsized every line. Now the cap is the window.
+        assert_eq!(tip_max_w(1024, 4.0), 1024 - 32);
+        assert_eq!(tip_max_w(200, 1.0), 192);
+    }
+
+    #[test]
+    fn a_tooltip_bubble_stays_inside_the_client() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let client = Rect::new(0, 0, sc(760, s), sc(500, s));
+            let (w, h) = (sc(300, s), sc(80, s));
+            // Pointer mid-window: below-right, exact offsets.
+            let r = tip_rect(client, Rect::new(sc(100, s), sc(100, s), 0, 0), w, h, s);
+            assert_eq!((r.x, r.y), (sc(112, s), sc(122, s)), "scale {s}");
+            // Pointer at the bottom-right corner: flips
+            // inside both edges, margin kept.
+            let r = tip_rect(client, Rect::new(client.w - 1, client.h - 1, 0, 0), w, h, s);
+            assert_eq!(r.right(), client.w - sc(4, s), "scale {s}");
+            assert!(r.bottom() < client.h - sc(4, s), "scale {s}");
+            assert!(r.x >= sc(4, s) && r.y >= sc(4, s), "scale {s}");
+            // Keyboard anchor at the status bar: the bubble
+            // flips above the control, never covering it.
+            let control = Rect::new(sc(20, s), client.h - sc(30, s), sc(160, s), sc(16, s));
+            let r = tip_rect(client, control, w, h, s);
+            assert_eq!(r.bottom(), control.y - sc(6, s), "scale {s}");
+            assert_eq!(r.x, control.x, "scale {s}");
+            // A bubble nearly the client's height (the line
+            // cap's worst case): pinned inside, both edges.
+            let tall = client.h - sc(8, s);
+            let r = tip_rect(client, Rect::new(sc(50, s), sc(250, s), 0, 0), w, tall, s);
+            assert!(r.y >= 0 && r.bottom() <= client.h, "scale {s}: {r:?}");
         }
     }
 
@@ -1227,39 +1463,6 @@ mod tests {
         // The rate box keeps the digits of what was copied.
         assert_eq!(pasted_text("1,000 KB/s", 6, true), "1000");
         assert_eq!(pasted_text("12345678", 6, true), "123456");
-    }
-
-    #[test]
-    fn ctrl_backspace_deletes_the_previous_word() {
-        let mut t = String::from("google chrome");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "google ");
-        // Trailing spaces go with the word they follow.
-        let mut t = String::from("google chrome  ");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "google ");
-        // Punctuation is its own word, one step at a time.
-        let mut t = String::from("foo.bar");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "foo.");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "foo");
-        // A rate is one word; underscores join, accents count.
-        let mut t = String::from("1000");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "");
-        let mut t = String::from("my_app café");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "my_app ");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "");
-        // Nothing but spaces, and nothing at all.
-        let mut t = String::from("   ");
-        delete_previous_word(&mut t);
-        assert_eq!(t, "");
-        let mut t = String::new();
-        delete_previous_word(&mut t);
-        assert_eq!(t, "");
     }
 
     #[test]
@@ -1357,6 +1560,46 @@ mod tests {
         // No room at all stays empty, not negative.
         assert_eq!(tab_widths(&labels, 0, 36), vec![0; 6]);
         assert_eq!(tab_widths(&labels, -10, 36), vec![0; 6]);
+    }
+
+    #[test]
+    fn a_control_row_never_paints_past_its_panel() {
+        // Detail buttons at 200% in a 760px window: the
+        // panel is 680 wide, its inner row 600, and the
+        // natural buttons sum past it. Every width stays
+        // positive and the row ends inside the room.
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let natural: Vec<i32> = [73, 63, 83, 103, 118].iter().map(|&w| sc(w, s)).collect();
+            let shrunk: Vec<i32> = natural.iter().map(|&w| w - sc(16, s)).collect();
+            for avail in [sc(720, s), sc(600, s), sc(400, s), sc(200, s), sc(60, s)] {
+                let (widths, gap) = fit_row_widths(&natural, &shrunk, avail, sc(8, s));
+                let row: i32 = widths.iter().sum::<i32>() + gap * 4;
+                assert!(
+                    row <= avail,
+                    "scale {s} avail {avail}: {widths:?} gap {gap}"
+                );
+                assert!(widths.iter().all(|&w| w >= 0), "scale {s}: {widths:?}");
+                if avail >= sc(200, s) {
+                    assert!(widths.iter().all(|&w| w > 0), "scale {s}: {widths:?}");
+                    assert!(gap >= 1, "buttons never merge, scale {s}");
+                }
+            }
+            // Room to spare: natural widths and gap exact.
+            let (widths, gap) = fit_row_widths(&natural, &shrunk, sc(720, s), sc(8, s));
+            assert_eq!(widths, natural, "scale {s}");
+            assert_eq!(gap, sc(8, s), "scale {s}");
+            // The shrunk set alone fits: it wins whole,
+            // before any proportional share.
+            let shrunk_row: i32 = shrunk.iter().sum::<i32>() + sc(8, s) * 4;
+            let (widths, _) = fit_row_widths(&natural, &shrunk, shrunk_row, sc(8, s));
+            assert_eq!(widths, shrunk, "scale {s}");
+            // Proportional, not equal: the widest button
+            // keeps the widest share in a tight row.
+            let (widths, _) = fit_row_widths(&natural, &shrunk, sc(300, s), sc(8, s));
+            assert!(widths[4] > widths[1], "scale {s}: {widths:?}");
+        }
+        assert_eq!(fit_row_widths(&[], &[], 100, 8), (vec![], 0));
+        assert_eq!(fit_row_widths(&[50, 50], &[40, 40], 0, 8), (vec![0, 0], 0));
     }
 
     #[test]
@@ -1643,5 +1886,369 @@ mod tests {
         assert_eq!(visible_range(500, 52, 0, 3), (0, 3));
         assert_eq!(max_scroll(500, 52, 3), 0);
         assert_eq!(max_scroll(500, 52, 100), 4700);
+    }
+
+    #[test]
+    fn geometry_invariants_hold_over_a_grid() {
+        // Documented invariants, swept over sizes/scales a
+        // real window can take, not single examples.
+        for avail in [0, 1, 10, 100, 333, 1024, 3840] {
+            for labels in [
+                &[][..],
+                &[0][..],
+                &[50, 50][..],
+                &[200, 300, 400][..],
+                &[10; 8][..],
+            ] {
+                let widths = tab_widths(labels, avail, 24);
+                assert_eq!(widths.len(), labels.len());
+                assert!(widths.iter().all(|w| *w >= 0), "{labels:?} in {avail}");
+                if avail > 0 && !labels.is_empty() {
+                    assert!(
+                        widths.iter().sum::<i32>() <= avail,
+                        "tabs {widths:?} past {avail}"
+                    );
+                }
+            }
+        }
+        for n in [1, 7, 31, 100] {
+            let plot = Rect::new(10, 0, 640, 80);
+            let mut prev_end = plot.x;
+            for i in 0..n {
+                let (x, w) = bar_slot(plot, n, i, 2, 3);
+                assert!(x >= plot.x && x + w <= plot.right(), "bar {i}/{n}: {x}+{w}");
+                assert!(w >= 0 && x >= prev_end - 2, "bar {i}/{n} overlaps back");
+                prev_end = x + w;
+            }
+            assert_eq!(bar_slot(plot, n, n, 2, 3), (plot.x, 0));
+            assert_eq!(bar_slot(plot, n, -1, 2, 3), (plot.x, 0));
+        }
+        for body_h in [-50, 0, 1, 100, 800] {
+            for rh in [1, 28, 40] {
+                for scroll in [-100, 0, 55, 10_000] {
+                    for count in [0usize, 1, 10, 500] {
+                        let (first, shown) = visible_range(body_h, rh, scroll, count);
+                        assert!(
+                            first <= count && first + shown <= count,
+                            "range {first}+{shown} of {count}"
+                        );
+                        assert!(max_scroll(body_h, rh, count) >= 0);
+                    }
+                }
+            }
+        }
+        // A clamped window ends inside a work area, or keeps
+        // a grabbable strip spanning two.
+        let works = [Rect::new(0, 0, 1920, 1040), Rect::new(1920, 0, 1280, 1000)];
+        for win in [
+            Rect::new(-500, -200, 900, 700),
+            Rect::new(3000, 900, 900, 700),
+            Rect::new(1800, 100, 900, 700),
+            Rect::new(100, 100, 4000, 2000),
+            Rect::new(-3000, 0, 800, 600),
+        ] {
+            let out = clamp_window_rect(win, &works);
+            let inside = works.iter().any(|w| {
+                out.x >= w.x
+                    && out.y >= w.y
+                    && out.right() <= w.right()
+                    && out.bottom() <= w.bottom()
+            });
+            assert!(
+                inside || title_strip_visible(out, &works),
+                "{win:?} -> {out:?}"
+            );
+        }
+        for inner_h in [0, 50, 200, 600, 1200] {
+            for s in [0.75f32, 1.0, 1.25, 1.5, 2.0] {
+                for budget in [false, true] {
+                    for chart in [false, true] {
+                        let (b, c, h, g, list) = usage_flow(inner_h, s, budget, chart);
+                        assert!(
+                            b >= 0 && c >= 0 && h >= 0 && g >= 0 && list >= 0,
+                            "flow {inner_h}@{s}: {:?}",
+                            (b, c, h, g, list)
+                        );
+                        let gaps = g * (i32::from(b > 0) + i32::from(c > 0));
+                        assert!(
+                            b + c + h + gaps + list <= inner_h.max(0),
+                            "flow past body {inner_h}@{s}: {:?}",
+                            (b, c, h, g, list)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_rect_algebra_grid() {
+        let vals = [
+            i32::MIN,
+            i32::MIN + 1,
+            -100_000,
+            -1,
+            0,
+            1,
+            160,
+            1920,
+            100_000,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        for &x in &vals {
+            for &w in &vals {
+                let a = Rect::new(x, x, w, w);
+                // No panic at the extremes, ever.
+                let _ = (a.right(), a.bottom(), a.contains(x, x), menu_anchor(a));
+                let _ = a.center_in(Rect::new(w, w, x, x), w);
+                let _ = a.vcentered(w);
+                for &y in &vals {
+                    let b = Rect::new(y, y, w, w);
+                    let i = a.intersect(b);
+                    assert_eq!(i, b.intersect(a), "intersect not commutative");
+                    assert!(i.w >= 0 && i.h >= 0, "negative overlap {i:?}");
+                    if i.w > 0 && i.h > 0 {
+                        assert!(a.contains(i.x, i.y) || w < 0);
+                    }
+                }
+            }
+        }
+        // Contains is exactly the half-open box on sane rects.
+        for x in -50..50 {
+            for y in -50..50 {
+                let r = Rect::new(-10, -20, 30, 40);
+                assert_eq!(
+                    r.contains(x, y),
+                    (-10..20).contains(&x) && (-20..20).contains(&y)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn soak_window_rescue_grid_is_idempotent_and_lands_on_screen() {
+        let works_sets: Vec<Vec<Rect>> = vec![
+            vec![],
+            vec![Rect::new(0, 0, 1920, 1040)],
+            vec![Rect::new(0, 0, 1920, 1040), Rect::new(1920, 0, 2560, 1400)],
+            vec![Rect::new(-1920, -200, 1920, 1040), Rect::new(0, 0, 0, 0)],
+            vec![Rect::new(i32::MIN, i32::MIN, 1920, 1040)],
+            vec![Rect::new(0, 0, i32::MAX, i32::MAX)],
+        ];
+        let wins = [
+            Rect::new(0, 0, 900, 600),
+            Rect::new(-5000, -5000, 900, 600),
+            Rect::new(5000, 5000, 900, 600),
+            Rect::new(1800, 900, 900, 600),
+            Rect::new(0, 0, 8000, 6000),
+            Rect::new(i32::MIN, i32::MIN, 900, 600),
+            Rect::new(i32::MAX - 100, i32::MAX - 100, 900, 600),
+            Rect::new(10, 10, 0, 0),
+            Rect::new(10, 10, -5, -5),
+            Rect::new(-100, 0, 2200, 600), // spans, title grabbable
+        ];
+        for works in &works_sets {
+            for win in wins {
+                let once = clamp_window_rect(win, works);
+                assert_eq!(
+                    clamp_window_rect(once, works),
+                    once,
+                    "clamp not idempotent: {win:?} in {works:?} -> {once:?}"
+                );
+                let _ = title_strip_visible(win, works);
+                let _ = maximized_on_screen(win, works);
+                // A rescued window (changed, sane size, some
+                // real work area) ends fully inside one.
+                let sane_work = works.iter().any(|w| w.w > 0 && w.h > 0);
+                if once != win && win.w > 0 && win.h > 0 && sane_work {
+                    assert!(
+                        works.iter().any(|w| {
+                            once.x >= w.x
+                                && once.y >= w.y
+                                && once.right() <= w.right()
+                                && once.bottom() <= w.bottom()
+                        }),
+                        "rescued off-screen: {win:?} -> {once:?} in {works:?}"
+                    );
+                    assert!(once.w <= win.w && once.h <= win.h);
+                }
+            }
+            for work in works {
+                for (w, h) in [(0, 0), (900, 600), (i32::MAX, i32::MAX), (-1, -1)] {
+                    let c = centered_window_rect(w, h, *work);
+                    assert!(c.w >= 0 && c.h >= 0);
+                    if work.w > 0 && work.h > 0 {
+                        assert!(c.w <= work.w && c.h <= work.h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_frame_and_columns_grid() {
+        for s in [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0] {
+            for w in [0, 1, 100, 320, 760, 1024, 1920, 7680] {
+                for h in [0, 1, 100, 500, 1080, 4320] {
+                    for toolbar in [false, true] {
+                        let f = frame(w, h, s, toolbar);
+                        assert!(f.body.h >= 0 && f.body.w == w);
+                        assert_eq!(f.header.y, 0);
+                        assert_eq!(f.toolbar.y, f.header.bottom());
+                        assert_eq!(f.body.y, f.toolbar.bottom());
+                        assert!(f.status.y >= f.body.y);
+                        assert_eq!(f.body.bottom(), f.status.y.max(f.body.y));
+                    }
+                    let body = Rect::new(0, 0, w, 48);
+                    for rate_controls in [false, true] {
+                        let c = apps_cols(body, s, rate_controls);
+                        let cols = [
+                            c.icon, c.name, c.down, c.up, c.session, c.spark, c.boost, c.limit,
+                            c.block, c.more,
+                        ];
+                        assert!(cols.iter().all(|r| r.w >= 0), "negative col s {s} w {w}");
+                        // Right-to-left slots never overlap
+                        // each other; the name (placed from
+                        // the left) only clears them once
+                        // the window is wide enough to hold
+                        // every slot at this scale.
+                        for pair in cols[2..].windows(2) {
+                            assert!(
+                                pair[0].right() <= pair[1].x,
+                                "apps cols overlap s {s} w {w} rc {rate_controls}: {cols:?}"
+                            );
+                        }
+                        if w as f32 >= 700.0 * s {
+                            assert!(
+                                c.name.right() <= c.down.x,
+                                "name overlaps rates s {s} w {w}: {cols:?}"
+                            );
+                        }
+                        if w as f32 >= 760.0 * s {
+                            assert!(c.icon.x >= 0 && c.more.right() <= w);
+                            assert!(c.name.w > 0);
+                        }
+                    }
+                    let c = conn_cols(body, s);
+                    let cols = [c.app, c.remote, c.proto, c.age];
+                    assert!(cols.iter().all(|r| r.w >= 0));
+                    assert!(c.proto.right() <= c.age.x, "conn tail overlap s {s} w {w}");
+                    if w as f32 >= 500.0 * s {
+                        for pair in cols.windows(2) {
+                            assert!(
+                                pair[0].right() <= pair[1].x,
+                                "conn cols overlap s {s} w {w}: {cols:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_flow_bars_tabs_scroll_grid() {
+        for s in [0.5f32, 1.0, 1.25, 1.75, 2.0, 4.0] {
+            for inner_h in [-100, 0, 1, 50, 200, 500, 2000, i32::MAX] {
+                for has_budget in [false, true] {
+                    for has_chart in [false, true] {
+                        let (budget, chart, header, gap, list) =
+                            usage_flow(inner_h, s, has_budget, has_chart);
+                        assert!(budget >= 0 && chart >= 0 && header >= 0 && gap >= 0 && list >= 0);
+                        if inner_h >= 0 {
+                            let fixed = budget
+                                + chart
+                                + header
+                                + gap * (i32::from(budget > 0) + i32::from(chart > 0));
+                            assert_eq!(
+                                fixed + list,
+                                inner_h,
+                                "usage flow s {s} h {inner_h} b {has_budget} c {has_chart}"
+                            );
+                        }
+                    }
+                }
+                let (hero, tile, graph, guard, gap, total) = latency_flow(inner_h, s);
+                assert!(hero > 0 && tile > 0 && graph > 0 && guard > 0 && gap > 0);
+                assert_eq!(total, hero + tile + graph + guard + gap * 3);
+                assert!(diag_drift_shown(inner_h, s, 100) <= 6);
+                assert_eq!(diag_drift_shown(inner_h, s, 0), 0);
+            }
+        }
+        // Bars tile the plot exactly with no min width.
+        for plot_w in [1, 7, 100, 999, 7680] {
+            for n in [1, 2, 3, 7, 31, 100] {
+                for gap in [0, 2, 10] {
+                    let plot = Rect::new(5, 0, plot_w, 40);
+                    let mut prev_right = plot.x;
+                    for i in 0..n {
+                        let (x, w) = bar_slot(plot, n, i, gap, 0);
+                        assert!(
+                            w >= 0 && x >= prev_right,
+                            "bar {i}/{n} w {plot_w} gap {gap}"
+                        );
+                        assert!(x + w <= plot.right());
+                        prev_right = x + w;
+                    }
+                    if plot_w > gap * n {
+                        assert_eq!(prev_right, plot.right(), "last bar short: n {n} gap {gap}");
+                    }
+                }
+            }
+        }
+        assert_eq!(bar_slot(Rect::new(0, 0, 100, 10), 0, 0, 2, 1), (0, 0));
+        assert!(bar_slot(Rect::new(i32::MAX - 10, 0, 100, 10), 3, 2, 2, 1).1 >= 0);
+        // Tab widths never sum past the room.
+        let mut rng = 7u64;
+        for _ in 0..2_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let n = (rng % 9) as usize;
+            let labels: Vec<i32> = (0..n).map(|i| ((rng >> (i * 7)) % 300) as i32).collect();
+            let avail = (rng % 1200) as i32;
+            let widths = tab_widths(&labels, avail, 24);
+            assert_eq!(widths.len(), n);
+            assert!(widths.iter().all(|&w| w >= 0), "{labels:?} avail {avail}");
+            assert!(
+                widths.iter().sum::<i32>() <= avail.max(0),
+                "tabs overflow: {labels:?} avail {avail} -> {widths:?}"
+            );
+        }
+        // Scroll helpers stay in range and reveal the row.
+        for view_h in [0, 1, 48, 500] {
+            for top in [-100, 0, 100, 10_000, i32::MAX] {
+                for h in [0, 10, 48, 1000] {
+                    let r = reveal_scroll(50, view_h, top, h, 5000);
+                    assert!((0..=5000).contains(&r), "reveal {r}");
+                    if view_h > 0
+                        && h > 0
+                        && h <= view_h
+                        && top >= 0
+                        && top as i64 + h as i64 - view_h as i64 <= 5000
+                    {
+                        assert!(r <= top && r + view_h >= top + h, "row not revealed");
+                    }
+                }
+            }
+        }
+        for count in [0usize, 1, 10, 100_000] {
+            for scroll in [-100, 0, 480, i32::MAX] {
+                let (first, n) = visible_range(500, 48, scroll, count);
+                assert!(first <= count && first + n <= count);
+                assert!(max_scroll(500, 48, count) >= 0);
+            }
+        }
+        assert_eq!(visible_range(500, 0, 0, 10), (0, 0));
+        // Scale extremes never panic the clamp-based helpers.
+        for s in [0.0f32, -1.0, f32::NAN, f32::INFINITY, 1e30] {
+            assert!(search_width(500, s) >= 0);
+            assert!(profile_chip_cap(1000, 0, s) >= 0);
+            let _ = tip_max_w(500, s);
+            let _ = frame(800, 600, s, true);
+            let _ = drift_card_h(s, i32::MAX);
+            let _ = tab_widths(&[i32::MAX, i32::MAX], i32::MAX, i32::MAX);
+        }
     }
 }

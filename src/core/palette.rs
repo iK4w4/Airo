@@ -31,6 +31,14 @@ pub const FAINT: Rgb = (134, 140, 154);
 pub const ACCENT: Rgb = (124, 106, 255);
 pub const ACCENT_SOFT: Rgb = (184, 174, 255);
 pub const ACCENT_BG: Rgb = (39, 35, 72);
+/// The quiet accent for data marks that are not today /
+/// not active (the Usage day bars). ACCENT_BG measured
+/// 1.18:1 on the card — the bars were nearly invisible,
+/// so the shape of the month could not be read. This
+/// clears the 3:1 non-text floor on SURFACE (3.11:1)
+/// while staying clearly dimmer than ACCENT at 4.45:1,
+/// so today still stands out.
+pub const ACCENT_DIM: Rgb = (100, 86, 205);
 
 // Semantics.
 pub const GOOD: Rgb = (76, 211, 150);
@@ -100,6 +108,33 @@ mod tests {
         assert!(contrast(BAD, BAD_BG) >= 4.5);
         for bg in [BG, SURFACE, SURFACE_HI] {
             assert!(contrast(ACCENT, bg) >= 3.0);
+        }
+        // Every other painted non-text pair at the same
+        // floor: the switch knob on its track (on, off,
+        // hovered, dimmed), the scrollbar thumb on its
+        // track, the status and banner dots, the graph
+        // lines, and the Usage day bars — the proven gap
+        // was ACCENT_BG bars at 1.18:1 on the card.
+        assert!(contrast(ACCENT_BG, SURFACE) < 3.0);
+        assert!(contrast(ACCENT_DIM, SURFACE) >= 3.0);
+        assert!(contrast(ACCENT_DIM, SURFACE) < contrast(ACCENT, SURFACE));
+        for (fg, bg) in [
+            (TEXT, ACCENT),       // knob, switch on
+            (MUTED, BORDER),      // knob, switch off
+            (TEXT, BORDER_HI),    // knob, switch hovered
+            (FAINT, BORDER),      // knob, switch dimmed
+            (FAINT, SURFACE),     // scrollbar thumb idle
+            (MUTED, SURFACE),     // scrollbar thumb hot, idle graph line
+            (ACCENT, SURFACE_HI), // update dot on the hovered menu button
+            (GOOD, SURFACE),      // status / drift dot
+            (WARN, SURFACE),
+            (BAD, SURFACE),
+            (DOWN_C, BG), // spark and detail graph lines
+            (UP_C, BG),
+            (ACCENT_SOFT, BG),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 3.0, "{fg:?} on {bg:?} is {ratio:.2}:1");
         }
         // FAINT stays the quietest text color.
         assert!(contrast(FAINT, SURFACE_HI) < contrast(MUTED, SURFACE_HI));

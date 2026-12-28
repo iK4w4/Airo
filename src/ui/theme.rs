@@ -27,6 +27,7 @@ pub const FAINT: COLORREF = of(palette::FAINT);
 pub const ACCENT: COLORREF = of(palette::ACCENT);
 pub const ACCENT_SOFT: COLORREF = of(palette::ACCENT_SOFT);
 pub const ACCENT_BG: COLORREF = of(palette::ACCENT_BG);
+pub const ACCENT_DIM: COLORREF = of(palette::ACCENT_DIM);
 pub const GOOD: COLORREF = of(palette::GOOD);
 pub const WARN: COLORREF = of(palette::WARN);
 pub const BAD: COLORREF = of(palette::BAD);

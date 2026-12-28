@@ -123,20 +123,23 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, report: &R
         p.fonts.strong,
         if ok { theme::TEXT } else { theme::WARN },
     );
-    p.text(
-        Rect::new(dc.x + sc(32), dc.y + sc(30), dc.w - sc(48), sc(18)),
-        match card {
-            Card::Match => "Every Boost, Limit and Block you set is the one in force.",
-            Card::Disagree => {
-                "Airo will re-send the rules on the next tick; if this stays, the engine is not taking them."
-            }
-            Card::CannotVerify => {
-                "Rate controls are off or Block is not being enforced, so this check cannot confirm your rules."
-            }
-        },
-        p.fonts.small,
-        theme::FAINT,
-    );
+    let subtitle = match card {
+        Card::Match => "Every Boost, Limit and Block you set is the one in force.",
+        Card::Disagree => {
+            "Airo will re-send the rules on the next tick; if this stays, the engine is not taking them."
+        }
+        Card::CannotVerify => {
+            "Rate controls are off or Block is not being enforced, so this check cannot confirm your rules."
+        }
+    };
+    let subtitle_r = Rect::new(dc.x + sc(32), dc.y + sc(30), dc.w - sc(48), sc(18));
+    p.text(subtitle_r, subtitle, p.fonts.small, theme::FAINT);
+    // An ellipsized subtitle keeps its full text one hover
+    // — or one Tab — away.
+    if p.text_width(subtitle, p.fonts.small) > subtitle_r.w {
+        ui.push(subtitle_r, Act::Info("diag-subtitle"));
+        ui.tip(subtitle);
+    }
     for (i, d) in snap.drift.iter().take(drift_shown).enumerate() {
         p.text(
             Rect::new(

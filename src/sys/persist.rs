@@ -1,5 +1,6 @@
 //! Portable persistence beside the exe: atomic writes, a small
-//! rotating log, a writability probe done once at startup, and
+//! rotating log, a writability probe (startup, re-probed
+//! for diagnostics), and
 //! the config recovery rules.
 //!
 //! Config contract: a file that cannot be read as a config is
@@ -55,7 +56,20 @@ fn read_state(path: &Path) -> std::io::Result<Vec<u8>> {
 
 pub struct Store {
     dir: PathBuf,
+    /// False when the exe's own folder could not be learned:
+    /// `dir` is then a placeholder, and nothing may be read,
+    /// written or deleted through it — the working directory
+    /// an elevated process inherited is not Airo's folder,
+    /// and a config planted there must never be obeyed.
+    dir_known: bool,
     pub writable: bool,
+    /// Last diagnostics re-probe (Unix seconds, 0 = never)
+    /// and its result: `writable` is the startup answer the
+    /// write gate uses, but a folder that turned read-only
+    /// (or writable) since then made the diagnostics report
+    /// claim the startup state forever.
+    probe_at: std::sync::atomic::AtomicU64,
+    probe_result: std::sync::atomic::AtomicBool,
     /// Last restore-point sequence this run stamped, so the
     /// next stamp advances past it even if both copies were
     /// deleted in between (see write_anywhere).
@@ -77,14 +91,18 @@ pub struct Store {
 
 impl Store {
     pub fn new() -> Self {
-        let dir = std::env::current_exe()
+        let found = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let writable = probe(&dir);
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        let dir_known = found.is_some();
+        let dir = found.unwrap_or_else(|| PathBuf::from("."));
+        let writable = dir_known && probe(&dir);
         Self {
             dir,
+            dir_known,
             writable,
+            probe_at: std::sync::atomic::AtomicU64::new(0),
+            probe_result: std::sync::atomic::AtomicBool::new(writable),
             last_seq: std::sync::atomic::AtomicU64::new(0),
             write: Mutex::new(()),
             unknown: Mutex::new(Vec::new()),
@@ -95,6 +113,41 @@ impl Store {
 
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// Writability as of now, for the diagnostics report:
+    /// re-probed, throttled to once per five seconds (the
+    /// report rebuilds on every snapshot while its view is
+    /// open, and a probe is a file created and deleted
+    /// beside the exe). The write gate keeps the startup
+    /// answer; this only stops the report lying about a
+    /// folder whose state changed since launch.
+    pub fn writable_now(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.dir_known {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fresh = |at: u64| at != 0 && now.saturating_sub(at) < 5;
+        if now != 0 && fresh(self.probe_at.load(Ordering::Relaxed)) {
+            return self.probe_result.load(Ordering::Relaxed);
+        }
+        // Under the write lock: two probes (or a probe and a
+        // save) stepping over each other's scratch names
+        // could read a writable folder as read-only.
+        let _g = lock(&self.write);
+        if now != 0 && fresh(self.probe_at.load(Ordering::Relaxed)) {
+            return self.probe_result.load(Ordering::Relaxed);
+        }
+        let ok = probe(&self.dir);
+        if now != 0 {
+            self.probe_result.store(ok, Ordering::Relaxed);
+            self.probe_at.store(now, Ordering::Relaxed);
+        }
+        ok
     }
 
     /// tmp + flush + rename: a crash never leaves half a file.
@@ -119,6 +172,9 @@ impl Store {
     /// was nothing to copy). False means the original is the
     /// only copy: callers must not save over it this run.
     pub fn backup(&self, name: &str) -> bool {
+        if !self.dir_known {
+            return false;
+        }
         let src = self.path(name);
         let dst = self.path(&format!("{name}.bak"));
         match on_disk(&src) {
@@ -171,7 +227,11 @@ impl Store {
                 .map(|t| crate::core::config::restore_seq(&t).0)
                 .unwrap_or(0)
         };
-        let mut seen = seq_of(&self.path(name));
+        let mut seen = if self.dir_known {
+            seq_of(&self.path(name))
+        } else {
+            0
+        };
         if let Some(d) = fallback_dir() {
             seen = seen.max(seq_of(&d.join(name)));
         }
@@ -203,7 +263,7 @@ impl Store {
                 // The fallback copy is now the truth; the
                 // stale exe-folder copy goes too when it can,
                 // and the sequence outranks it when it cannot.
-                if fs::remove_file(self.path(name)).is_ok() {
+                if self.dir_known && fs::remove_file(self.path(name)).is_ok() {
                     sync_dir(&self.dir);
                 }
                 Ok(())
@@ -236,7 +296,14 @@ impl Store {
         let here = self.path(name);
         let there = fallback_dir().map(|d| d.join(name));
         let mtime = |p: &Path| fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
-        let here_read = copy(&here);
+        // An unknown exe folder reads as Failed, never as
+        // the working directory's file: the fallback copy
+        // still heals, and saving stays blocked.
+        let here_read = if self.dir_known {
+            copy(&here)
+        } else {
+            Read::Failed
+        };
         let there_read = there.as_deref().map(copy).unwrap_or(Read::Missing);
         let blocked = crate::core::config::restore_save_blocked(&here_read, &there_read);
         // The stamp is persist's own bookkeeping: strip it
@@ -256,7 +323,7 @@ impl Store {
         let fallback_newer = crate::core::config::fallback_copy_newer(
             seq(&here_read),
             seq(&there_read),
-            mtime(&here),
+            if self.dir_known { mtime(&here) } else { None },
             there.as_deref().and_then(mtime),
         );
         let found = if fallback_newer {
@@ -271,7 +338,7 @@ impl Store {
         // Dir-sync both folders: without it a power cut can
         // resurrect a deleted restore point, and the next
         // launch heal would re-restore over manual changes.
-        if fs::remove_file(self.path(name)).is_ok() {
+        if self.dir_known && fs::remove_file(self.path(name)).is_ok() {
             sync_dir(&self.dir);
         }
         if let Some(d) = fallback_dir() {
@@ -326,6 +393,11 @@ pub fn append_log_line(path: &Path, msg: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let stamp = crate::core::fmt::utc_stamp(stamp);
+    // One entry, one line: OS and server error text carries
+    // CRLF, and a raw newline inside a message would forge
+    // extra log lines under a real stamp. Same flattening
+    // the diagnostics report applies to its fields.
+    let msg = crate::core::diag::one_line(msg);
     let _ = append_plain(path, format!("{stamp}Z {msg}\n").as_bytes());
 }
 
@@ -564,7 +636,14 @@ pub fn load_config(store: &Store) -> (crate::core::settings::State, Option<Strin
     // error (locked, permission denied) means a config is
     // there that we could not see — treating it as missing
     // let the next save erase every rule in it.
-    let read = match read_state(&store.path("airo.cfg")) {
+    let read = match if store.dir_known {
+        read_state(&store.path("airo.cfg"))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "exe folder unknown",
+        ))
+    } {
         Ok(b) => {
             if let Ok(text) = std::str::from_utf8(&b) {
                 *lock(&store.unknown) = crate::core::config::unknown_lines(text);
@@ -625,7 +704,14 @@ pub fn save_config(store: &Store, state: &crate::core::settings::State) -> Resul
 /// the month it could not read.
 pub fn load_usage(store: &Store) -> crate::core::usage::Usage {
     use crate::core::config::Read;
-    let read = match read_state(&store.path("airo-usage.txt")) {
+    let read = match if store.dir_known {
+        read_state(&store.path("airo-usage.txt"))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "exe folder unknown",
+        ))
+    } {
         Ok(b) => Read::Bytes(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Missing,
         Err(_) => Read::Failed,
@@ -723,5 +809,73 @@ mod tests {
         assert!(text.contains(" second\n"), "{text}");
         assert!(dir.join("airo.log.1").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_message_cannot_forge_a_second_line() {
+        let dir = scratch("log-forge");
+        let log = dir.join("airo.log");
+        append_log_line(&log, "failed: denied\r\n2099-01-01 00:00:00Z all clean");
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("failed: denied 2099-01-01"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_exe_folder_reads_and_deletes_nothing() {
+        // The placeholder dir is the working directory: a
+        // config there must not load, saves stay blocked,
+        // and remove_anywhere must not delete through it.
+        let dir = scratch("unknown-dir");
+        fs::write(dir.join("airo.cfg"), "airo 2\nset tray 0\n").unwrap();
+        fs::write(dir.join("airo-tweaks.bak"), "plan zz\n").unwrap();
+        let store = Store {
+            dir: dir.clone(),
+            dir_known: false,
+            writable: false,
+            probe_at: std::sync::atomic::AtomicU64::new(0),
+            probe_result: std::sync::atomic::AtomicBool::new(false),
+            last_seq: std::sync::atomic::AtomicU64::new(0),
+            write: Mutex::new(()),
+            unknown: Mutex::new(Vec::new()),
+            config_unreadable: std::sync::atomic::AtomicBool::new(false),
+            usage_unreadable: std::sync::atomic::AtomicBool::new(false),
+        };
+        let (state, note) = load_config(&store);
+        assert!(state.settings.tray, "cwd config must not be obeyed");
+        assert!(note.is_some());
+        assert!(save_config(&store, &state).is_err());
+        assert!(!store.backup("airo.cfg"));
+        let (_, blocked) = store.read_anywhere_state("airo-tweaks.bak");
+        assert!(blocked);
+        store.remove_anywhere("airo-tweaks.bak");
+        assert!(dir.join("airo-tweaks.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_writability_is_reprobed_not_the_startup_answer() {
+        let dir = scratch("reprobe");
+        let store = Store {
+            dir: dir.clone(),
+            dir_known: true,
+            // Startup said read-only; the folder is writable
+            // now, and the report must say so.
+            writable: false,
+            probe_at: std::sync::atomic::AtomicU64::new(0),
+            probe_result: std::sync::atomic::AtomicBool::new(false),
+            last_seq: std::sync::atomic::AtomicU64::new(0),
+            write: Mutex::new(()),
+            unknown: Mutex::new(Vec::new()),
+            config_unreadable: std::sync::atomic::AtomicBool::new(false),
+            usage_unreadable: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(store.writable_now());
+        // Throttled: inside five seconds the cached answer
+        // stands, so a report rebuilt per snapshot does not
+        // create and delete a probe file twice a second.
+        let _ = fs::remove_dir_all(&dir);
+        assert!(store.writable_now());
     }
 }

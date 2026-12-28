@@ -8,7 +8,7 @@ use crate::core::layout::Rect;
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{panel_rect, sc as scale_px, Act, Prompt, UiState};
+use super::super::state::{panel_rect, sc as scale_px, Act, FieldKind, Prompt, UiState};
 use super::super::theme;
 
 pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
@@ -78,29 +78,31 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                     theme::BORDER
                 }),
             );
-            if c.typed.is_empty() {
+            if c.typed().is_empty() {
                 p.text(
                     Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h),
                     WORD,
                     p.fonts.num,
                     theme::FAINT,
                 );
-            } else {
-                p.text(
-                    Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h),
-                    &c.typed,
-                    p.fonts.num,
-                    theme::TEXT,
-                );
             }
-            let cx = fr.x + sc(12) + p.text_width(&c.typed, p.fonts.num) + 1;
-            p.line(
-                cx,
-                fr.y + sc(8),
-                cx,
-                fr.bottom() - sc(8),
-                theme::ACCENT_SOFT,
+            // Caret and selection show only while the field
+            // itself has focus; tabbing to a button hides
+            // them, like a Windows dialog.
+            let hit = chrome::draw_field(
+                p,
+                ui.scale,
+                ui.caret_on,
+                FieldKind::Prompt,
+                Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h),
+                &c.edit,
+                &mut ui.prompt_scroll,
+                p.fonts.num,
+                theme::TEXT,
+                ui.focus_act == Some(Act::PromptField),
+                false,
             );
+            ui.field_hits.push(hit);
             // The field is a Tab stop of its own, ring on
             // the exact field rect, so Tab can leave it for
             // the buttons and come back.
@@ -171,17 +173,20 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 p.fonts.title,
                 theme::TEXT,
             );
-            p.text(
-                Rect::new(
-                    panel.x + sc(22),
-                    panel.y + lay.subject_y,
-                    panel.w - sc(44),
-                    lay.subject_h,
-                ),
-                hint,
-                p.fonts.small,
-                theme::FAINT,
+            let hint_r = Rect::new(
+                panel.x + sc(22),
+                panel.y + lay.subject_y,
+                panel.w - sc(44),
+                lay.subject_h,
             );
+            p.text(hint_r, hint, p.fonts.small, theme::FAINT);
+            // A clamped panel ellipsizes the hint (the range
+            // a value must fall in lives there): the whole
+            // of it is one hover, or one Tab, away.
+            if p.text_width(hint, p.fonts.small) > hint_r.w {
+                ui.push(hint_r, Act::Info("prompt-hint"));
+                ui.tip(hint.to_string());
+            }
             let fr = Rect::new(
                 panel.x + sc(22),
                 panel.y + lay.field_y,
@@ -189,38 +194,36 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                 lay.field_h,
             );
             p.round(fr, sc(7), theme::BG, Some(theme::ACCENT));
-            // Caret clamped inside the field; long values show
-            // their tail so typing never goes blind.
-            let shown = tail_that_fits(p, value, fr.w - sc(24));
-            p.text(
+            // The window follows the caret; long values
+            // edit at any position without going blind.
+            let hit = chrome::draw_field(
+                p,
+                ui.scale,
+                ui.caret_on,
+                FieldKind::Prompt,
                 Rect::new(fr.x + sc(12), fr.y, fr.w - sc(24), fr.h),
-                &shown,
+                value,
+                &mut ui.prompt_scroll,
                 p.fonts.num,
                 theme::TEXT,
+                ui.focus_act == Some(Act::PromptField),
+                false,
             );
-            let cx =
-                (fr.x + sc(12) + p.text_width(&shown, p.fonts.num) + 1).min(fr.right() - sc(6));
-            p.line(
-                cx,
-                fr.y + sc(8),
-                cx,
-                fr.bottom() - sc(8),
-                theme::ACCENT_SOFT,
-            );
+            ui.field_hits.push(hit);
             ui.push(fr, Act::PromptField);
             ui.tip("Type here; Tab moves to Save and Cancel");
             if let (Some(e), Some(error_y)) = (error, lay.error_y) {
-                p.text(
-                    Rect::new(
-                        panel.x + sc(22),
-                        panel.y + error_y,
-                        panel.w - sc(44),
-                        sc(20),
-                    ),
-                    e,
-                    p.fonts.small,
-                    theme::BAD,
+                let error_r = Rect::new(
+                    panel.x + sc(22),
+                    panel.y + error_y,
+                    panel.w - sc(44),
+                    sc(20),
                 );
+                p.text(error_r, e, p.fonts.small, theme::BAD);
+                if p.text_width(e, p.fonts.small) > error_r.w {
+                    ui.push(error_r, Act::Info("prompt-error"));
+                    ui.tip(e.clone());
+                }
             }
             let by = panel.y + lay.button_y;
             let bw = p.text_width("Save", p.fonts.small) + sc(28);
@@ -239,7 +242,11 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
                     chrome::BtnStyle::Disabled
                 },
             );
-            ui.tip("Save this value");
+            ui.tip(if ok {
+                "Save this value"
+            } else {
+                "Type a value first"
+            });
             let cw = p.text_width("Cancel", p.fonts.small) + sc(28);
             chrome::button(
                 p,
@@ -252,22 +259,6 @@ pub fn draw(p: &Paint, ui: &mut UiState, body: Rect, prompt: &Prompt) {
             ui.tip("Close without saving");
         }
     }
-}
-
-/// The tail of `value` that fits `w` pixels, so the caret end
-/// of a long entry stays visible while typing.
-fn tail_that_fits(p: &Paint, value: &str, w: i32) -> String {
-    if p.text_width(value, p.fonts.num) <= w {
-        return value.to_string();
-    }
-    let mut start = value.len();
-    for (i, _) in value.char_indices().rev() {
-        if p.text_width(&value[i..], p.fonts.num) > w {
-            break;
-        }
-        start = i;
-    }
-    value[start..].to_string()
 }
 
 /// Vertical layout of a prompt at a given panel height.

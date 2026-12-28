@@ -5,6 +5,7 @@
 use crate::core::confirm::Confirm;
 use crate::core::layout::{tip_source, Rect, TipSource};
 use crate::core::settings::{Mode, SortKey};
+use crate::core::textedit::TextEdit;
 use crate::model::TweakId;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +45,13 @@ pub enum Act {
     SearchFocus,
     SearchClear,
     Sort(SortKey),
-    ConnFilter(String),
+    /// Filter Connections to one app, identified by the
+    /// connection row it was pressed on (path, remote
+    /// address, remote port): the path alone made every
+    /// row of one app share a focus identity, so Tab could
+    /// not tell rows apart or follow focus below the fold.
+    /// Menus pass an empty address and port 0.
+    ConnFilter(String, String, u16),
     ConnFilterClear,
     Tweak(TweakId),
     Telegram,
@@ -107,7 +114,41 @@ pub enum Act {
     SchedSave,
     SchedCancel,
     SchedEnabled,
+    /// An informational stop, keyed by a stable name: the
+    /// element does nothing when pressed, but its tooltip
+    /// carries an explanation (a tile's meaning, a heading's,
+    /// the full text of an ellipsized banner) that hover
+    /// alone used to reach. Tab lands on it, the ring hugs
+    /// the element, and the tip rests and shows exactly like
+    /// a hovered control's. Only elements whose tip says
+    /// something the screen does not already say get one —
+    /// static text in general is not a Tab stop.
+    Info(&'static str),
+    /// One day bar in the Usage chart, by epoch day. The
+    /// chart is a single Tab stop (see focusable): Left /
+    /// Right move between days and the tip names each one,
+    /// instead of thirty-one stops for one chart.
+    InfoDay(u32),
     None,
+}
+
+/// One Tab stop inside a scrolling list, recorded for every
+/// row at paint time — including rows below the fold that
+/// paint no region. Tab and the arrow keys walk this list
+/// by identity and scroll the row into view, instead of
+/// wrapping past every row that is not painted yet. `top`
+/// and `h` are in the list's content coordinates; `col`
+/// is the stop's column within its row, so Up / Down land
+/// on the same control one row over.
+#[derive(Clone, Debug)]
+pub struct ListStop {
+    pub act: Act,
+    pub col: u8,
+    pub top: i32,
+    pub h: i32,
+    pub view_h: i32,
+    pub max_scroll: i32,
+    pub slot: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +193,7 @@ pub enum Prompt {
     Text {
         title: String,
         hint: String,
-        value: String,
+        value: TextEdit,
         act: TextAct,
         /// Why the last Save did nothing, shown in red under the
         /// field instead of failing silently.
@@ -170,15 +211,50 @@ pub enum TextAct {
     AppLimit(String),
 }
 
+/// Which text field a painted geometry or a selection
+/// drag belongs to. One field has the keyboard at a time,
+/// but search and rate paint side by side and either can
+/// be clicked into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldKind {
+    Search,
+    Rate,
+    Prompt,
+}
+
+/// A field's painted text geometry from the last paint:
+/// where its visible text starts and the x of every char
+/// boundary in the visible window, so a click or drag
+/// lands the caret on the boundary the user pointed at
+/// without re-measuring in the message handler.
+#[derive(Clone, Debug)]
+pub struct FieldHit {
+    pub kind: FieldKind,
+    pub origin_x: i32,
+    /// (byte position, x relative to origin_x), in order.
+    pub bounds: Vec<(usize, i32)>,
+}
+
+/// One overlay layer, for the focus-return stack: detail,
+/// then the schedule editor over it, then a modal prompt
+/// over both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayerKind {
+    Detail,
+    Sched,
+    Prompt,
+}
+
 pub struct UiState {
     pub tab: Tab,
     pub scroll: [i32; 6],
     pub hover: Option<usize>,
     pub regions: Vec<Region>,
-    /// Search text per view (Apps and Connections keep their own).
-    pub search: [String; 6],
+    /// Search text per view (Apps and Connections keep
+    /// their own, caret and selection included).
+    pub search: [TextEdit; 6],
     pub search_focus: bool,
-    pub rate_edit: Option<String>,
+    pub rate_edit: Option<TextEdit>,
     pub conn_filter: Option<String>,
     /// Last mouse position in the client area, None once it left.
     pub mouse: Option<(i32, i32)>,
@@ -228,6 +304,18 @@ pub struct UiState {
     /// control each paint or cleared.
     pub focus: Option<usize>,
     pub focus_act: Option<Act>,
+    /// Where focus returns when each open layer closes: the
+    /// control that opened it, captured at open time. A
+    /// layer used to clear focus on close (the detail
+    /// panel) or seed the layer under it (a prompt over
+    /// the main view cleared it), so a keyboard user who
+    /// opened a panel from row 40, or a budget prompt from
+    /// its button, landed back at the header and had to
+    /// Tab the whole way again. Entries are labeled by
+    /// layer so a layer that vanishes on its own (the
+    /// detail row evicted under the schedule editor) can
+    /// drop exactly its own entry.
+    pub focus_return: Vec<(LayerKind, Option<Act>)>,
     /// Draw the focus ring only while the keyboard is the
     /// input in use (the UISF_HIDEFOCUS convention): a click
     /// moves focus silently, Tab shows the ring again.
@@ -266,6 +354,38 @@ pub struct UiState {
     /// Parsed release notes, cached by their exact text so a
     /// repaint does not re-parse markdown every frame.
     pub update_notes_cache: Option<(String, Vec<crate::core::update::NoteBlock>)>,
+    /// Every Tab stop in the current view's scrolling list,
+    /// in reading order, rebuilt each paint (see ListStop).
+    pub list_stops: Vec<ListStop>,
+    /// The scrolling list's viewport rect at the last paint,
+    /// so Tab entering the list can tell a target above it
+    /// from one below it when the edge stop is off screen.
+    pub list_clip: Option<Rect>,
+    /// Painted field geometries from the last paint, for
+    /// click/drag caret placement. Rebuilt every paint.
+    pub field_hits: Vec<FieldHit>,
+    /// The field a selection drag is running in, while
+    /// the mouse button is held with capture.
+    pub field_drag: Option<FieldKind>,
+    /// The prompt field's scroll hint. The prompt is
+    /// cloned for painting, so its edit cannot carry the
+    /// hint back; a stale hint is harmless because the
+    /// visible window always re-centres on the caret.
+    pub prompt_scroll: usize,
+    /// Caret blink phase: true draws the caret. The blink
+    /// timer toggles it while a field has the keyboard;
+    /// any key or click resets it solid.
+    pub caret_on: bool,
+    /// System caret blink interval, None when the system
+    /// says the caret never blinks.
+    pub caret_blink_ms: Option<u32>,
+    /// The blink timer is running. A prompt opened from
+    /// the tray gets no key or click to arm it, so the
+    /// tick arms it when a field is active without one.
+    pub caret_timer_on: bool,
+    /// A high surrogate from WM_CHAR waiting for its low
+    /// half: astral chars (emoji) arrive as two messages.
+    pub pending_surrogate: Option<u32>,
 }
 
 impl UiState {
@@ -298,6 +418,7 @@ impl UiState {
             prompt_range: None,
             focus: None,
             focus_act: None,
+            focus_return: Vec::new(),
             focus_visible: false,
             focus_since: std::time::Instant::now(),
             eat_char: false,
@@ -308,6 +429,15 @@ impl UiState {
             update_scrollbar: None,
             update_drag: None,
             update_notes_cache: None,
+            list_stops: Vec::new(),
+            list_clip: None,
+            field_hits: Vec::new(),
+            field_drag: None,
+            prompt_scroll: 0,
+            caret_on: true,
+            caret_blink_ms: Some(530),
+            caret_timer_on: false,
+            pending_surrogate: None,
         }
     }
 
@@ -328,12 +458,17 @@ impl UiState {
     }
 
     pub fn search(&self) -> &str {
-        &self.search[self.tab_index()]
+        self.search[self.tab_index()].text()
     }
 
-    pub fn search_mut(&mut self) -> &mut String {
+    pub fn search_edit(&mut self) -> &mut TextEdit {
         let i = self.tab_index();
         &mut self.search[i]
+    }
+
+    /// The painted geometry of one field, if it painted.
+    pub fn field_hit(&self, kind: FieldKind) -> Option<&FieldHit> {
+        self.field_hits.iter().find(|h| h.kind == kind)
     }
 
     pub fn has_search(&self) -> bool {
@@ -353,13 +488,45 @@ impl UiState {
             // typed digits went into an invisible buffer that
             // Enter could still commit.
             self.rate_edit = None;
+            self.field_drag = None;
             self.sched_edit = None;
             self.sched_draft = None;
             // The detail panel belongs to the Apps list it came
             // from; left open it floats over the next view and
             // swallows its clicks.
             self.detail = None;
+            // Their return entries die with them: a stale
+            // entry would hand focus to a control in the
+            // view just left when a later layer closes.
+            self.focus_return
+                .retain(|(kind, _)| *kind == LayerKind::Prompt);
         }
+    }
+
+    /// Capture the control opening `kind`, so closing the
+    /// layer can hand focus back to it. Called before the
+    /// layer seeds its own focus.
+    pub fn push_focus_return(&mut self, kind: LayerKind) {
+        // One entry per layer: reopening replaces, never
+        // stacks a second return for the same layer.
+        self.focus_return.retain(|(k, _)| *k != kind);
+        self.focus_return.push((kind, self.focus_act.clone()));
+    }
+
+    /// The return captured for `kind`, removed. None means
+    /// no entry was captured (the layer was opened without
+    /// going through the capture, or already closed);
+    /// Some(None) means it was opened with nothing focused.
+    pub fn pop_focus_return(&mut self, kind: LayerKind) -> Option<Option<Act>> {
+        let pos = self.focus_return.iter().rposition(|(k, _)| *k == kind)?;
+        Some(self.focus_return.remove(pos).1)
+    }
+
+    /// Drop `kind`'s return without using it: the layer
+    /// vanished under another layer, so its invoker is no
+    /// longer where focus should land when the top closes.
+    pub fn forget_focus_return(&mut self, kind: LayerKind) {
+        self.focus_return.retain(|(k, _)| *k != kind);
     }
 
     /// A click gives the clicked control keyboard focus, the
@@ -445,6 +612,22 @@ impl UiState {
             }
             out.push(i);
         }
+        // The Usage chart is one Tab stop, not one per day:
+        // keep the day focus already names, else the last
+        // day (today, the lit bar). Left / Right walk days.
+        let days: Vec<usize> = out
+            .iter()
+            .copied()
+            .filter(|&i| matches!(self.regions[i].act, Act::InfoDay(_)))
+            .collect();
+        if days.len() > 1 {
+            let keep = days
+                .iter()
+                .copied()
+                .find(|&i| Some(&self.regions[i].act) == self.focus_act.as_ref())
+                .unwrap_or(*days.last().unwrap());
+            out.retain(|&i| i == keep || !matches!(self.regions[i].act, Act::InfoDay(_)));
+        }
         // Update dialog Tab order is Install, Later, Dismiss
         // (the default button first), whatever the visual
         // left-to-right button order is.
@@ -507,6 +690,9 @@ impl UiState {
 
     pub fn begin_paint(&mut self) {
         self.regions.clear();
+        self.field_hits.clear();
+        self.list_stops.clear();
+        self.list_clip = None;
         self.clip = None;
         self.detail_range = None;
         self.sched_range = None;
@@ -591,7 +777,11 @@ impl UiState {
     /// moved last (see layout::tip_source). The keyboard tip
     /// anchors at the control itself, since there is no
     /// pointer to follow.
-    pub fn active_tip(&self) -> Option<(&str, (i32, i32))> {
+    /// The anchor is the pointer as a zero-size rect, or
+    /// the focused control's exact rect (its ring box when
+    /// it has one), so placement can flip above the
+    /// control without covering it.
+    pub fn active_tip(&self) -> Option<(&str, Rect)> {
         // Only the topmost open layer answers: a tip for a
         // control buried under the schedule editor or the
         // prompt must not show through it.
@@ -615,11 +805,15 @@ impl UiState {
         match tip_source(pointer, keyboard, TIP_DELAY.as_millis() as u64)? {
             TipSource::Pointer => {
                 let (i, m) = (self.hover?, self.mouse?);
-                self.regions.get(i)?.tip.as_deref().map(|t| (t, m))
+                self.regions
+                    .get(i)?
+                    .tip
+                    .as_deref()
+                    .map(|t| (t, Rect::new(m.0, m.1, 0, 0)))
             }
             TipSource::Keyboard => {
                 let r = focused?;
-                r.tip.as_deref().map(|t| (t, (r.rect.x, r.rect.bottom())))
+                r.tip.as_deref().map(|t| (t, r.ring.unwrap_or(r.rect)))
             }
         }
     }
@@ -808,6 +1002,90 @@ mod tests {
     }
 
     #[test]
+    fn informational_stops_tab_but_plain_regions_do_not() {
+        // A tile whose meaning lives in its tooltip is a Tab
+        // stop under its own stable key; an Act::None region
+        // (panel padding, a day bar) still is not, and two
+        // tiles never share an identity.
+        let mut ui = UiState::new();
+        ui.regions = vec![
+            region(Act::Info("latency-tile-0"), Rect::new(20, 100, 130, 64)),
+            region(Act::None, Rect::new(160, 100, 130, 64)),
+            region(Act::Info("latency-tile-1"), Rect::new(300, 100, 130, 64)),
+            region(Act::Guard, Rect::new(20, 200, 160, 32)),
+        ];
+        assert_eq!(ui.focusable(), vec![0, 2, 3]);
+        assert_eq!(ui.region_for_act(&Act::Info("latency-tile-1")), Some(2));
+        // The day chart is one stop: today by default, the
+        // focused day once arrows have moved there.
+        let mut ui = UiState::new();
+        ui.regions = (0..5)
+            .map(|d| region(Act::InfoDay(d), Rect::new(20 + d as i32 * 20, 100, 16, 44)))
+            .collect();
+        assert_eq!(ui.focusable(), vec![4]);
+        ui.focus_act = Some(Act::InfoDay(1));
+        assert_eq!(ui.focusable(), vec![1]);
+    }
+
+    #[test]
+    fn focus_returns_to_the_control_that_opened_each_layer() {
+        // Row -> detail -> schedule editor -> time prompt:
+        // each close hands focus to its own invoker, in
+        // reverse order, never to a buried layer's.
+        let mut ui = UiState::new();
+        ui.focus_act = Some(Act::AppDetail("a.exe".into()));
+        ui.push_focus_return(LayerKind::Detail);
+        ui.focus_act = Some(Act::ScheduleEdit("a.exe".into()));
+        ui.push_focus_return(LayerKind::Sched);
+        ui.focus_act = Some(Act::SchedTime(true));
+        ui.push_focus_return(LayerKind::Prompt);
+        assert_eq!(
+            ui.pop_focus_return(LayerKind::Prompt),
+            Some(Some(Act::SchedTime(true)))
+        );
+        assert_eq!(
+            ui.pop_focus_return(LayerKind::Sched),
+            Some(Some(Act::ScheduleEdit("a.exe".into())))
+        );
+        assert_eq!(
+            ui.pop_focus_return(LayerKind::Detail),
+            Some(Some(Act::AppDetail("a.exe".into())))
+        );
+        assert_eq!(ui.pop_focus_return(LayerKind::Detail), None);
+        // Opened with nothing focused is Some(None), not a
+        // missing entry: the caller seeds or clears.
+        ui.focus_act = None;
+        ui.push_focus_return(LayerKind::Prompt);
+        assert_eq!(ui.pop_focus_return(LayerKind::Prompt), Some(None));
+        // Reopening a layer replaces its entry, and a
+        // layer vanishing under another drops only its own.
+        ui.focus_act = Some(Act::BudgetEdit);
+        ui.push_focus_return(LayerKind::Prompt);
+        ui.focus_act = Some(Act::AppMenuMain);
+        ui.push_focus_return(LayerKind::Prompt);
+        ui.focus_act = Some(Act::AppDetail("b.exe".into()));
+        ui.push_focus_return(LayerKind::Detail);
+        ui.forget_focus_return(LayerKind::Detail);
+        assert_eq!(
+            ui.pop_focus_return(LayerKind::Prompt),
+            Some(Some(Act::AppMenuMain))
+        );
+        assert!(ui.focus_return.is_empty());
+        // A view switch kills the detail/editor entries
+        // with their layers; a prompt entry survives.
+        ui.focus_act = Some(Act::AppDetail("a.exe".into()));
+        ui.push_focus_return(LayerKind::Detail);
+        ui.focus_act = Some(Act::BudgetEdit);
+        ui.push_focus_return(LayerKind::Prompt);
+        ui.set_tab(Tab::Conns);
+        assert_eq!(ui.pop_focus_return(LayerKind::Detail), None);
+        assert_eq!(
+            ui.pop_focus_return(LayerKind::Prompt),
+            Some(Some(Act::BudgetEdit))
+        );
+    }
+
+    #[test]
     fn clicking_empty_space_clears_focus() {
         let mut ui = UiState::new();
         ui.focus = Some(3);
@@ -898,7 +1176,7 @@ mod tests {
         ui.prompt = Some(Prompt::Text {
             title: "t".into(),
             hint: "h".into(),
-            value: String::new(),
+            value: TextEdit::empty(),
             act: TextAct::Budget,
             error: None,
         });

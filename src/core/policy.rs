@@ -25,11 +25,26 @@ pub fn build_modes(
             (p.clone(), cap)
         })
         .collect();
+    // Sorted before the Focus shares merge, so each share
+    // binary-searches the manual caps instead of scanning
+    // them: this runs every sampler tick, and the scan was
+    // quadratic in (manual limits x Focus shares) string
+    // compares. Shares added here are tracked separately so
+    // a repeated share still loses to the first, exactly as
+    // the scan's find-the-pushed-entry behaved.
+    caps.sort();
+    let mut added: Vec<&str> = Vec::new();
     for (p, c) in extra_caps {
         // A zero share would mean "no cap" to the engine, so it is
         // never handed over as one; a manual Limit wins over a
         // Focus share for the same app.
-        if *c > 0 && !caps.iter().any(|(x, _)| x == p) {
+        if *c > 0
+            && caps
+                .binary_search_by(|(x, _)| x.as_str().cmp(p.as_str()))
+                .is_err()
+            && !added.contains(&p.as_str())
+        {
+            added.push(p.as_str());
             caps.push((p.clone(), *c));
         }
     }
@@ -280,6 +295,38 @@ pub fn flush_step(owner_blocked: Option<bool>) -> HeldStep {
     }
 }
 
+/// What the scheduler does with the front held packet.
+/// Stale wins over due: a packet held past the stale bound
+/// is dropped, never sent late. The flush used to send
+/// every due packet first and only then look for over-age
+/// ones, but a due time is at most the pacer's 1.5 s debt
+/// cap after queueing, so anything over-age was always
+/// already due and the stale drop could only fire after a
+/// scheduler stall — exactly when it sent the whole stale
+/// queue instead. A front packet neither due nor stale
+/// waits; the queue behind it is younger still.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DueStep {
+    Send,
+    DropStale,
+    Wait,
+}
+
+/// Held past this, a packet is stale: a TCP segment two
+/// seconds late costs its connection more than a clean
+/// retransmit.
+pub const HELD_STALE_NS: u64 = 2_000_000_000;
+
+pub fn due_step(due_ns: u64, queued_ns: u64, now_ns: u64) -> DueStep {
+    if now_ns.saturating_sub(queued_ns) > HELD_STALE_NS {
+        DueStep::DropStale
+    } else if due_ns <= now_ns {
+        DueStep::Send
+    } else {
+        DueStep::Wait
+    }
+}
+
 /// Paths whose Block filter removal must stay queued after a
 /// sweep of the firewall filters. A sweep that failed (or never
 /// ran because the filter engine was down) proves nothing was
@@ -340,6 +387,15 @@ mod tests {
         st.settings.limit_kb = 300;
         st.modes.insert("a".into(), Mode::Limit);
         let p = build(&st, &[("a".into(), 5), ("b".into(), 7)], &[]);
+        assert_eq!(p.caps, vec![("a".into(), 300_000), ("b".into(), 7)]);
+        // A repeated Focus share loses to the first one, and
+        // a zero share never becomes a cap (the binary-search
+        // merge must keep the old scan's exact answers).
+        let p = build(
+            &st,
+            &[("b".into(), 7), ("b".into(), 9), ("c".into(), 0)],
+            &[],
+        );
         assert_eq!(p.caps, vec![("a".into(), 300_000), ("b".into(), 7)]);
     }
 
@@ -565,6 +621,35 @@ mod tests {
         // fail open — a bystander must not lose traffic
         // because the session ended.
         assert_eq!(flush_step(None), HeldStep::Send);
+    }
+
+    #[test]
+    fn a_stale_held_packet_drops_even_when_due() {
+        // Queued at 1 s, due at 2.5 s (the debt cap): at
+        // 3 s exactly it is due and not yet stale, so it
+        // sends; one nanosecond later it is stale and
+        // drops, due or not. A scheduler stall past the
+        // stale bound must not flush the queue late.
+        let q = 1_000_000_000;
+        assert_eq!(
+            due_step(q + 1_500_000_000, q, q + 1_499_999_999),
+            DueStep::Wait
+        );
+        assert_eq!(
+            due_step(q + 1_500_000_000, q, q + 2_000_000_000),
+            DueStep::Send
+        );
+        assert_eq!(
+            due_step(q + 1_500_000_000, q, q + 2_000_000_001),
+            DueStep::DropStale
+        );
+        // Not due and stale (a due pushed out by a cap
+        // change) drops the same way; fresh and due sends.
+        assert_eq!(
+            due_step(q + 9_000_000_000, q, q + 2_000_000_001),
+            DueStep::DropStale
+        );
+        assert_eq!(due_step(q, q, q), DueStep::Send);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::model::Snapshot;
 
 use super::super::chrome;
 use super::super::paint::Paint;
-use super::super::state::{Act, UiState};
+use super::super::state::{Act, ListStop, UiState};
 use super::super::theme;
 
 pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &usage::Usage) {
@@ -145,17 +145,21 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
             // with its right edge, under the labels.
             let (bx, bw2) = layout::bar_slot(plot, n, i as i32, sc(3), sc(2));
             let by = plot.bottom() - bh2;
+            // ACCENT_DIM, not ACCENT_BG: the tint measured
+            // 1.18:1 on the card and the bars were nearly
+            // invisible (see core::palette).
             let color = if d.day == last_day {
                 theme::ACCENT
             } else {
-                theme::ACCENT_BG
+                theme::ACCENT_DIM
             };
             p.round(Rect::new(bx, by, bw2, bh2), sc(2), color, None);
-            // Hovering a bar names its day and split; the
+            // A bar names its day and split, on hover and by
+            // keyboard: the chart is one Tab stop and Left /
+            // Right walk the days (see Act::InfoDay). The
             // region spans the full plot height so a near-zero
-            // day is as easy to point at as the busiest, and it
-            // takes no clicks and no Tab stop.
-            ui.push(Rect::new(bx, plot.y, bw2, plot.h), Act::None);
+            // day is as easy to point at as the busiest.
+            ui.push(Rect::new(bx, plot.y, bw2, plot.h), Act::InfoDay(d.day));
             ui.tip(usage::day_tip(d));
         }
         y += ch + card_gap;
@@ -164,8 +168,21 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     // Header row: title, budget, export.
     let hh = header_h;
     let (tv, tu) = fmt::bytes(snap.today_bytes);
+    // The title yields to the buttons: its fixed sc(300)
+    // box painted under them in a clamped window, and the
+    // buttons then covered the ellipsized tail.
+    let export_w = p.text_width("Export CSV", p.fonts.small) + sc(24);
+    let budget_w = p.text_width(
+        if snap.budget_mb > 0 {
+            "Budget\u{2026}"
+        } else {
+            "Set a budget\u{2026}"
+        },
+        p.fonts.small,
+    ) + sc(24);
+    let title_w = (inner.w - export_w - budget_w - sc(20)).clamp(0, sc(300));
     p.text(
-        Rect::new(inner.x, y, sc(300), hh),
+        Rect::new(inner.x, y, title_w, hh),
         &format!("LAST 31 DAYS \u{b7} today {tv} {tu}"),
         p.fonts.small,
         theme::FAINT,
@@ -238,9 +255,9 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         return;
     }
 
-    // Column headings. Hovering one explains it in plain
-    // words; the region takes no clicks and no Tab stop, like
-    // the Connections headings.
+    // Column headings explain themselves in plain words, on
+    // hover and on Tab alike, like the Connections headings.
+    // The ring hugs the measured label, not the whole column.
     let head_h = sc(24);
     let cols = usage_cols(list, s);
     let head_cols = [
@@ -249,14 +266,30 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         (cols.up, true),
         (cols.total, true),
     ];
-    for ((col, right), (label, tip)) in head_cols.into_iter().zip(fmt::USAGE_HEADINGS) {
+    for (hi, ((col, right), (label, tip))) in
+        head_cols.into_iter().zip(fmt::USAGE_HEADINGS).enumerate()
+    {
         let r = Rect::new(col.x, list.y, col.w, head_h);
         if right {
             p.text_right(r, label, p.fonts.small, theme::FAINT);
         } else {
             p.text(r, label, p.fonts.small, theme::FAINT);
         }
-        ui.push(r, Act::None);
+        let tw = p.text_width(label, p.fonts.small).min(r.w);
+        let ring =
+            Rect::new(if right { r.right() - tw } else { r.x }, 0, tw, sc(16)).center_in(r, sc(16));
+        ui.push_ring(
+            r,
+            Act::Info(
+                [
+                    "usage-heading-0",
+                    "usage-heading-1",
+                    "usage-heading-2",
+                    "usage-heading-3",
+                ][hi],
+            ),
+            ring,
+        );
         ui.tip(tip);
     }
     p.line(
@@ -270,6 +303,27 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
     let rows = Rect::new(list.x, list.y + head_h, list.w, (list.h - head_h).max(0));
     let scroll = ui.scroll[4].clamp(0, layout::max_scroll(rows.h, rh, top.len()));
     ui.scroll[4] = scroll;
+    // Every row is a recorded Tab stop, painted or not, so
+    // Tab follows focus below the fold (see ListStop).
+    for (i, (path, ..)) in top.iter().enumerate() {
+        // Only apps the live snapshot knows can open the
+        // detail panel: a history-only app (used yesterday,
+        // no rule, not seen this session) set `detail` and
+        // the next paint silently cleared it — a dead click
+        // the tip promised would show rules.
+        if !path.is_empty() && snap.apps.iter().any(|a| &a.path == path) {
+            ui.list_stops.push(ListStop {
+                act: Act::AppDetail(path.clone()),
+                col: 0,
+                top: i as i32 * rh,
+                h: rh,
+                view_h: rows.h,
+                max_scroll: layout::max_scroll(rows.h, rh, top.len()),
+                slot: 4,
+            });
+        }
+    }
+    ui.list_clip = Some(rows);
     let (first, count) = layout::visible_range(rows.h, rh, scroll, top.len());
     let saved = p.save();
     p.clip(rows);
@@ -282,19 +336,37 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
         if rr.bottom() <= rows.y || rr.y >= rows.bottom() {
             continue;
         }
+        // Boundary-safe: a name from the history file may end
+        // in a multi-byte character where len-4 would split it.
+        let display = name
+            .get(..name.len().saturating_sub(4))
+            .filter(|_| name.len() > 4 && name.to_lowercase().ends_with(".exe"))
+            .unwrap_or(name.as_str());
+        // Saturating: planted history rows can sit at the
+        // u64 edge (see core::usage); the share and total
+        // must stop there, never wrap small.
+        let share = if grand > 0 {
+            down.saturating_add(*up) as f64 / grand as f64 * 100.0
+        } else {
+            0.0
+        };
+        let label = format!("{display}  \u{b7}  {}", share_label(share));
         let idx = ui.next();
         let hov = ui.hovered(idx);
         if path.is_empty() {
             ui.push(rr, Act::None);
+        } else if !snap.apps.iter().any(|a| &a.path == path) {
+            ui.push(rr, Act::None);
+            ui.tip(format!(
+                "{path} \u{2014} not seen this session, so there are no live rules to show. It appears in Apps when it runs or has a rule."
+            ));
         } else {
-            // The whole row clicks; the ring hugs the app
-            // name, like the Apps list, not the full row
-            // over its numbers.
-            ui.push_ring(
-                rr,
-                Act::AppDetail(path.clone()),
-                Rect::new(cols.app.x, rr.y, cols.app.w, rh),
-            );
+            // The whole row clicks; the ring hugs the
+            // measured name and share, centered in the row,
+            // not the full app column over empty room.
+            let nw = p.text_width(&label, p.fonts.text).min(cols.app.w);
+            let ring = Rect::new(cols.app.x, 0, nw, sc(20)).center_in(rr, sc(20));
+            ui.push_ring(rr, Act::AppDetail(path.clone()), ring);
             ui.tip(format!("{path} — click for detail and rules"));
         }
         if hov {
@@ -305,26 +377,15 @@ pub fn draw(p: &Paint, ui: &mut UiState, snap: &Snapshot, body: Rect, usage: &us
                 None,
             );
         }
-        // Boundary-safe: a name from the history file may end
-        // in a multi-byte character where len-4 would split it.
-        let display = name
-            .get(..name.len().saturating_sub(4))
-            .filter(|_| name.len() > 4 && name.to_lowercase().ends_with(".exe"))
-            .unwrap_or(name.as_str());
-        let share = if grand > 0 {
-            (down + up) as f64 / grand as f64 * 100.0
-        } else {
-            0.0
-        };
         p.text(
             Rect::new(cols.app.x, rr.y, cols.app.w, rh),
-            &format!("{display}  \u{b7}  {}", share_label(share)),
+            &label,
             p.fonts.text,
             theme::TEXT,
         );
         let (dv, du) = fmt::bytes(*down);
         let (uv, uu) = fmt::bytes(*up);
-        let (tv, tu) = fmt::bytes(down + up);
+        let (tv, tu) = fmt::bytes(down.saturating_add(*up));
         p.text_right(
             Rect::new(cols.down.x, rr.y, cols.down.w, rh),
             &format!("{dv} {du}"),

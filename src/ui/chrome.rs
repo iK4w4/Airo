@@ -3,14 +3,16 @@
 //! status bar, banners, buttons, switches and the scrollbar.
 
 use windows_sys::Win32::Foundation::COLORREF;
+use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 use crate::core::fmt;
 use crate::core::layout::{self, Rect};
 use crate::core::settings::Mode;
+use crate::core::textedit::TextEdit;
 use crate::model::{EngineState, Snapshot};
 
 use super::paint::{Paint, GITHUB_PATH, TELEGRAM_PATH};
-use super::state::{centered_dot, scrollbar_grab, Act, Tab, UiState, TABS};
+use super::state::{centered_dot, scrollbar_grab, Act, FieldHit, FieldKind, Tab, UiState, TABS};
 use super::theme;
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -21,6 +23,85 @@ fn sc(ui: &UiState, v: i32) -> i32 {
 
 pub fn engine_ok(snap: &Snapshot) -> bool {
     !matches!(snap.engine, EngineState::Unavailable(_))
+}
+
+/// Draw one single-line field's text inside `text_r`: the
+/// visible window scrolled to the caret (never ellipsized
+/// blind), the selection highlighted and the caret drawn
+/// while the field has the keyboard and the blink phase
+/// is on. Returns the painted geometry for click/drag
+/// caret placement. `scroll` is the window hint, updated
+/// to the window actually shown. The caller draws any
+/// placeholder first; an empty field is just its caret.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_field(
+    p: &Paint,
+    scale: f32,
+    caret_on: bool,
+    kind: FieldKind,
+    text_r: Rect,
+    edit: &TextEdit,
+    scroll: &mut usize,
+    font: HFONT,
+    color: COLORREF,
+    focused: bool,
+    right_align: bool,
+) -> FieldHit {
+    let sc = |v: i32| (v as f32 * scale).round() as i32;
+    let measure = |s: &str| p.text_width(s, font);
+    let (start, end) = edit.visible_range(*scroll, text_r.w, measure);
+    *scroll = start;
+    let visible = &edit.text()[start..end];
+    let vis_w = measure(visible);
+    let origin_x = if right_align {
+        text_r.right() - vis_w
+    } else {
+        text_r.x
+    };
+    let mut bounds: Vec<(usize, i32)> = visible
+        .char_indices()
+        .map(|(i, _)| (start + i, measure(&visible[..i])))
+        .collect();
+    bounds.push((end, vis_w));
+    let x_of = |pos: usize| origin_x + measure(&edit.text()[start..pos.clamp(start, end)]);
+    let saved = p.save();
+    p.clip(text_r);
+    if focused && edit.has_selection() {
+        let (lo, hi) = edit.selection();
+        let x1 = x_of(lo);
+        let x2 = x_of(hi);
+        if x2 > x1 {
+            p.fill(
+                Rect::new(x1, text_r.y + sc(4), x2 - x1, (text_r.h - sc(8)).max(0)),
+                theme::ACCENT_BG,
+            );
+        }
+    }
+    if !visible.is_empty() {
+        // Width past the measured text so DrawText never
+        // ellipsizes the window that was chosen to fit;
+        // the clip keeps it inside the field.
+        p.text(
+            Rect::new(origin_x, text_r.y, vis_w + sc(4), text_r.h),
+            visible,
+            font,
+            color,
+        );
+    }
+    if focused && caret_on {
+        let caret_w = sc(1).max(1);
+        let cx = x_of(edit.caret()).clamp(text_r.x, (text_r.right() - caret_w).max(text_r.x));
+        p.fill(
+            Rect::new(cx, text_r.y + sc(8), caret_w, (text_r.h - sc(16)).max(0)),
+            theme::ACCENT_SOFT,
+        );
+    }
+    p.restore(saved);
+    FieldHit {
+        kind,
+        origin_x,
+        bounds,
+    }
 }
 
 /// Header: wordmark, the view tabs, and live totals at right.
@@ -257,43 +338,54 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         );
         let arrow_w = sc(ui, 26);
         let value_r = Rect::new(field.x, field.y, field.w - arrow_w, field.h);
-        let shown = match &ui.rate_edit {
-            Some(t) => t.clone(),
-            None => snap.limit_kb.to_string(),
-        };
         let unit_w = sc(ui, 34);
-        p.text_right(
+        // Right-aligned in its slot, caret and selection
+        // included while editing; the displayed value when
+        // not editing is a throwaway edit at its end.
+        let mut rate_scroll = ui.rate_edit.as_ref().map(|e| e.scroll()).unwrap_or(0);
+        let shown;
+        let rate_edit = match &ui.rate_edit {
+            Some(e) => e,
+            None => {
+                shown = TextEdit::from(snap.limit_kb.to_string());
+                &shown
+            }
+        };
+        let rate_hit = draw_field(
+            p,
+            ui.scale,
+            ui.caret_on,
+            FieldKind::Rate,
             Rect::new(
                 value_r.x,
                 value_r.y,
                 value_r.w - unit_w - sc(ui, 4),
                 value_r.h,
             ),
-            &shown,
+            rate_edit,
+            &mut rate_scroll,
             p.fonts.num,
             if dim { theme::FAINT } else { theme::TEXT },
+            editing,
+            true,
         );
+        if let Some(e) = &mut ui.rate_edit {
+            e.set_scroll(rate_scroll);
+        }
+        if !dim {
+            ui.field_hits.push(rate_hit);
+        }
         p.text(
             Rect::new(value_r.right() - unit_w, value_r.y, unit_w, value_r.h),
             "KB/s",
             p.fonts.small,
             if dim { theme::FAINT } else { theme::MUTED },
         );
-        if editing {
-            let cx = value_r.right() - unit_w - sc(ui, 4) + 1;
-            p.line(
-                cx,
-                field.y + sc(ui, 8),
-                cx,
-                field.bottom() - sc(ui, 8),
-                theme::ACCENT_SOFT,
-            );
-        }
         if dim {
             // Inert while the engine is off: the value stays
             // readable, the click does nothing, and the tip
             // says why instead of inviting a type-in.
-            ui.push(value_r, Act::None);
+            ui.push(value_r, Act::Info("rate-off"));
             ui.tip("Rate controls are off right now; the banner above says why. This rate is kept for when they return.");
         } else {
             ui.push(value_r, Act::RateEdit);
@@ -325,7 +417,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             },
         );
         if dim {
-            ui.push(ar, Act::None);
+            ui.push(ar, Act::Info("rate-presets-off"));
             ui.tip("Rate controls are off right now; the banner above says why.");
         } else {
             ui.push(ar, Act::RatePresets);
@@ -402,9 +494,19 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
 
     // Search box.
     let avail = right - sc(ui, 24) - left;
+    // With a Connections filter on, the search yields room
+    // for its chip: at 200% in a clamped window the chip
+    // used to hide outright, leaving Esc as the only way
+    // to clear a filter the empty state told the user to
+    // clear. The search keeps at least half its room.
+    let reserve = if ui.tab == Tab::Conns && ui.conn_filter.is_some() {
+        sc(ui, 132).min((avail / 2).max(0))
+    } else {
+        0
+    };
     // Never wider than the room: the old 160 minimum
     // painted over the Focus switch beside a long chip.
-    let bw = layout::search_width(avail, ui.scale);
+    let bw = layout::search_width(avail - reserve, ui.scale);
     let br = Rect::new(left, by, bw, bh);
     let focused = ui.search_focus;
     let idx = ui.next();
@@ -445,47 +547,35 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     } else {
         Rect::new(br.x + sc(ui, 8), br.y, (br.w - sc(ui, 16)).max(0), br.h)
     };
-    let q = ui.search().to_string();
+    let q_empty = ui.search().is_empty();
     let hint = if ui.tab == Tab::Conns {
         "Search app, name or address"
     } else {
         "Search apps"
     };
-    if q.is_empty() {
+    if q_empty {
         p.text(text_r, hint, p.fonts.text, theme::FAINT);
-    } else {
-        // Long query: show its tail so the caret end stays
-        // visible instead of typing blind past the box edge.
-        let mut shown = q.as_str();
-        while p.text_width(shown, p.fonts.text) > text_r.w && !shown.is_empty() {
-            shown = &shown[shown
-                .char_indices()
-                .nth(1)
-                .map(|(i, _)| i)
-                .unwrap_or(shown.len())..];
-        }
-        p.text(text_r, shown, p.fonts.text, theme::TEXT);
-        if focused {
-            let w = p.text_width(shown, p.fonts.text);
-            let cx = (text_r.x + w + 1).min(text_r.right());
-            p.line(
-                cx,
-                br.y + sc(ui, 8),
-                cx,
-                br.bottom() - sc(ui, 8),
-                theme::ACCENT_SOFT,
-            );
-        }
     }
-    if focused && q.is_empty() {
-        p.line(
-            text_r.x + 1,
-            br.y + sc(ui, 8),
-            text_r.x + 1,
-            br.bottom() - sc(ui, 8),
-            theme::ACCENT_SOFT,
-        );
-    }
+    // The window follows the caret, so a long query edits
+    // at any position without typing blind past the edge.
+    let ti = ui.tab_index();
+    let mut search_scroll = ui.search[ti].scroll();
+    let search_hit = draw_field(
+        p,
+        ui.scale,
+        ui.caret_on,
+        FieldKind::Search,
+        text_r,
+        &ui.search[ti],
+        &mut search_scroll,
+        p.fonts.text,
+        theme::TEXT,
+        focused,
+        false,
+    );
+    ui.search[ti].set_scroll(search_scroll);
+    ui.field_hits.push(search_hit);
+    let q = ui.search().to_string();
     ui.push(br, Act::SearchFocus);
     ui.tip("Type anywhere to search (Ctrl+F). Esc clears.");
     if roomy && !q.is_empty() {
@@ -502,6 +592,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
             },
         );
         ui.push(xr, Act::SearchClear);
+        ui.tip("Clear search");
     }
 
     // Connections: the per-app filter chip beside the search.
@@ -516,8 +607,11 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
                 .unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(&path).to_string());
             let label = format!("Only {name}");
             let ch = sc(ui, 26);
-            let w = (p.text_width(&label, p.fonts.small) + sc(ui, 40)).min((right - after).max(0));
-            if w > sc(ui, 60) {
+            let room = (right - after).max(0);
+            let w = (p.text_width(&label, p.fonts.small) + sc(ui, 40))
+                .min(room)
+                .max(sc(ui, 64).min(room));
+            if w >= sc(ui, 64) {
                 let chip = Rect::new(after, r.y + (r.h - ch) / 2, w, ch);
                 // (ch + 1) / 2 so an odd-height chip at
                 // 125%/175% is a true pill, like the switch.
@@ -531,6 +625,7 @@ pub fn toolbar(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
                 let xr = Rect::new(chip.right() - sc(ui, 26), chip.y, sc(ui, 22), chip.h);
                 p.text_center(xr, "\u{2715}", p.fonts.small, theme::ACCENT_SOFT);
                 ui.push(chip, Act::ConnFilterClear);
+                ui.tip("Clear the app filter");
                 after = chip.right() + sc(ui, 12);
             }
         }
@@ -670,10 +765,16 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
     // sat half a pixel high in the odd-height bar at 175%.
     p.dot_rect(centered_dot(r, r.x + pad, sc(ui, 6)), color);
     let lw = (session_x - sc(ui, 16) - (r.x + pad + sc(ui, 14))).max(0);
-    // Hovering the status word explains it in plain words;
-    // the region takes no clicks and no Tab stop, like the
-    // Latency tiles.
-    ui.push(Rect::new(r.x + pad, r.y, lw + sc(ui, 14), r.h), Act::None);
+    // The status word explains itself in plain words, on
+    // hover and on Tab alike: an informational stop whose
+    // ring hugs the dot and the measured word, not the
+    // whole stretch of bar the hover region spans.
+    let word_w = p.text_width(&word, p.fonts.small).min(lw);
+    ui.push_ring(
+        Rect::new(r.x + pad, r.y, lw + sc(ui, 14), r.h),
+        Act::Info("status"),
+        Rect::new(r.x + pad, 0, sc(ui, 14) + word_w, sc(ui, 16)).center_in(r, sc(ui, 16)),
+    );
     ui.tip(tip);
     p.text(
         Rect::new(r.x + pad + sc(ui, 14), r.y, lw, r.h),
@@ -682,7 +783,11 @@ pub fn status(p: &Paint, ui: &mut UiState, snap: &Snapshot, r: Rect) {
         theme::MUTED,
     );
     if session_x > r.x + pad + sc(ui, 160) {
-        ui.push(Rect::new(session_x, r.y, sw, r.h), Act::None);
+        ui.push_ring(
+            Rect::new(session_x, r.y, sw, r.h),
+            Act::Info("session"),
+            Rect::new(session_x, 0, sw, sc(ui, 16)).center_in(r, sc(ui, 16)),
+        );
         ui.tip(fmt::STATUS_SESSION_TIP);
         p.text(
             Rect::new(session_x, r.y, sw, r.h),
@@ -741,12 +846,12 @@ pub fn banner(p: &Paint, ui: &mut UiState, r: Rect, msg: &str, color: COLORREF, 
     );
     p.text_wrap_mid(text_r, msg, p.fonts.small, theme::TEXT);
     // Past four lines the strip ellipsizes: the whole
-    // message is one hover away. The region takes no
-    // clicks and no Tab stop, and controls the caller
-    // pushes after (dismiss, open) still win their corners.
+    // message is one hover — or one Tab — away, as an
+    // informational stop. Controls the caller pushes after
+    // (dismiss, open) still win their corners.
     let (lines, _) = banner_lines(p, text_r.w, msg);
     if lines > 4 {
-        ui.push(text_r, Act::None);
+        ui.push(text_r, Act::Info("banner"));
         ui.tip(msg.to_string());
     }
 }
@@ -985,7 +1090,15 @@ pub fn heading(
         p.text(r, &text, p.fonts.small, color);
     }
     if let Some(k) = key {
-        ui.push(r, Act::Sort(k));
+        // The ring hugs the measured heading text, centered
+        // in the band: the clickable rect is wider than the
+        // words (the rate headings widen leftward into empty
+        // room), and a ring around the empty room read as a
+        // ring around nothing.
+        let tw = p.text_width(&text, p.fonts.small).min(r.w);
+        let ring = Rect::new(if right { r.right() - tw } else { r.x }, 0, tw, sc(ui, 16))
+            .center_in(r, sc(ui, 16));
+        ui.push_ring(r, Act::Sort(k), ring);
         ui.tip(format!("{tip} Click to sort; click again to reverse."));
     }
 }
@@ -993,10 +1106,14 @@ pub fn heading(
 /// The tooltip bubble, drawn last, near the pointer and inside
 /// the window.
 pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
-    let Some((text, (mx, my))) = ui.active_tip() else {
+    let Some((text, anchor)) = ui.active_tip() else {
         return;
     };
-    let max_w = sc(ui, 320);
+    // The wrap width is the bubble width: wrapping at the
+    // usual cap and clamping the bubble afterwards
+    // ellipsized every line in a clamped window at high
+    // zoom (see layout::tip_max_w).
+    let max_w = layout::tip_max_w(client.w, ui.scale);
     let pad = sc(ui, 10);
     let lh = sc(ui, 17);
     // Greedy word wrap.
@@ -1018,9 +1135,7 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
         lines.push(cur);
     }
     // A single spaceless word wider than the bubble (a long
-    // path) is hard-broken, and the width never exceeds the
-    // window.
-    let hard_max = (client.w - sc(ui, 8)).max(sc(ui, 80));
+    // path) is hard-broken at the same width.
     let mut broken: Vec<String> = Vec::new();
     for line in lines {
         let mut rest = line.as_str();
@@ -1043,7 +1158,22 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
             broken.push(rest.to_string());
         }
     }
-    let lines = broken;
+    let mut lines = broken;
+    // The bubble never exceeds the client area: a long tip
+    // (an ellipsized banner's full text, a long path) in a
+    // clamped window at high zoom wrapped to more lines
+    // than the window is tall and painted its tail past
+    // the bottom edge. Cap the lines to the room, with an
+    // ellipsis saying the rest exists, and cap the width
+    // to the client even under tip_max_w's floor.
+    let pad = pad.min((client.h / 4).max(0));
+    let max_lines = ((client.h - sc(ui, 8) - pad) / lh.max(1)).max(1) as usize;
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            last.push('\u{2026}');
+        }
+    }
     // Symmetric margins: the +2 guard against a tight
     // measure is split, one pixel each side, instead of
     // all landing on the left (right pad read pad - 2).
@@ -1054,25 +1184,18 @@ pub fn tooltip(p: &Paint, ui: &UiState, client: Rect) {
         .unwrap_or(0)
         + pad * 2
         + 2)
-    .min(hard_max);
-    let h = lines.len() as i32 * lh + pad;
+    .min(max_w)
+    .min((client.w - sc(ui, 8)).max(0));
+    let h = (lines.len() as i32 * lh + pad).min((client.h - sc(ui, 8)).max(0));
     let text_top = (h - lines.len() as i32 * lh) / 2;
-    let mut x = mx + sc(ui, 12);
-    let mut y = my + sc(ui, 22);
-    if x + w > client.right() - sc(ui, 4) {
-        x = (client.right() - sc(ui, 4) - w).max(client.x);
-    }
-    if y + h > client.bottom() - sc(ui, 4) {
-        y = (my - sc(ui, 10) - h).max(client.y);
-    }
-    let r = Rect::new(x, y, w, h);
+    let r = layout::tip_rect(client, anchor, w, h, ui.scale);
     p.round(r, sc(ui, 6), theme::SURFACE_HI, Some(theme::BORDER_HI));
     for (i, l) in lines.iter().enumerate() {
         p.text(
             Rect::new(
-                x + pad + 1,
-                y + text_top + i as i32 * lh,
-                w - pad * 2 - 2,
+                r.x + pad + 1,
+                r.y + text_top + i as i32 * lh,
+                (w - pad * 2 - 2).max(0),
                 lh,
             ),
             l,
