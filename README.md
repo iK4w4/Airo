@@ -28,16 +28,16 @@
 
 ## Screenshots
 
-![Apps — live speeds, Boost, Limit and Block](screenshots/apps.jpg?v=20261230c)
+![Apps — live speeds, Boost, Limit and Block](screenshots/apps.jpg?v=20261230g)
 *Apps — apps on the network, with live speeds and activity graphs, one boosted and one limited*
 
-![Usage — 31 days of bytes per app, with a monthly budget](screenshots/usage.jpg?v=20261230c)
+![Usage — 31 days of bytes per app, with a monthly budget](screenshots/usage.jpg?v=20261230g)
 *Usage — bytes per day and per app for 31 days, a monthly budget bar, and a one-click CSV export*
 
-![Latency — ping, jitter, loss and the two-minute graph](screenshots/latency.jpg?v=20261230c)
+![Latency — ping, jitter, loss and the two-minute graph](screenshots/latency.jpg?v=20261230g)
 *Latency — ping graded and explained in plain words, with the last two minutes as a graph*
 
-![Game Boost — five reversible tweaks](screenshots/game-boost.jpg?v=20261230c)
+![Game Boost — five reversible tweaks](screenshots/game-boost.jpg?v=20261230g)
 *Game Boost — five reversible tweaks, each one saved first and restored exactly*
 
 ## Download
