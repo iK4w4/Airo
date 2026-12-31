@@ -947,7 +947,11 @@ unsafe extern "system" fn wndproc_inner(
             WM_SYSCOMMAND => {
                 if (wparam & 0xfff0) == SC_MINIMIZE as usize {
                     let tray_on = crate::sys::lock(&ctx.app.state).settings.tray;
-                    if tray_on {
+                    // Same guard as WM_CLOSE: hide only when
+                    // the icon provably exists, else minimize
+                    // normally — hiding with no tray icon
+                    // strands a live process with no way back.
+                    if tray_on && tray::is_added() {
                         hide(ctx, hwnd);
                         return 0;
                     }
@@ -3187,19 +3191,24 @@ fn dispatch(ctx: &mut Ctx, hwnd: HWND, act: Act) {
                                 ctx.ui.prompt = None;
                             }
                         }
+                        // Range-checked in place, as the hints
+                        // promise: the backend clamps silently,
+                        // so accepting 1 or 999999999 here
+                        // closed the prompt on a different rate
+                        // than the one typed.
                         TextAct::Budget => match value.trim().parse::<u32>() {
-                            Ok(v) => {
+                            Ok(v) if v <= 10_000_000 => {
                                 ctx.app.send(Cmd::BudgetMb(v));
                                 ctx.ui.prompt = None;
                             }
-                            Err(_) => fail(ctx, "Numbers only, in MB. 0 turns the budget off."),
+                            _ => fail(ctx, "In MB, up to 10,000,000. 0 turns the budget off."),
                         },
                         TextAct::AppLimit(path) => match value.trim().parse::<u32>() {
-                            Ok(v) => {
+                            Ok(v) if v == 0 || (10..=100_000).contains(&v) => {
                                 ctx.app.send(Cmd::AppLimit(path, v));
                                 ctx.ui.prompt = None;
                             }
-                            Err(_) => fail(ctx, "Numbers only, in KB/s. 0 uses the shared rate."),
+                            _ => fail(ctx, "In KB/s, 10 to 100,000. 0 uses the shared rate."),
                         },
                         TextAct::ScheduleStart | TextAct::ScheduleEnd => {
                             if let Some(m) = views::sched::parse_min(&value) {

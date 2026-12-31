@@ -491,6 +491,7 @@ pub fn reset_tcp_of(path: &str) -> i64 {
     let mut size = 0u32;
     let mut reset = 0i64;
     let mut refused = 0i64;
+    let mut unknown = 0i64;
     unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -537,15 +538,30 @@ pub fn reset_tcp_of(path: &str) -> i64 {
             return -1;
         }
         let rows = buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID;
-        let mut paths: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+        let mut paths: std::collections::HashMap<u32, Option<bool>> =
+            std::collections::HashMap::new();
         for i in 0..n {
             let r = &*rows.add(i);
+            // Kernel/idle rows are never the blocked app, and
+            // their path lookup always fails: counting them
+            // unknown would retry the reset forever.
+            if r.dwOwningPid <= 4 {
+                continue;
+            }
             let mine = *paths.entry(r.dwOwningPid).or_insert_with(|| {
-                super::proc::path_of(r.dwOwningPid)
-                    .map(|p| p.to_lowercase() == path)
-                    .unwrap_or(false)
+                // A failed lookup is unknown, not proof of
+                // another owner: treating it as not-mine
+                // reported a complete reset while the blocked
+                // app's connections stayed alive.
+                match super::proc::path_of(r.dwOwningPid) {
+                    Some(p) => Some(p.to_lowercase() == path),
+                    None => {
+                        unknown += 1;
+                        None
+                    }
+                }
             });
-            if !mine {
+            if mine != Some(true) {
                 continue;
             }
             let row = MIB_TCPROW_LH {
@@ -564,8 +580,9 @@ pub fn reset_tcp_of(path: &str) -> i64 {
             }
         }
     }
-    if refused > 0 {
-        -refused
+    let incomplete = refused + unknown;
+    if incomplete > 0 {
+        -incomplete
     } else {
         reset
     }

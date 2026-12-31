@@ -6,6 +6,22 @@
 //! while either counter is still climbing and clears a
 //! minute after the last increase.
 
+/// The pid an Airo trace-session name belongs to, when it is
+/// not this process's own session: `Airo-<pid>` /
+/// `AiroNames-<pid>` with a plain decimal pid and nothing
+/// else. A crashed Airo leaves its real-time sessions behind
+/// under a dead pid; the next launch sweeps exactly those
+/// (and only when that pid is provably gone — a reused pid
+/// keeps its session, since it may be a live second copy).
+pub fn orphan_session_pid(name: &str, prefix: &str, own_pid: u32) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid: u32 = rest.parse().ok()?;
+    (pid != 0 && pid != own_pid).then_some(pid)
+}
+
 /// Seconds the warning stays up after the last increase.
 pub const WARN_SECS: f64 = 60.0;
 /// Seconds between loss-counter polls. Time-based, never
@@ -245,6 +261,22 @@ pub fn consumer_step(stopped_by_us: bool, rc: u32) -> ConsumerStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_session_names_parse_strictly() {
+        assert_eq!(orphan_session_pid("Airo-1234", "Airo-", 99), Some(1234));
+        assert_eq!(
+            orphan_session_pid("AiroNames-1234", "AiroNames-", 99),
+            Some(1234)
+        );
+        // Own session, other tools, and malformed names: never.
+        assert_eq!(orphan_session_pid("Airo-99", "Airo-", 99), None);
+        assert_eq!(orphan_session_pid("AiroNames-1234", "Airo-", 99), None);
+        assert_eq!(orphan_session_pid("Airo-", "Airo-", 99), None);
+        assert_eq!(orphan_session_pid("Airo-12x", "Airo-", 99), None);
+        assert_eq!(orphan_session_pid("Airo-0", "Airo-", 99), None);
+        assert_eq!(orphan_session_pid("NT Kernel Logger", "Airo-", 99), None);
+    }
 
     fn some(events_lost: u32, buffers_lost: u32) -> Option<Reading> {
         Some(Reading {

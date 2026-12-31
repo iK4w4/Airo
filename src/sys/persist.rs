@@ -239,6 +239,14 @@ impl Store {
             .max(self.last_seq.load(Ordering::Relaxed))
             .saturating_add(1);
         let stamped = format!("seq {seq}\n{data}");
+        // The exe folder can BE the fallback folder
+        // (%LOCALAPPDATA%\Airo): then the "stale copy in the
+        // other home" is the file just written, and deleting
+        // it left no restore point at all.
+        let same_home = |d: &Path| {
+            self.dir_known
+                && crate::core::config::same_dir(&self.dir.to_string_lossy(), &d.to_string_lossy())
+        };
         match self.write(name, &stamped) {
             Ok(()) => {
                 self.last_seq.store(seq, Ordering::Relaxed);
@@ -246,7 +254,7 @@ impl Store {
                 // fallback must not resurrect ancient restore
                 // points if the exe copy is later deleted.
                 if let Some(d) = fallback_dir() {
-                    if fs::remove_file(d.join(name)).is_ok() {
+                    if !same_home(&d) && fs::remove_file(d.join(name)).is_ok() {
                         sync_dir(&d);
                     }
                 }
@@ -263,7 +271,7 @@ impl Store {
                 // The fallback copy is now the truth; the
                 // stale exe-folder copy goes too when it can,
                 // and the sequence outranks it when it cannot.
-                if self.dir_known && fs::remove_file(self.path(name)).is_ok() {
+                if self.dir_known && !same_home(&d) && fs::remove_file(self.path(name)).is_ok() {
                     sync_dir(&self.dir);
                 }
                 Ok(())

@@ -12,7 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::wide;
 
 pub const WM_TRAY: u32 = 0x8001; // WM_APP + 1
-                                 // NIN_SELECT | NINF_KEY: the icon chosen with the keyboard.
+const NIN_SELECT: u32 = 0x0400; // version 4: icon chosen with the mouse
+                                // NIN_SELECT | NINF_KEY: the icon chosen with the keyboard.
 const NIN_KEYSELECT: u32 = 0x0401;
 const ID_OPEN: usize = 1;
 const ID_QUIT: usize = 2;
@@ -246,7 +247,27 @@ pub fn add(hwnd: HWND) -> bool {
             }
             break;
         }
+        // Close the last window: a request landing between
+        // the pickup check above and clearing RETRYING saw
+        // it set, spawned nothing, and was abandoned here.
+        // Clear first, then recheck — a pending newer
+        // generation reclaims the flag (or a fresh add()
+        // already did, and its thread owns the request).
         RETRYING.store(false, Ordering::Relaxed);
+        if RETRY_HWND.load(Ordering::Relaxed) != 0
+            && !ICON_ADDED.load(Ordering::Relaxed)
+            && RETRY_GEN.load(Ordering::Relaxed) != seen_gen
+        {
+            // Re-enter through add(): RETRYING is clear, so
+            // it spawns a fresh retry (or hands off to one
+            // a racing add just spawned) — never drops.
+            // A request arriving after this check sees
+            // RETRYING clear and spawns its own.
+            let hwnd = RETRY_HWND.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                add(hwnd as HWND);
+            }
+        }
     });
     false
 }
@@ -276,6 +297,15 @@ pub fn remove(hwnd: HWND) {
 /// sends both for one right click; answering both opened
 /// the menu twice in a row, so the old event counts only
 /// when version 4 was refused.
+/// Whether a tray event is the icon being chosen (toggle):
+/// NIN_SELECT / NIN_KEYSELECT in version 4 — which sends no
+/// WM_LBUTTONUP, so answering only that left the icon's
+/// left click dead whenever version 4 was accepted — and
+/// WM_LBUTTONUP in the old behaviour.
+fn is_select_event(event: u32) -> bool {
+    matches!(event, WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT)
+}
+
 fn is_menu_event(event: u32, version4: bool) -> bool {
     event == WM_CONTEXTMENU || (!version4 && event == WM_RBUTTONUP)
 }
@@ -287,7 +317,7 @@ fn is_menu_event(event: u32, version4: bool) -> bool {
 pub fn on_message(wparam: WPARAM, lparam: LPARAM) -> TrayEvent {
     let event = (lparam as u32) & 0xffff;
     match event {
-        WM_LBUTTONUP | NIN_KEYSELECT => TrayEvent::Toggle,
+        e if is_select_event(e) => TrayEvent::Toggle,
         _ if is_menu_event(event, VERSION4.load(Ordering::Relaxed)) => {
             let anchor = if VERSION4.load(Ordering::Relaxed) {
                 Some((
@@ -388,6 +418,17 @@ mod tests {
         assert!(is_menu_event(WM_RBUTTONUP, false));
         assert!(is_menu_event(WM_CONTEXTMENU, false));
         assert!(!is_menu_event(WM_LBUTTONUP, false));
+    }
+
+    #[test]
+    fn select_event_covers_version4_and_old_shell() {
+        // Version 4 mouse/keyboard selection, and the old
+        // shell's button-up: all toggle. Menu events do not.
+        assert!(is_select_event(NIN_SELECT));
+        assert!(is_select_event(NIN_KEYSELECT));
+        assert!(is_select_event(WM_LBUTTONUP));
+        assert!(!is_select_event(WM_CONTEXTMENU));
+        assert!(!is_select_event(WM_RBUTTONUP));
     }
 
     #[test]

@@ -81,26 +81,20 @@ impl Pacer {
         // offset instead left a raised limit waiting out the
         // old rate's debt (up to the 1.5 s cap) and let a
         // lowered limit release its backlog at the old pace.
-        // The clamp keeps lane excess (charge_immediate runs
-        // the clock past MAX_WAIT_NS): clamping to MAX_WAIT_NS
-        // forgave that excess on every cap change, and the
-        // Guard moves caps while the lane is spending.
-        let eff = self.t.clamp(
-            now_ns.saturating_sub(self.burst_ns()),
-            now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS),
-        );
+        // No upper clamp: delay() charges a packet's whole
+        // cost, so the clock can sit past MAX_WAIT_NS, and
+        // clamping it here forgave that excess on every cap
+        // change — the Guard moves caps while traffic flows,
+        // so each move would hand back part of the debt.
+        let eff = self.t.max(now_ns.saturating_sub(self.burst_ns()));
         let old = self.rate;
         self.rate = r;
         self.burst = burst_for(r);
         self.t = if eff >= now_ns {
-            // Excess is preserved, never created: a plain
-            // queue debt still caps at MAX_WAIT_NS rescaled.
-            let cap = if eff > now_ns.saturating_add(MAX_WAIT_NS) {
-                MAX_WAIT_NS + LANE_BURST_NS
-            } else {
-                MAX_WAIT_NS
-            };
-            now_ns.saturating_add(rescaled_wait(eff - now_ns, old, r).min(cap))
+            // The whole byte debt rescales, excess included:
+            // capping the rescaled wait forgave the part past
+            // the cap every time the rate moved.
+            now_ns.saturating_add(rescaled_wait(eff - now_ns, old, r))
         } else {
             let credit = (now_ns - eff) as u128 * old as u128 / r as u128;
             // Min before the cast: a credit past u64 range
@@ -117,50 +111,41 @@ impl Pacer {
     pub fn delay(&mut self, now_ns: u64, len: u64) -> u64 {
         let cost = len.saturating_mul(1_000_000_000) / self.rate;
         let wait = self.wait(now_ns);
-        // Debt is capped: under sustained overload arrivals must
-        // not push due times seconds ahead, or held packets die
-        // of old age and throughput collapses below the cap.
-        // The cap preserves lane excess already on the clock
-        // (charge_immediate): a queued control packet landing
-        // on that excess used to erase it whole, forgiving the
-        // lane burst delay() was never asked to charge. Data
-        // alone still cannot create excess past MAX_WAIT_NS.
+        // The whole cost is charged, never truncated at
+        // MAX_WAIT_NS: truncation collapsed every admitted
+        // packet onto the same capped due instant, so a
+        // sustained flood of large packets at a small cap
+        // released at its arrival rate, not the cap (1,500 B
+        // every 50 ms at a 1 KB/s cap sent ~30 KB/s). GCRA
+        // bounds arrivals instead: admits() refuses new
+        // packets while the wait is at the tolerance, and
+        // each admitted packet's due keeps its spacing.
         let base = self.t.max(now_ns.saturating_sub(self.burst_ns()));
-        let cap = now_ns
-            .saturating_add(MAX_WAIT_NS)
-            .max(base.min(now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS)));
-        self.t = base.saturating_add(cost).min(cap);
+        self.t = base.saturating_add(cost);
         wait
     }
 
     /// Charge a packet that leaves NOW past a full debt: a
     /// priority-lane packet, or a control packet with no
-    /// queue room. `delay` caps the clock at MAX_WAIT_NS, so
-    /// when bulk traffic already held the debt at the cap, a
-    /// whole lane burst (one second of lane credit, a
-    /// quarter second of the cap) was charged against a
-    /// clock that could not move and forgiven: data kept
-    /// releasing at the full cap and the lane rode on top,
-    /// up to a quarter over the limit, every second. An
-    /// immediate send may therefore push the clock one lane
-    /// burst past the queue tolerance; `admits` then holds
-    /// new data back until that excess decays, which is
-    /// exactly the lane bytes being paid for. The excess is
-    /// bounded, so a sustained flood still cannot park the
-    /// app under unbounded debt.
+    /// queue room. The whole cost lands on the clock, on top
+    /// of whatever debt is already there: capping the clock
+    /// here forgave the lane burst (data kept the full cap
+    /// and the lane rode on top, a quarter over the limit
+    /// every second) and, once delay() charged whole costs,
+    /// would have pulled a larger debt backwards. Callers
+    /// bound the repeat — the lane bucket for lane packets,
+    /// admits_immediate for no-room control — so the clock
+    /// only ever holds debt for bytes actually sent.
     pub fn charge_immediate(&mut self, now_ns: u64, len: u64) {
         let cost = len.saturating_mul(1_000_000_000) / self.rate;
         self.t = self
             .t
             .max(now_ns.saturating_sub(self.burst_ns()))
-            .saturating_add(cost)
-            .min(now_ns.saturating_add(MAX_WAIT_NS + LANE_BURST_NS));
+            .saturating_add(cost);
     }
 
-    /// Whether one more packet may join the queue. The debt
-    /// cap in `delay` stops the clock at MAX_WAIT_NS, so
-    /// every packet admitted past a full debt was due at
-    /// that same instant: at a 10 KB/s cap a flood queued
+    /// Whether one more packet may join the queue. Without
+    /// a conformance test a flood at a 10 KB/s cap queued
     /// 33 packets (49.5 KB, five seconds of budget) all due
     /// together, and the flush released them as one burst.
     /// GCRA's conformance test refuses arrivals past the
@@ -215,12 +200,13 @@ pub fn rescaled_wait(wait_ns: u64, old_rate: u64, new_rate: u64) -> u64 {
 }
 
 /// A held packet's due time after a rate change: the same
-/// byte debt at the new rate, under the same wait cap the
-/// pacer itself applies. Without the cap a drastic lowering
-/// pushed dues far past the queue's over-age drop, so held
-/// packets were discarded stale instead of released at the
-/// capped debt the pacer had already forgiven to. A due
-/// already reached stays reached.
+/// byte debt at the new rate, capped at the queue tolerance.
+/// Without the cap a drastic lowering pushed dues far past
+/// the queue's over-age drop, so held packets were discarded
+/// stale instead of released; the pacer clock keeps the
+/// whole debt either way, so releasing the held packet at
+/// the cap does not forgive it. A due already reached stays
+/// reached.
 pub fn rescaled_due(now_ns: u64, due_ns: u64, old_rate: u64, new_rate: u64) -> u64 {
     if due_ns <= now_ns {
         return due_ns;
@@ -733,6 +719,14 @@ mod tests {
         // ones keep their small shares, not one fat step.
         let shares = quantize_shares(&[95_000, 1_000, 1_000, 1_000, 1_000, 1_000], 100_000);
         assert_eq!(shares, vec![95_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
+        // A budget smaller than the app count still
+        // terminates and sums to the budget (round-2 audit
+        // claimed a fill/trim hang here; units_total is the
+        // budget itself at step 1, so every pass progresses).
+        let shares = quantize_shares(&[0; 5], 2);
+        assert_eq!(shares.iter().sum::<u64>(), 2);
+        let shares = quantize_shares(&[100, 100, 100], 2);
+        assert_eq!(shares.iter().sum::<u64>(), 2);
         // Ordinary shares quantize exactly as before.
         assert_eq!(
             quantize_shares(&[60_000, 40_000], 100_000),
@@ -800,13 +794,14 @@ mod tests {
         // A same-rate call changes nothing.
         p.set_rate(10_000, now);
         assert_eq!(p.wait(now), 1_500_000_000);
-        // Debt past the cap stays capped: 1.5 s at 100 KB/s
-        // lowered to 10 KB/s would be 15 s, held at 1.5 s.
+        // Debt past the tolerance rescales whole: 1.5 s of
+        // debt at 100 KB/s is 15 s at 10 KB/s, and capping
+        // the rescale forgave nine tenths of it per move.
         let mut p = Pacer::new(100_000);
         p.delay(now, 151_200);
         assert_eq!(p.wait(now), 1_500_000_000);
         p.set_rate(10_000, now);
-        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        assert_eq!(p.wait(now), 15_000_000_000);
         // Idle burst credit is bytes too: 120 ms at 10 KB/s is
         // 1,200 B, which is 12 ms of credit at 100 KB/s.
         let mut p = Pacer::new(10_000);
@@ -922,60 +917,90 @@ mod tests {
                 1_380_000_000,
             ]
         );
-        // Refusal is exact and changes nothing: the debt
-        // stays at the cap however often it is asked.
-        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        // Refusal is exact and changes nothing: the last
+        // admitted packet charged its whole cost, so the
+        // wait sits one packet-cost past its due.
+        assert_eq!(p.wait(now), 1_530_000_000);
         assert!(!p.admits(now));
-        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        assert_eq!(p.wait(now), 1_530_000_000);
         // One packet-cost later there is room again, and
         // the next due continues the spacing, not the burst.
         assert!(p.admits(now + 150_000_000));
-        assert_eq!(p.delay(now + 150_000_000, 1_500), 1_350_000_000);
+        assert_eq!(p.delay(now + 150_000_000, 1_500), 1_380_000_000);
     }
 
     #[test]
     fn a_lane_burst_past_a_full_debt_is_charged_not_forgiven() {
         // Cap 256 KB/s: the lane bucket holds 64 KB, a
-        // quarter second of the cap. Bulk traffic holds the
-        // pacer debt at the 1.5 s cap; the lane then spends
-        // its whole bucket at once. Charged through delay()
-        // the burst hit the debt cap and vanished, so data
-        // kept the full cap and the lane rode a quarter
+        // quarter second of the cap. Bulk traffic already
+        // owes 1,000,000 B (3,896.25 ms past the 10 ms burst
+        // credit); the lane then spends its whole bucket at
+        // once. Capping the clock here forgave the burst, so
+        // data kept the full cap and the lane rode a quarter
         // over it every second.
         let now = 5_000_000_000u64;
         let mut p = Pacer::new(256_000);
         p.delay(now, 1_000_000);
-        assert_eq!(p.wait(now), MAX_WAIT_NS);
+        assert_eq!(p.wait(now), 3_896_250_000);
         assert!(!p.admits(now));
         p.charge_immediate(now, 64_000);
-        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
-        // New data is held back for exactly the burst: at
-        // +250 ms the wait is back at the tolerance (still
-        // refusing), one nanosecond later it admits.
-        assert!(!p.admits(now + LANE_BURST_NS));
-        assert!(p.admits(now + LANE_BURST_NS + 1));
-        // The excess is bounded: charging again at the same
-        // instant cannot park the clock further out.
+        assert_eq!(p.wait(now), 4_146_250_000);
+        // New data is held back until the wait decays under
+        // the tolerance, lane burst included.
+        assert!(!p.admits(now + 2_646_250_000));
+        assert!(p.admits(now + 2_646_250_001));
+        // Charging again adds again: the clock never moves
+        // backwards to a cap and forgives debt already owed.
         p.charge_immediate(now, 64_000);
-        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
+        assert_eq!(p.wait(now), 4_396_250_000);
         // A queued packet landing on the excess (a control
         // packet, or the one data packet an empty queue
-        // admits) must not erase it: delay()'s debt cap used
-        // to pull the clock back to MAX_WAIT_NS whole.
-        assert_eq!(p.delay(now, 1_500), MAX_WAIT_NS + LANE_BURST_NS);
-        assert_eq!(p.wait(now), MAX_WAIT_NS + LANE_BURST_NS);
+        // admits) adds its cost on top, never erases it.
+        assert_eq!(p.delay(now, 1_500), 4_396_250_000);
+        assert_eq!(p.wait(now), 4_402_109_375);
         // Nor may a cap change: the Guard moves caps while
-        // the lane spends, and set_rate clamped the excess
-        // away. Same bytes at twice the rate clear in half
-        // the time, excess included.
+        // the lane spends. Same bytes at twice the rate
+        // clear in half the time, excess included.
         p.set_rate(512_000, now);
-        assert_eq!(p.wait(now), (MAX_WAIT_NS + LANE_BURST_NS) / 2);
+        // Rescaling rounds up: never forgives a fraction.
+        assert_eq!(p.wait(now), 4_402_109_375 / 2 + 1);
         // Below a full debt an immediate charge is exact,
         // like delay: 25,600 B at 256 KB/s is 100 ms, and
         // the 2,560 B burst credit (10 ms) offsets it.
         let mut p = Pacer::new(256_000);
         p.charge_immediate(now, 25_600);
         assert_eq!(p.wait(now), 90_000_000);
+    }
+
+    #[test]
+    fn a_sustained_flood_cannot_outrun_a_small_cap() {
+        // 1,500 B every 50 ms at a 1,000 B/s cap: truncating
+        // each admitted charge at the 1.5 s tolerance kept
+        // the wait just under it, so every arrival admitted
+        // and released 1.5 s later — ~30 KB/s through a
+        // 1 KB/s cap, queue under the room floor. Whole-cost
+        // charging admits about one packet per cost instead.
+        let start = 5_000_000_000u64;
+        let mut p = Pacer::new(1_000);
+        let mut sent_by_20s = 0u64;
+        for i in 0..400u64 {
+            let now = start + i * 50_000_000;
+            if p.wait(now) == 0 {
+                p.delay(now, 1_500);
+                sent_by_20s += 1_500;
+            } else if p.admits(now) {
+                let due = now + p.delay(now, 1_500);
+                if due <= start + 20_000_000_000 {
+                    sent_by_20s += 1_500;
+                }
+            }
+        }
+        // 20 s of cap plus the burst credit and one packet.
+        assert!(
+            sent_by_20s <= 20_000 + 1_500 + 1_500,
+            "sent {sent_by_20s} B in 20 s at a 1,000 B/s cap"
+        );
+        assert!(sent_by_20s >= 15_000, "sent only {sent_by_20s} B");
     }
 
     #[test]
@@ -988,7 +1013,9 @@ mod tests {
         // apps held the global queue room.
         let now = 5_000_000_000u64;
         let mut p = Pacer::new(5_000);
-        p.delay(now, 1_000_000);
+        // 8,700 B costs 1.74 s; the 240 ms burst credit
+        // leaves the wait exactly at the tolerance.
+        p.delay(now, 8_700);
         assert_eq!(p.wait(now), MAX_WAIT_NS);
         // At the tolerance, and just under it, the whole
         // cost does not fit the 1.75 s clock cap.
@@ -1010,7 +1037,7 @@ mod tests {
         // wait: 100 B at 1 KB/s costs 100 ms, inside the
         // 250 ms headroom past the tolerance.
         let mut p = Pacer::new(1_000);
-        p.delay(now, 1_000_000);
+        p.delay(now, 1_750);
         assert!(p.admits_immediate(now + 1, 100));
     }
 
@@ -1134,9 +1161,11 @@ mod tests {
     #[test]
     fn soak_pacer_lane_ops_keep_the_debt_bounded() {
         // Random op soup over rate/length/time grids incl.
-        // clock steps backward and absurd lengths: the wait
-        // a caller can ever observe stays inside the debt
-        // cap plus one lane burst, and admits agrees.
+        // absurd lengths: whole-cost charging means the wait
+        // can pass the tolerance (that is the debt for bytes
+        // actually charged, and admits() is what bounds new
+        // arrivals), but it must never panic, wrap, or
+        // disagree with admits.
         let rates = [
             0u64,
             1,
@@ -1182,10 +1211,6 @@ mod tests {
                     }
                 }
                 let wait = pacer.wait(now);
-                assert!(
-                    wait <= MAX_WAIT_NS + LANE_BURST_NS,
-                    "wait {wait} past cap+lane at now {now}"
-                );
                 assert_eq!(pacer.admits(now), wait < MAX_WAIT_NS);
             }
         }
@@ -1195,12 +1220,11 @@ mod tests {
     fn soak_pacer_long_run_never_beats_the_rate() {
         // Send only when the wait has elapsed; over any run
         // the bytes sent fit burst + rate * elapsed (+ one
-        // packet of slack for the final charge). Rates
-        // where one packet costs near MAX_WAIT_NS are
-        // excluded: there the debt cap forgives part of
-        // every charge by design (see delay), so the
-        // long-run rate legitimately beats the cap.
-        for rate in [50_000u64, 100_000, 5_000_000, 1_000_000_000] {
+        // packet of slack for the final charge). The 1,000
+        // rate is the regression case: one packet costs
+        // near MAX_WAIT_NS there, and truncating its charge
+        // at the tolerance used to beat the cap outright.
+        for rate in [1_000u64, 50_000, 100_000, 5_000_000, 1_000_000_000] {
             let mut rng = rate | 1;
             let mut pacer = Pacer::new(rate);
             let start = 10_000_000_000u64;

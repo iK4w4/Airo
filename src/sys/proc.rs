@@ -290,11 +290,12 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
         // root's create time is captured AT the match: a pid
         // alone is not an identity, (pid, create time) is.
         // A child also carries its snapshot claim (parent pid,
-        // exe name) so a second snapshot can re-check it;
-        // roots carry None — path + create time already prove
-        // them on the handle that will be terminated.
-        // (pid, create time, child claim: parent pid + exe name)
-        type KillSet = Vec<(u32, u64, Option<(u32, String)>)>;
+        // parent create time, exe name) so a second snapshot
+        // and the live parent identity can re-check it; roots
+        // carry None — path + create time already prove them
+        // on the handle that will be terminated.
+        // (pid, create time, claim: parent pid + time + name)
+        type KillSet = Vec<(u32, u64, Option<(u32, u64, String)>)>;
         let mut set: KillSet = Vec::new();
         for (&pid, (_, name)) in &all {
             if pid == self_pid || pid <= 4 || protected(name) {
@@ -336,7 +337,7 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
                     if let Some(id) = identity_of(pid) {
                         if crate::core::attrib::is_snapshot_child(ptime, id.created, name, &id.name)
                         {
-                            set.push((pid, id.created, Some((*parent, name.clone()))));
+                            set.push((pid, id.created, Some((*parent, ptime, name.clone()))));
                         }
                     }
                 }
@@ -356,14 +357,22 @@ pub fn kill_tree(path: &str, self_pid: u32) -> usize {
             let second = snapshot_processes();
             set.retain(|(pid, _, claim)| match claim {
                 None => true,
-                Some((parent, name)) => crate::core::attrib::snapshot_still_names_child(
-                    *parent,
-                    name,
-                    second
-                        .as_ref()
-                        .and_then(|s| s.get(pid))
-                        .map(|(p, n)| (*p, n.as_str())),
-                ),
+                Some((parent, ptime, name)) => {
+                    // The parent pid must still be the recorded
+                    // parent (or exited): both pids reused in
+                    // the window put a same-named stranger under
+                    // a replacement parent, and the name check
+                    // alone called it the target's child.
+                    crate::core::attrib::claim_parent_ok(*ptime, create_time(*parent))
+                        && crate::core::attrib::snapshot_still_names_child(
+                            *parent,
+                            name,
+                            second
+                                .as_ref()
+                                .and_then(|s| s.get(pid))
+                                .map(|(p, n)| (*p, n.as_str())),
+                        )
+                }
             });
         }
         // Deepest first: youngest first.

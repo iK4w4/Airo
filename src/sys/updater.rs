@@ -196,6 +196,19 @@ fn open_plain_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn open_plain_file_access(path: &Path, access: u32, share: u32) -> std::io::Result<std::fs::File> {
+    open_plain_file_access_links(path, access, share, 1)
+}
+
+/// As open_plain_file_access, but allowing up to `max_links`
+/// names: quarantine has just hard-linked the corrupt file
+/// to its `.corrupt` name, so the source it must recheck and
+/// delete by handle legitimately has two.
+fn open_plain_file_access_links(
+    path: &Path,
+    access: u32,
+    share: u32,
+    max_links: u32,
+) -> std::io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -220,7 +233,8 @@ fn open_plain_file_access(path: &Path, access: u32, share: u32) -> std::io::Resu
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     if ok == 0
         || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
-        || info.nNumberOfLinks != 1
+        || info.nNumberOfLinks == 0
+        || info.nNumberOfLinks > max_links
     {
         unsafe { CloseHandle(handle) };
         return Err(std::io::Error::new(
@@ -412,23 +426,53 @@ fn quarantine(path: &Path, expected: Option<&[u8]>, limit: u64) -> bool {
         let dest = PathBuf::from(dest);
         match std::fs::hard_link(path, &dest) {
             Ok(()) => {
-                // The source now has two names, so the plain
-                // read above would refuse it; compare raw
-                // bytes instead before removing the source
-                // name. A source swapped since the link is
-                // left in place and our link dropped.
-                let unchanged = match expected {
-                    Some(want) => std::fs::File::open(path)
-                        .and_then(|f| {
+                // Recheck and delete through one handle: the
+                // source now has two names (ours is the
+                // `.corrupt` link), and a path recheck followed
+                // by remove_file could delete a fresh valid
+                // record swapped in between the two steps.
+                // Delete-by-handle removes exactly the file
+                // whose bytes were just compared; the link
+                // keeps the corrupt copy.
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Foundation::GENERIC_READ;
+                use windows_sys::Win32::Storage::FileSystem::*;
+                let removed = open_plain_file_access_links(
+                    path,
+                    GENERIC_READ | DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    2,
+                )
+                .ok()
+                .is_some_and(|mut file| {
+                    let unchanged = match expected {
+                        Some(want) => {
                             let mut buf = Vec::new();
-                            f.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-                            Ok(buf)
-                        })
-                        .is_ok_and(|bytes| bytes == want),
-                    None => std::fs::symlink_metadata(path)
-                        .is_ok_and(|m| m.is_file() && m.len() > limit),
-                };
-                if unchanged && std::fs::remove_file(path).is_ok() {
+                            std::io::Read::by_ref(&mut file)
+                                .take(limit.saturating_add(1))
+                                .read_to_end(&mut buf)
+                                .is_ok_and(|_| buf == want)
+                        }
+                        None => file
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() > limit),
+                    };
+                    if !unchanged {
+                        return false;
+                    }
+                    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                    let ok = unsafe {
+                        SetFileInformationByHandle(
+                            file.as_raw_handle() as _,
+                            FileDispositionInfo,
+                            &info as *const _ as *const core::ffi::c_void,
+                            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                        )
+                    };
+                    drop(file);
+                    ok != 0
+                });
+                if removed {
                     sync_parent_logged(path, "quarantine");
                     return true;
                 }
@@ -439,7 +483,18 @@ fn quarantine(path: &Path, expected: Option<&[u8]>, limit: u64) -> bool {
             Err(_) => {
                 // No hard links here. Rename only onto a name
                 // seen free, and only while the content is
-                // still the corrupt record.
+                // still the corrupt record. The destination
+                // carries pid+counter so Windows' replacing
+                // rename cannot overwrite a `.corrupt` file
+                // created in the gap after the free check.
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let mut unique = dest.as_os_str().to_os_string();
+                unique.push(format!(
+                    ".{}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let dest = PathBuf::from(unique);
                 if !lexists(&dest) && still_corrupt(path) && std::fs::rename(path, &dest).is_ok() {
                     sync_parent_logged(path, "quarantine");
                     return true;
@@ -815,7 +870,18 @@ struct UpdateLock {
     path: PathBuf,
     token: String,
     stop_heartbeat: std::sync::Arc<AtomicBool>,
+    /// Proven loss (another holder's token in the lock
+    /// file): the heartbeat sets this and stops. Holders
+    /// check it before mutating the swap — proceeding on a
+    /// lost lock let two copies move the exe at once.
+    lost: std::sync::Arc<AtomicBool>,
     heartbeat: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UpdateLock {
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for UpdateLock {
@@ -1054,13 +1120,27 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
             .open(&path)
         {
             Ok(mut file) => {
-                let _ = write!(file, "{token}");
-                let _ = file.sync_all();
+                // The token is the lock: an empty lock file
+                // (write refused, disk full) is broken as
+                // stale within seconds and its heartbeat can
+                // never refresh it, so reporting acquisition
+                // here handed the swap to a holder another
+                // copy could legitimately take over.
+                if write!(file, "{token}")
+                    .and_then(|()| file.sync_all())
+                    .is_err()
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
                 drop(file);
                 sync_parent_logged(&path, "lock creation");
                 let stop_heartbeat = std::sync::Arc::new(AtomicBool::new(false));
+                let lost = std::sync::Arc::new(AtomicBool::new(false));
                 let heartbeat = {
                     let stop = stop_heartbeat.clone();
+                    let lost = lost.clone();
                     let path = path.clone();
                     let token = token.clone();
                     std::thread::spawn(move || {
@@ -1080,6 +1160,7 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
                                 waited_ms = 0;
                                 let touch = touch_lock(&path, &token);
                                 if !lock_heartbeat_continues(touch) {
+                                    lost.store(true, Ordering::Relaxed);
                                     return;
                                 }
                                 due_ms = if touch == LockTouch::Transient {
@@ -1095,6 +1176,7 @@ fn acquire_lock(exe: &Path) -> Option<UpdateLock> {
                     path,
                     token,
                     stop_heartbeat,
+                    lost,
                     heartbeat: Some(heartbeat),
                 });
             }
@@ -1933,7 +2015,7 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     if running_as_new_exe(&exe) {
         return Err(NEW_EXE_REFUSAL.into());
     }
-    let _lock = acquire_lock(&exe)
+    let lock = acquire_lock(&exe)
         .ok_or("another Airo copy is updating right now; wait for it to finish, then retry")?;
     // A crashed earlier swap may have left the previous
     // rollback copy under a backup name; settle it before
@@ -2011,6 +2093,11 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
         message
     };
 
+    if lock.lost() {
+        return Err(
+            "the update lock was lost before the swap; nothing was installed, retry".into(),
+        );
+    }
     if let Err(e) = land_swap_journal(&exe, &mut journal) {
         return Err(abort(&journal, None, e));
     }
@@ -2018,10 +2105,24 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     // — until the new swap has landed and verified. Every
     // abort below restores it; a crash leaves it for the
     // sweep's reconcile.
+    if lock.lost() {
+        return Err(abort(
+            &journal,
+            None,
+            "the update lock was lost before the swap; install aborted".into(),
+        ));
+    }
     let backup = match move_old_to_backup(&exe) {
         Ok(backup) => backup,
         Err(e) => return Err(abort(&journal, None, e)),
     };
+    if lock.lost() {
+        return Err(abort(
+            &journal,
+            backup.as_deref(),
+            "the update lock was lost before the swap; install aborted".into(),
+        ));
+    }
     if let Err(e) = rename_retry(&exe, &old) {
         if !ours {
             let _ = std::fs::remove_file(old_marker_path(&exe));
@@ -2036,14 +2137,23 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     }
     // The gap: no exe at the exe path until the next rename
     // lands. Everything it needs is already beside it.
-    let landed = rename_retry(&new, &exe)
-        .map_err(|e| e.to_string())
-        .or_else(|_| {
-            // Rename refused (sharing): copy instead, to a temp
-            // beside the exe, verified there, then renamed in —
-            // never straight onto the exe path.
-            copy_verified_into_place(&new, &exe, &staged.sha256, staged.size)
-        });
+    // Past the exe-aside rename, a lost lock takes the same
+    // restore-original path as a failed landing: the exe
+    // path is never left empty over ownership alone.
+    let landed = if lock.lost() {
+        Err("the update lock was lost during the swap".to_string())
+    } else {
+        rename_retry(&new, &exe).map_err(|e| e.to_string())
+    }
+    .or_else(|e| {
+        if lock.lost() {
+            return Err(e);
+        }
+        // Rename refused (sharing): copy instead, to a temp
+        // beside the exe, verified there, then renamed in —
+        // never straight onto the exe path.
+        copy_verified_into_place(&new, &exe, &staged.sha256, staged.size)
+    });
     let landed = landed.and_then(|()| {
         // Verify the exe that actually landed.
         verify_file(&exe, &staged.sha256, staged.size)
@@ -2068,7 +2178,7 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
                 )
             }
             Err(restore) => format!(
-                "could not install the new exe ({e}) and could not restore the original ({restore}); the previous exe is at {} and the new one at {} - rename one of them back to {}",
+                "could not install the new exe ({e}) and could not restore the original ({restore}); the previous exe is at {} and the new one at {} - open the new one to finish recovery, or rename one of them back to {}",
                 old.display(),
                 new.display(),
                 exe.display()
@@ -2788,10 +2898,23 @@ pub fn launch_gate() -> LaunchGate {
                     // we hold the lock: treat this start as
                     // unproven and roll back now, instead of
                     // crashing and recounting from zero forever.
-                    if lock.is_some() && {
+                    let rolled = if lock.is_some() {
                         begin_rollback(&exe, &mut journal);
                         rollback_to_old(&exe)
-                    } {
+                    } else {
+                        Rollback::Impossible
+                    };
+                    if rolled == Rollback::ExeMissing {
+                        // No exe at the exe path: keep the
+                        // pending swapping journal begin_rollback
+                        // wrote, so launching the .failed or .old
+                        // copy finishes the rollback in recovery.
+                        log_update(
+                            &exe,
+                            "update rollback left no exe in place; the update record was kept for recovery",
+                        );
+                        LaunchGate::Run
+                    } else if rolled == Rollback::Done {
                         journal.pending = false;
                         journal.confirmed = false;
                         journal.attempts = 0;
@@ -2826,7 +2949,18 @@ pub fn launch_gate() -> LaunchGate {
             let blocked = canonical_version(&journal.to_version)
                 .unwrap_or_else(|| journal.to_version.clone());
             begin_rollback(&exe, &mut journal);
-            if rollback_to_old(&exe) {
+            let rolled = rollback_to_old(&exe);
+            if rolled == Rollback::ExeMissing {
+                // Keep the pending swapping journal: clearing
+                // it here stranded the folder with no exe at
+                // the exe path and nothing for recovery to
+                // finish when a copy in the folder launches.
+                log_update(
+                    &exe,
+                    "update rollback left no exe in place; the update record was kept for recovery",
+                );
+                LaunchGate::Run
+            } else if rolled == Rollback::Done {
                 journal.pending = false;
                 journal.confirmed = false;
                 journal.attempts = 0;
@@ -2891,16 +3025,29 @@ fn plausible_exe_file(path: &Path) -> bool {
     is_pe_exe(&head[..filled])
 }
 
+/// How a rollback ended. ExeMissing is its own verdict:
+/// the current exe was renamed aside and neither copy
+/// could be put back, so no exe sits at the exe path.
+/// Callers must keep the journal pending/swapping then —
+/// clearing it (the old plain-false path) stranded the
+/// folder with no exe and no recovery record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollback {
+    Done,
+    Impossible,
+    ExeMissing,
+}
+
 /// Restore .old as the exe. Ownership first: an unmarked
 /// .old is the user's own file and is never moved, and an
 /// implausible one (truncated, replaced) is never swapped
 /// in. The failed exe is kept as .failed, never deleted
 /// blind; blocked names (dangling links included) are
 /// stepped over.
-fn rollback_to_old(exe: &Path) -> bool {
+fn rollback_to_old(exe: &Path) -> Rollback {
     let old = old_exe_path(exe);
     if !marker_is_ours(exe) || !old_exe_plausible(exe) {
-        return false;
+        return Rollback::Impossible;
     }
     let mut failed = None;
     for n in 1..=100u32 {
@@ -2917,18 +3064,21 @@ fn rollback_to_old(exe: &Path) -> bool {
         }
     }
     let Some(failed) = failed else {
-        return false;
+        return Rollback::Impossible;
     };
     if rename_retry(exe, &failed).is_err() {
-        return false;
+        return Rollback::Impossible;
     }
     if rename_retry(&old, exe).is_err() {
-        let _ = rename_retry(&failed, exe);
-        return false;
+        return if rename_retry(&failed, exe).is_ok() {
+            Rollback::Impossible
+        } else {
+            Rollback::ExeMissing
+        };
     }
     let _ = std::fs::remove_file(old_marker_path(exe));
     sync_parent_logged(exe, "rollback");
-    true
+    Rollback::Done
 }
 
 fn cleanup_old(exe: &Path) {

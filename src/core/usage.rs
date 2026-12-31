@@ -368,7 +368,10 @@ pub fn budget_line(used: u64, budget: u64) -> String {
     if budget == 0 {
         return format!("{uv} {uu} of {bv} {bu}");
     }
-    let pct = (used as u128 * 100 / budget as u128) as u64;
+    // Saturate, never wrap: a saturated history total over
+    // a tiny budget exceeds u64 percent, and a truncating
+    // cast displayed a wrapped, tiny-looking share.
+    let pct = (used as u128 * 100 / budget as u128).min(u64::MAX as u128) as u64;
     let pct = if pct == 0 && used > 0 {
         "<1%".to_string()
     } else {
@@ -975,6 +978,9 @@ mod tests {
             budget_line(1_000_000_000, 1_000_000_000),
             "1.00 GB of 1.00 GB \u{b7} 100% \u{b7} 0 B left"
         );
+        // A saturated total over a 1-byte budget saturates
+        // the percent instead of wrapping it small.
+        assert!(budget_line(u64::MAX, 1).contains(&format!("{}%", u64::MAX)));
     }
 
     #[test]

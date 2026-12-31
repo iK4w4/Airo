@@ -17,6 +17,25 @@
 use crate::core::settings::{parse_full, parse_full_counted, State};
 use crate::model::TweakId;
 
+/// Whether two Windows folder paths name the same folder,
+/// lexically: case, slash direction and trailing separators
+/// do not matter. The exe folder can BE the fallback folder
+/// (%LOCALAPPDATA%\Airo), and treating the two homes as
+/// different made write_anywhere delete the restore point
+/// it had just written as the stale copy in the other home.
+/// Not a canonicalization: links and 8.3 names still differ,
+/// which only keeps both copies, the safe direction.
+pub fn same_dir(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let mut s = s.replace('\\', "/").to_lowercase();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+    norm(a) == norm(b)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
     /// No config file at all.
@@ -1639,5 +1658,16 @@ mod tests {
         assert_eq!(with_kept_lines("", &[]), "");
         assert_eq!(with_kept_lines("a", &["b".into()]), "a\nb\n");
         assert_eq!(with_kept_lines("a\n", &["a".into()]), "a\n");
+    }
+
+    #[test]
+    fn same_dir_matches_windows_aliases() {
+        assert!(same_dir(
+            r"C:\Users\x\AppData\Local\Airo",
+            r"c:\users\x\appdata\local\airo\"
+        ));
+        assert!(same_dir("C:/Airo/", r"c:\airo"));
+        assert!(!same_dir(r"C:\Airo", r"C:\Airo2"));
+        assert!(!same_dir(r"C:\Airo", r"D:\Airo"));
     }
 }

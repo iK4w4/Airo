@@ -1311,10 +1311,21 @@ pub fn parse_full_counted(text: &str) -> (State, Vec<String>, usize) {
 /// keeps its typed casing. Greek final sigma folds to sigma,
 /// as case folding (not plain lowercasing) requires.
 fn fold_profile_name(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == '\u{03c2}' { '\u{03c3}' } else { c })
-        .collect()
+    // Caseless identity: lowercase, then the folds lowercase
+    // alone misses — final sigma to sigma, long s to s, and
+    // sharp s (either case; capital lowers to it) to ss — so
+    // a profile saved as one spelling is found, replaced and
+    // deleted under its case-equivalent twin.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        match c {
+            '\u{03c2}' => out.push('\u{03c3}'),
+            '\u{017f}' => out.push('s'),
+            '\u{00df}' => out.push_str("ss"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// One profile identity, letter case aside.
@@ -1992,6 +2003,10 @@ mod tests {
             "\u{039f}\u{0394}\u{039f}\u{03a3}",
             "\u{03bf}\u{03b4}\u{03bf}\u{03c3}"
         ));
+        // Long s and sharp s fold to their case equivalents.
+        assert!(same_profile_name("\u{017f}treet", "STREET"));
+        assert!(same_profile_name("Stra\u{00df}e", "STRASSE"));
+        assert!(same_profile_name("STRA\u{1e9e}E", "strasse"));
         assert!(!same_profile_name("Gaming", "Work"));
         assert!(!same_profile_name("", ""));
         assert!(!s.save_profile("  "));

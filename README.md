@@ -16,7 +16,7 @@
   <a href="https://github.com/iK4w4/Airo/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Airo" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11_64--bit-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~2.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
 </p>
 

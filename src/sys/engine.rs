@@ -31,7 +31,9 @@ use crate::core::policy::{
     due_step, flush_step, held_step, reader_step, restart_wait, DueStep, HeldStep, ReaderStep,
     RestartBackoff,
 };
-use crate::core::shape::{queue_fits, rescaled_due, wire_len, Lanes, Pacer};
+use crate::core::shape::{
+    queue_fits, rescaled_due, wire_len, Lanes, Pacer, LANE_BURST_NS, MAX_WAIT_NS,
+};
 use crate::model::{EngineState, Policy};
 
 use super::driver::{
@@ -268,7 +270,7 @@ impl EngineShared {
     /// wedges. True when no capture is open. Never call
     /// from the engine thread itself.
     pub fn stop_and_wait(&self, timeout: Duration) -> bool {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         {
             let _g = lock(&self.wake_m);
             self.wake.notify_all();
@@ -869,9 +871,20 @@ pub fn run(shared: Arc<EngineShared>, exe_dir: std::path::PathBuf, writable: boo
         }
         let a = api.unwrap();
         let filter = b"(tcp or udp) and !loopback\0";
-        // Live from just before the open, so stop_and_wait
-        // cannot slip through the open-to-guard window.
-        shared.session_live.store(true, Ordering::Release);
+        // Final stop check and the live store serialize with
+        // stop_and_wait's wake_m notification: either stop
+        // lands first and no capture opens, or session_live
+        // is set and stop_and_wait polls it through the
+        // open-to-guard window. Checking stop only at the
+        // loop top let stop_and_wait return true in between,
+        // after which a capture opened anyway.
+        {
+            let _g = lock(&shared.wake_m);
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            shared.session_live.store(true, Ordering::Release);
+        }
         let handle = unsafe { (a.open)(filter.as_ptr(), LAYER_NETWORK, 0, 0) };
         if handle == -1 || handle == 0 {
             shared.session_live.store(false, Ordering::Release);
@@ -1331,7 +1344,10 @@ type RollbackCache = (u64, u64, u64, Instant, Rollback);
 /// (the session-end drain, bounded by the driver queue)
 /// a ports or flows change refreshes too: an attribution
 /// claim landing mid-drain names the blocked owner the
-/// drain-start snapshot called unknown.
+/// drain-start snapshot called unknown. Overflow with a
+/// Block cached refreshes table changes at a 100 ms
+/// cadence instead of the 2 s clock (see
+/// core::policy::rollback_snapshot_stale).
 fn rollback_cached<'c>(
     cache: &'c mut Option<RollbackCache>,
     shared: &EngineShared,
@@ -1340,10 +1356,14 @@ fn rollback_cached<'c>(
     let pol = shared.policy_version.load(Ordering::Acquire);
     let ports = shared.ports_version.load(Ordering::Acquire);
     let flows = shared.flows_version.load(Ordering::Acquire);
-    let stale = cache.as_ref().is_none_or(|(p, po, f, at, _)| {
-        *p != pol
-            || at.elapsed() >= Duration::from_secs(2)
-            || (any_version && (*po != ports || *f != flows))
+    let stale = cache.as_ref().is_none_or(|(p, po, f, at, snap)| {
+        crate::core::policy::rollback_snapshot_stale(
+            *p != pol,
+            *po != ports || *f != flows,
+            any_version,
+            snap.rules.values().any(|r| matches!(r, Rule::Drop)),
+            at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        )
     });
     if stale {
         *cache = Some((pol, ports, flows, Instant::now(), rollback_snapshot(shared)));
@@ -2159,7 +2179,12 @@ fn handle_pkt(
     // fragments (has_ports stays false) did the same with
     // real data. The queue room bounds memory, not rate;
     // admits is the rate bound, and it binds everyone.
-    if !pacer.admits(now) && !q.is_empty() {
+    if !pacer.admits(now) && (!q.is_empty() || pacer.wait(now) > MAX_WAIT_NS + LANE_BURST_NS) {
+        // The empty-queue exception is for lane debt alone
+        // (bounded by the lane burst past the tolerance): a
+        // whole-cost debt far past it would queue one packet
+        // per stale-drop cycle, each charging more debt,
+        // and park the app long after the flood stopped.
         return false;
     }
     // Make room by dropping the oldest held packets of this

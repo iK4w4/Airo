@@ -730,7 +730,7 @@ impl Tweaks {
             // once more after the rollback, and only drop a
             // fresh restore point when the rollback and that
             // restart both prove clean — the settle-failure
-            // path below already worked this way.
+            // path below follows the same rule.
             let clean = rollback(&snaps);
             match super::nic::restart(guid) {
                 Ok(()) if clean && fresh => {
@@ -778,11 +778,24 @@ impl Tweaks {
                 "Interrupts reported at once".into()
             });
         }
+        // Same rule as the restart-failure path above: a
+        // fresh restore point drops only when the rollback
+        // AND its restart both prove clean. Dropping it on
+        // registry rollback alone left a failed restart
+        // (adapter disabled, or still holding tweaked driver
+        // state) with no record for next-launch healing.
         let clean = rollback(&snaps);
-        let _ = super::nic::restart(guid);
-        if clean && fresh {
-            self.snaps.remove(&id);
-            self.persist();
+        match super::nic::restart(guid) {
+            Ok(()) if clean && fresh => {
+                self.snaps.remove(&id);
+                self.persist();
+            }
+            Ok(()) => {}
+            Err(re) => {
+                return Err(format!(
+                    "the driver rewrote the setting; rollback restart also failed: {re}; restore point kept"
+                ));
+            }
         }
         Err("the driver rewrote the setting".into())
     }

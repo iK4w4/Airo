@@ -918,11 +918,10 @@ impl<'a> JsonParser<'a> {
                     // so the run always starts and ends on a
                     // char boundary of the &str input. Copying
                     // one scalar at a time cost ~20 ns a byte
-                    // on a release list (bench, Wave2 Lane F);
-                    // the cap check below still runs before
-                    // any later byte is accepted, so a string
-                    // past JSON_MAX_STRING refuses exactly as
-                    // the per-char loop refused it.
+                    // on a release list (bench, Wave2 Lane F).
+                    // The cap is checked on the run's length
+                    // before copying: checking after the copy
+                    // allocated one whole oversized run first.
                     let start = self.at;
                     while self
                         .bytes
@@ -931,7 +930,11 @@ impl<'a> JsonParser<'a> {
                     {
                         self.at += 1;
                     }
-                    out.push_str(std::str::from_utf8(&self.bytes[start..self.at]).ok()?);
+                    let run = &self.bytes[start..self.at];
+                    if run.len() > JSON_MAX_STRING.saturating_sub(out.len()) {
+                        return None;
+                    }
+                    out.push_str(std::str::from_utf8(run).ok()?);
                 }
             }
             if out.len() > JSON_MAX_STRING {

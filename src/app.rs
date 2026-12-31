@@ -753,23 +753,40 @@ pub fn control_loop(app: Arc<App>) {
             ));
         }
     }
+    // The retry cadence is a deadline, not an idle timer:
+    // a steady command stream (ctrl-wheel zoom alone sends
+    // one per notch) restarted the 30 s recv timeout every
+    // time, postponing Block enforcement and pending filter
+    // removals for as long as commands kept arriving.
+    let retry_every = std::time::Duration::from_secs(30);
+    let mut retry_at = std::time::Instant::now() + retry_every;
     loop {
+        let wait = retry_at.saturating_duration_since(std::time::Instant::now());
         let cmd = match crate::sys::lock(&app.rx)
             .as_ref()
-            .map(|r| r.recv_timeout(std::time::Duration::from_secs(30)))
+            .map(|r| r.recv_timeout(wait))
         {
             None => break,
             Some(r) => match r {
-                Ok(c) => c,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if app.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    retry_blocks(&app, &mut wfp);
-                    continue;
-                }
+                Ok(c) => Some(c),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
+        };
+        if std::time::Instant::now() >= retry_at {
+            if cmd.is_none() && app.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // Quit runs at once (its own arm does the final
+            // pending-unblock pass), and a sealed shutdown
+            // must not re-assert filters over the new copy.
+            if !matches!(cmd, Some(Cmd::Quit)) && !app.shutdown_sealed.load(Ordering::Relaxed) {
+                retry_blocks(&app, &mut wfp);
+            }
+            retry_at = std::time::Instant::now() + retry_every;
+        }
+        let Some(cmd) = cmd else {
+            continue;
         };
         // Sealed (install/relaunch decided, or a bounded
         // restore timed out): a wedged control thread that
@@ -1100,8 +1117,18 @@ pub fn control_loop(app: Arc<App>) {
                             crate::sys::lock(&app.unenforced_blocks)
                                 .retain(|p| want_set.contains(p));
                             crate::sys::lock(&app.unenforced_blocks).extend(want.iter().cloned());
-                            crate::sys::lock(&app.pending_unblocks)
-                                .retain(|p| !want_set.contains(p));
+                            // Removed Block rules queue their
+                            // filter removal exactly as RemoveAll
+                            // does: with no engine to sweep, an
+                            // unqueued removal stranded the app
+                            // blocked past quit (the retry orphan
+                            // sweep only runs while Airo lives).
+                            let queued =
+                                crate::core::policy::unblocks_after_sweep(&before, &want, false);
+                            let mut pending = crate::sys::lock(&app.pending_unblocks);
+                            pending.retain(|p| !want_set.contains(p));
+                            pending.extend(queued);
+                            drop(pending);
                             if !want.is_empty() {
                                 *crate::sys::lock(&app.notice) = Some(
                                     "Profile applied, but the filter engine is unavailable: its Block rules are saved, not enforced.".into(),
@@ -1727,10 +1754,14 @@ impl App {
                 let progress_release = release.clone();
                 let result =
                     updater::download_and_stage(&release, &dismissed, &cancel, &mut |progress| {
+                        let mut ui = crate::sys::lock(&progress_app.update);
+                        // Generation rechecked under the lock
+                        // cancel_update bumps it under: a check
+                        // before the lock let a stale callback
+                        // overwrite the cancelled phase.
                         if !progress_app.gen_current(gen) {
                             return; // Cancelled: phase already moved.
                         }
-                        let mut ui = crate::sys::lock(&progress_app.update);
                         ui.phase = match progress {
                             updater::Progress::Downloading { done, total } => {
                                 UpdatePhase::Downloading {
@@ -1756,6 +1787,36 @@ impl App {
                 }
                 match result {
                     Ok(staged) => {
+                        // Claim Installing atomically: generation
+                        // and phase rechecked under the lock
+                        // cancel_update bumps/sets under, and
+                        // Installing set in the same hold. The
+                        // old check-then-persist-then-set let a
+                        // cancel (or quit-cancel) landing during
+                        // the saves be overwritten — the app
+                        // closed and installed anyway. Once
+                        // claimed, cancel sees Installing and
+                        // rightly refuses.
+                        let claimed = {
+                            let mut ui = crate::sys::lock(&app.update);
+                            if app.gen_current(gen)
+                                && matches!(
+                                    ui.phase,
+                                    UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. }
+                                )
+                            {
+                                ui.phase = UpdatePhase::Installing {
+                                    release: release.clone(),
+                                };
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !claimed {
+                            updater::discard_staged(&staged);
+                            return;
+                        }
                         app.store.log_line(&format!(
                             "update {} downloaded and verified; installing",
                             staged.version
@@ -1770,30 +1831,50 @@ impl App {
                             let _ = persist::save_usage(&app.store, &text);
                         }
                         *crate::sys::lock(&app.update_staged) = Some(staged);
-                        crate::sys::lock(&app.update).phase = UpdatePhase::Installing { release };
                         app.close_for_install(gen);
                     }
                     Err(e) if e.message == "cancelled" => {
-                        app.store.log_line("update download cancelled");
-                        updater::save_waiting_offer(&release, unix_now_secs(), true);
-                        crate::sys::lock(&app.update).phase = UpdatePhase::Available {
-                            release,
-                            manual: true,
+                        // A cancel that already moved the phase
+                        // owns it (and saved the offer); a stale
+                        // worker must not overwrite a newer flow.
+                        let ours = {
+                            let mut ui = crate::sys::lock(&app.update);
+                            let ours = app.gen_current(gen);
+                            if ours {
+                                ui.phase = UpdatePhase::Available {
+                                    release: release.clone(),
+                                    manual: true,
+                                };
+                            }
+                            ours
                         };
+                        if ours {
+                            app.store.log_line("update download cancelled");
+                            updater::save_waiting_offer(&release, unix_now_secs(), true);
+                        }
                     }
                     Err(e) => {
-                        app.store
-                            .log_line(&format!("update download failed: {}", e.message));
-                        // Retryable or not, the waiting offer is
-                        // re-saved with a current timestamp: the
-                        // banner returns next launch instead of the
-                        // update vanishing until the next check.
-                        updater::save_waiting_offer(&release, unix_now_secs(), true);
-                        crate::sys::lock(&app.update).phase = UpdatePhase::Failed {
-                            message: e.message,
-                            release: Some(release),
-                            retryable: e.retryable,
+                        let ours = {
+                            let mut ui = crate::sys::lock(&app.update);
+                            let ours = app.gen_current(gen);
+                            if ours {
+                                ui.phase = UpdatePhase::Failed {
+                                    message: e.message.clone(),
+                                    release: Some(release.clone()),
+                                    retryable: e.retryable,
+                                };
+                            }
+                            ours
                         };
+                        if ours {
+                            app.store
+                                .log_line(&format!("update download failed: {}", e.message));
+                            // Retryable or not, the waiting offer is
+                            // re-saved with a current timestamp: the
+                            // banner returns next launch instead of the
+                            // update vanishing until the next check.
+                            updater::save_waiting_offer(&release, unix_now_secs(), true);
+                        }
                     }
                 }
             });

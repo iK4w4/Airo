@@ -60,8 +60,13 @@ pub struct Wfp {
 }
 
 /// Deterministic filter key: same path + layer always maps to
-/// the same GUID, so removal never needs a search.
+/// the same GUID, so removal never needs a search. The path is
+/// lowercased here, at the one place keys are made: callers
+/// already pass lowercased paths, so existing filters keep
+/// their keys, and a differently-cased spelling can never
+/// mint a second rule set or miss the one to remove.
 fn filter_key(path: &str, layer: usize) -> GUID {
+    let path = path.to_lowercase();
     let mut h: u64 = 0xcbf29ce484222325;
     for b in path.as_bytes().iter().chain([layer as u8].iter()) {
         h ^= *b as u64;
@@ -874,6 +879,8 @@ mod tests {
         let a = filter_key("c:\\a.exe", 0);
         let b = filter_key("c:\\a.exe", 0);
         assert!(guid_eq(&a, &b));
+        // Case never mints a second key for the same app.
+        assert!(guid_eq(&a, &filter_key("C:\\A.EXE", 0)));
         assert_eq!(guid_bytes(&a), guid_bytes(&b));
         // Another layer or another path: different bytes, so a
         // keep entry never shields a filter it does not name.

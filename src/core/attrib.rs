@@ -427,6 +427,17 @@ pub fn is_snapshot_child(
 /// A pid missing from the second snapshot has exited (or
 /// the snapshot failed): ending one process too few is the
 /// safe direction.
+/// Whether a kill claim's recorded parent identity still
+/// holds: the parent exited (None — its children are still
+/// the target's) or is the same process (same create time).
+/// A live process at the parent pid with a different create
+/// time is a pid reuse: the snapshot's parent is gone, and
+/// a same-named child under the replacement is a stranger
+/// the second-snapshot name check cannot tell apart.
+pub fn claim_parent_ok(parent_created: u64, current: Option<u64>) -> bool {
+    current.is_none_or(|created| created == parent_created)
+}
+
 pub fn snapshot_still_names_child(
     first_parent: u32,
     first_name: &str,
@@ -869,6 +880,11 @@ mod tests {
             Some((42, "other.exe"))
         ));
         assert!(!snapshot_still_names_child(42, "helper.exe", None));
+        // Parent identity: exited or same process keeps the
+        // claim, a recycled parent pid drops it.
+        assert!(claim_parent_ok(7, None));
+        assert!(claim_parent_ok(7, Some(7)));
+        assert!(!claim_parent_ok(7, Some(8)));
     }
 
     #[test]

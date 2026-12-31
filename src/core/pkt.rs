@@ -45,6 +45,14 @@ pub struct Pkt {
     /// whole datagram past every rule, so the engine drops
     /// it. Non-fragment unparseable packets still pass.
     pub frag_poisoned: bool,
+    /// The fragment header's own Next Header value (v6), or
+    /// the protocol itself (v4 / unfragmented). Fragments of
+    /// one datagram agree on this even when extension
+    /// headers after the fragment header (Destination
+    /// Options, AH) hide the final transport protocol from
+    /// the later fragments, which is why frag_key uses it
+    /// and not `proto`.
+    pub frag_proto: u8,
 }
 
 /// What ties the fragments of one datagram together: family,
@@ -54,7 +62,7 @@ pub type FragKey = (bool, u8, [u8; 16], [u8; 16], u32);
 
 impl Pkt {
     pub fn frag_key(&self) -> FragKey {
-        (self.v6, self.proto, self.src, self.dst, self.frag_id)
+        (self.v6, self.frag_proto, self.src, self.dst, self.frag_id)
     }
 }
 
@@ -150,6 +158,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             fragmented,
             first_fragment: fragmented && !more_or_offset,
             frag_poisoned: false,
+            frag_proto: proto,
         })
     } else if ver == 6 {
         if p.len() < 40 {
@@ -168,6 +177,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
         let mut next = p[6];
         let mut off = 40usize;
         let mut frag_id = 0u32;
+        let mut frag_proto = 0u8;
         let mut fragmented = false;
         let mut seen_frag = false;
         // Extension header chain.
@@ -193,6 +203,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                     }
                     seen_frag = true;
                     next = p[off];
+                    frag_proto = next;
                     let frag = u16::from_be_bytes([p[off + 2], p[off + 3]]);
                     frag_id = u32::from_be_bytes([p[off + 4], p[off + 5], p[off + 6], p[off + 7]]);
                     // Offset zero with More-Fragments clear
@@ -224,6 +235,7 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
                             fragmented,
                             first_fragment: false,
                             frag_poisoned: false,
+                            frag_proto,
                         });
                     }
                     off += 8;
@@ -276,6 +288,9 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
             fragmented,
             first_fragment: fragmented,
             frag_poisoned: false,
+            // Unfragmented (or atomic): no fragment header
+            // was walked, so the protocol itself is the key.
+            frag_proto: if seen_frag { frag_proto } else { next },
         })
     } else {
         None
@@ -456,6 +471,47 @@ mod tests {
         b[7] = 0x01;
         let k = parse(&b).unwrap();
         assert!(!k.has_ports);
+    }
+
+    #[test]
+    fn v6_fragments_behind_destopts_share_a_key() {
+        // Fragment header, then Destination Options, then
+        // TCP: the first fragment parses the final protocol
+        // (6), a later fragment only sees the fragment
+        // header's Next Header (60). Keying on the parsed
+        // protocol made the cache lookup miss, and later
+        // fragments rode past shaping and Block.
+        let mut first = vec![0u8; 40 + 8 + 8 + 20 + 10];
+        first[0] = 0x60;
+        first[4..6].copy_from_slice(&(8 + 8 + 20 + 10u16).to_be_bytes());
+        first[6] = 44; // fragment header
+        first[8] = 0x20;
+        first[24] = 0x20;
+        first[40] = 60; // frag next: destination options
+        first[42..44].copy_from_slice(&0x0001u16.to_be_bytes()); // offset 0, M set
+        first[44..48].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        first[48] = 6; // destopts next: tcp
+        first[49] = 0; // destopts len 0 -> 8 bytes
+        first[56..58].copy_from_slice(&5555u16.to_be_bytes());
+        first[58..60].copy_from_slice(&443u16.to_be_bytes());
+        first[68] = 0x50; // tcp data offset
+        let first = parse(&first).unwrap();
+        assert!(first.fragmented && first.first_fragment && first.has_ports);
+        assert_eq!(first.proto, 6);
+        assert_eq!((first.sport, first.dport), (5555, 443));
+        // Later fragment: same addresses/id, offset nonzero.
+        let mut later = vec![0u8; 40 + 8 + 16];
+        later[0] = 0x60;
+        later[4..6].copy_from_slice(&(8 + 16u16).to_be_bytes());
+        later[6] = 44;
+        later[8] = 0x20;
+        later[24] = 0x20;
+        later[40] = 60;
+        later[42..44].copy_from_slice(&0x00b9u16.to_be_bytes()); // offset 23, M set
+        later[44..48].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        let later = parse(&later).unwrap();
+        assert!(later.fragmented && !later.has_ports);
+        assert_eq!(first.frag_key(), later.frag_key());
     }
 
     #[test]

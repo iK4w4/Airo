@@ -1,5 +1,36 @@
 # Changelog
 
+## What's different since 0.5.3
+
+### Changed
+
+- **A small Limit now holds at its rate**: every admitted packet is charged its whole cost, so a sustained flood of large packets at a small cap can no longer release at its arrival rate instead of the cap, and changing the cap no longer forgives part of the debt.
+- **Rate and budget prompts refuse out-of-range values in place**: typing a per-app rate or a monthly budget outside the range the hint states now keeps the prompt open with the valid range, instead of closing on a silently clamped value.
+
+### Fixed
+
+- **The tray icon answers a left click again**: on the current Windows shell the icon's mouse selection arrives as its own event, and Airo now answers it alongside keyboard selection and the older shell's click.
+- **Minimizing can no longer strand Airo**: minimize hides the window only when the tray icon provably exists, and a tray add request that lands while a failed add is finishing its retries is picked up instead of dropped.
+- **Applying a profile cannot strand an app blocked**: when the filter engine is unavailable, Block rules the profile removed now queue their filter removal exactly as removing all rules does, so quitting cannot leave the app blocked with no removal left.
+- **Block enforcement cannot be starved by activity**: the retry that re-asserts Block rules, sweeps orphaned filters and removes queued ones now runs on a deadline, so a steady stream of commands no longer postpones it.
+- **Cancelling an update always wins**: the install is claimed in one step before anything is saved, so a cancel or quit landing while the update is being staged can no longer be overwritten and install anyway.
+- **A lost update lock stops the swap**: if another copy takes over the update lock, the holder now notices before moving the exe and aborts with nothing installed, and a lock whose token could not be written is never reported as held.
+- **A failed rollback keeps its recovery record**: if neither the previous nor the current exe could be put back, the update record stays pending so launching a copy in the folder finishes the recovery, instead of the folder being left with no exe and no record.
+- **Damaged update records are quarantined safely**: the corrupt file is rechecked and removed through one handle, so a fresh valid record swapped in at the same moment is never deleted, and the fallback rename can no longer replace a file created in the gap.
+- **Restore points survive running from the fallback folder**: when Airo's own folder is the fallback folder, writing a tweak restore point no longer deletes the file it just wrote as though it were the stale copy in the other home.
+- **A failed adapter restart keeps its restore point**: when a Game Boost adapter tweak is rolled back because the driver rewrote the setting, the restore point now drops only after the rollback restart also proves clean, and the failure says so.
+- **Killing an app tree cannot hit a stranger**: a child claim now rechecks the recorded parent's identity, so a same-named process under a replacement parent whose pid was recycled is left alone.
+- **Fragmented traffic cannot slip past a rule**: IPv6 fragments behind Destination Options or AH headers now share one fragment key, so later fragments are shaped and blocked with the rest of their datagram instead of riding past.
+- **Stopping the engine cannot race a new capture**: the final stop check and the live-session mark are serialized, so a stop that lands in between can no longer return success and then watch a capture open anyway.
+- **Overflow traffic respects a fresh Block sooner**: while a Block rule is cached, the attribution snapshot behind overflow hand-back refreshes on table changes at a short cadence instead of waiting out the full clock.
+- **Ending a blocked app's connections retries honestly**: a failed owner lookup during the connection reset now counts as unknown and keeps the reset queued for retry, instead of reading as another app's connection and reporting success.
+- **Block filter keys ignore path casing**: the same app path in any casing now maps to the same filter, so removal always finds the rule that was added.
+- **Crashed sessions are cleaned up**: trace sessions a crashed earlier Airo left behind are swept at startup when their process is provably gone, while a live copy's sessions are never touched.
+- **Profile names match across case spellings**: long s and sharp s now fold to their case equivalents, so a profile is found, replaced and deleted under any spelling of its name.
+- **Long release notes stay responsive**: one very long unbroken word in the update notes is now measured forward to the first overflow instead of re-measuring the whole remainder for every line.
+- **Oversized update data is refused before it is copied**: a string past the size cap in the update list is rejected on its length first, so the cap bounds the memory actually used.
+- **The budget share never wraps**: an enormous usage total over a tiny budget now saturates the percentage instead of wrapping round to a small-looking share.
+
 ## What's different since 0.5.2
 
 ### Added

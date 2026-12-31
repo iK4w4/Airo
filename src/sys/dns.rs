@@ -495,6 +495,9 @@ fn consume(shared: &Names) -> u32 {
 /// failed) left bare addresses until Airo relaunched. Only
 /// Airo's own stop ends the thread.
 pub fn start(shared: Arc<Names>) {
+    // Orphaned names sessions from a crashed earlier Airo,
+    // same sweep as the traffic session.
+    super::etw::sweep_orphan_sessions("AiroNames-");
     let _ = SHARED.set(shared.clone());
     std::thread::spawn(move || {
         // Supervised, like the traffic session: a panic

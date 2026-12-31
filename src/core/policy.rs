@@ -73,6 +73,29 @@ pub fn build_modes(
     }
 }
 
+/// Whether the engine's cached rollback snapshot (rules +
+/// attribution tables for handing taken packets back) must
+/// refresh. A policy change or 2 s always refreshes. The
+/// session-end drain (any_version) also refreshes on any
+/// ports/flows change, so a claim landing mid-drain names
+/// the blocked owner. The overflow hand-back cannot clone
+/// tables per packet under churn, but with a Block cached
+/// it refreshes a ports/flows change at a 100 ms cadence:
+/// refreshing only on the 2 s clock handed a blocked app's
+/// overflow packets back for up to two seconds after its
+/// flow claim landed.
+pub fn rollback_snapshot_stale(
+    policy_changed: bool,
+    tables_changed: bool,
+    any_version: bool,
+    cached_has_block: bool,
+    elapsed_ms: u64,
+) -> bool {
+    policy_changed
+        || elapsed_ms >= 2_000
+        || (tables_changed && (any_version || (cached_has_block && elapsed_ms >= 100)))
+}
+
 /// What a Block filter read back from Windows actually is.
 /// `Exact` is the only state that proves the app is blocked:
 /// our sublayer, the layer asked for, persistent, not disabled,
@@ -660,5 +683,22 @@ mod tests {
         // A zero share would mean "no cap" to the engine, so it
         // must never reach the policy as a cap entry.
         assert!(p.caps.iter().all(|(_, c)| *c > 0));
+    }
+
+    #[test]
+    fn rollback_snapshot_refresh_bounds_the_overflow_window() {
+        use super::rollback_snapshot_stale as stale;
+        // Policy change and the 2 s clock always refresh.
+        assert!(stale(true, false, false, false, 0));
+        assert!(stale(false, false, false, false, 2_000));
+        // Drain: any table change refreshes at once.
+        assert!(stale(false, true, true, false, 0));
+        // Overflow without a Block: table churn alone does
+        // not clone tables on the overloaded path.
+        assert!(!stale(false, true, false, false, 500));
+        // Overflow with a Block: 100 ms cadence, not 2 s.
+        assert!(!stale(false, true, false, true, 99));
+        assert!(stale(false, true, false, true, 100));
+        assert!(!stale(false, false, false, true, 100));
     }
 }

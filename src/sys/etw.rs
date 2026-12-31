@@ -399,6 +399,98 @@ fn consume(name: &[u16]) -> u32 {
     rc
 }
 
+/// Stop trace sessions a crashed earlier Airo left behind:
+/// names are per-process (`Airo-<pid>`, `AiroNames-<pid>`),
+/// so a crash orphaned its sessions under a dead pid and
+/// nothing ever removed them — kernel buffers accumulating
+/// across crashes. Conservative: only a session whose pid
+/// is provably gone (OpenProcess says no such process) is
+/// stopped; a reused pid or an access refusal keeps it, so
+/// a live second copy is never stopped out from under
+/// itself. Best-effort throughout: any failure just leaves
+/// the orphan for the next launch.
+pub fn sweep_orphan_sessions(prefix: &str) {
+    const MAX_SESSIONS: usize = 64;
+    // Query buffers carry room for other tools' session and
+    // log-file names, not just Airo's short ones: a buffer
+    // too small for a foreign long name fails the whole
+    // query, and the sweep would silently never run.
+    let struct_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let buf_bytes = struct_size + 4096;
+    let mut bufs: Vec<Vec<u64>> = (0..MAX_SESSIONS)
+        .map(|_| vec![0u64; buf_bytes.div_ceil(8)])
+        .collect();
+    for buf in &mut bufs {
+        unsafe {
+            let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*props).Wnode.BufferSize = buf_bytes as u32;
+            (*props).LoggerNameOffset = struct_size as u32;
+            (*props).LogFileNameOffset = (struct_size + 2048) as u32;
+        }
+    }
+    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = bufs
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES)
+        .collect();
+    let mut count: u32 = 0;
+    let rc = unsafe { QueryAllTracesW(ptrs.as_mut_ptr(), MAX_SESSIONS as u32, &mut count) };
+    if rc != 0 {
+        return;
+    }
+    let own = std::process::id();
+    for buf in bufs.iter_mut().take((count as usize).min(MAX_SESSIONS)) {
+        let name = unsafe {
+            let props = &*(buf.as_ptr() as *const EVENT_TRACE_PROPERTIES);
+            let offset = props.LoggerNameOffset as usize;
+            if offset == 0 || offset >= buf_bytes {
+                continue;
+            }
+            let start = (buf.as_ptr() as *const u8).add(offset) as *const u16;
+            let max = (buf_bytes - offset) / 2;
+            let mut wide = Vec::new();
+            for i in 0..max {
+                let ch = std::ptr::read_unaligned(start.add(i));
+                if ch == 0 {
+                    break;
+                }
+                wide.push(ch);
+            }
+            String::from_utf16_lossy(&wide)
+        };
+        let Some(pid) = crate::core::loss::orphan_session_pid(&name, prefix, own) else {
+            continue;
+        };
+        if !pid_gone(pid) {
+            continue;
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut stop_props = PropsBuf::new(&name);
+        unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                wide.as_ptr(),
+                stop_props.ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+    }
+}
+
+/// True only when Windows says no such process exists.
+/// Access denied means it exists; anything else is unknown
+/// and treated as alive.
+fn pid_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !h.is_null() {
+        unsafe { CloseHandle(h) };
+        return false;
+    }
+    // ERROR_INVALID_PARAMETER: the pid names no process.
+    unsafe { GetLastError() == 87 }
+}
+
 /// Start the session and its consumer thread. The first
 /// attempt runs here so a launch failure reports at once;
 /// the thread then owns the session for the rest of the
@@ -407,6 +499,7 @@ fn consume(name: &[u16]) -> u32 {
 /// recovery the sampler, probe and engine already get.
 /// Only Airo's own stop ends the thread.
 pub fn start(shared: Arc<Shared>) -> Result<(), u32> {
+    sweep_orphan_sessions("Airo-");
     let _ = SHARED.set(shared.clone());
     let name = logger_name();
     let first = start_session(&shared, &name);

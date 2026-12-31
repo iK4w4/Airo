@@ -616,13 +616,18 @@ fn wrap_spans(
             }
             if line.is_empty() {
                 // One word wider than the line: hard-break it.
-                let mut cut = rest.len();
-                while cut > 0 && p.text_width(&rest[..cut], f) > avail {
-                    cut = rest[..cut]
-                        .char_indices()
-                        .last()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
+                // Measure forward and stop at the first
+                // overflow: shrinking from the whole suffix
+                // re-measured it per character, so one long
+                // unbroken token (notes cap at 12,000 chars)
+                // hung the dialog superlinearly.
+                let mut cut = 0;
+                for (i, ch) in rest.char_indices() {
+                    let end = i + ch.len_utf8();
+                    if p.text_width(&rest[..end], f) > avail {
+                        break;
+                    }
+                    cut = end;
                 }
                 if cut == 0 {
                     break;
